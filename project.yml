@@ -61,6 +61,7 @@ targets:
     platform: macOS
     dependencies:
       - sdk: ScriptingBridge.framework
+      - sdk: libsqlite3.tbd
       - framework: ThirdParty/SharkPeer.xcframework
         embed: false
       - package: Sparkle

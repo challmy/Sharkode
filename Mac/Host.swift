@@ -505,6 +505,7 @@ final class Host: ObservableObject {
         (desktop as? MacDesktop)?.cancelChatFocus()
         (desktop as? MacDesktop)?.releaseCommand()
         desktop.stopReading()
+        agentHub.stopAllBackgroundRuns()
         activeAction?.cancel()
         attachments.clear()
         generation = UUID()
@@ -518,6 +519,7 @@ final class Host: ObservableObject {
     }
     private let displayWake = DisplayWakeOnView()
     private let attachments = AttachmentInbox()
+    private let agentHub = AgentHubController()
     private func state(_ frame: DesktopFrame? = nil) -> Reply {
         .state(Snapshot(instance: generation, computer: ProcessInfo.processInfo.hostName, inputEnabled: desktop.inputEnabled, frame: frame, supportsLivePreview: true, displayVideo:true, mediaPush:true, switchesVideoWindow:true, supportsAttachments:true, hostPlatform:"macos", supportsPeer: true, trickleV1:true, desktopBuild:Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""), supportsVideo: true, supportsMotionFrames: true, supportsMacGestures:true, supportsPointerPad: true, supportsManualInput: true, supportsCommandHold:desktop is MacDesktop, supportsLiveDrag:true, supportsRelativePad:true, supportsFluidScroll: true))
     }
@@ -580,6 +582,44 @@ final class Host: ObservableObject {
             defer { acting = false }
             do { try await desktop.reveal(window:id); return state() }
             catch { return .rejected(error.localizedDescription) }
+        case .agentSessions(let provider, let limit):
+            let openWins = await (desktop as? MacDesktop)?.openAgentWindowsSnapshot(fresh: false) ?? []
+            let list = await AgentHubReader.listSessions(provider: provider, limit: limit, openWindows: openWins)
+            guard epoch == generation, online else { return .rejected("共享已结束。") }
+            guard case .state(var snap) = state() else { return .rejected("共享已结束。") }
+            snap.agentSessions = list
+            return .state(snap)
+        case .agentFeed(let provider, let sessionID, let fromOffset):
+            let openWins = await (desktop as? MacDesktop)?.openAgentWindowsSnapshot(fresh: false) ?? []
+            do {
+                let feed = try await AgentHubReader.readFeed(provider: provider, sessionID: sessionID, fromOffset: fromOffset, openWindows: openWins)
+                guard epoch == generation, online else { return .rejected("共享已结束。") }
+                guard case .state(var snap) = state() else { return .rejected("共享已结束。") }
+                snap.agentFeed = feed
+                return .state(snap)
+            } catch {
+                return .rejected(error.localizedDescription)
+            }
+        case .agentSend(let req):
+            do {
+                let receipt = try await agentHub.send(req, desktop: desktop as? MacDesktop)
+                guard epoch == generation, online else { return .rejected("共享已结束。") }
+                guard case .state(var snap) = state() else { return .rejected("共享已结束。") }
+                snap.agentReceipt = receipt
+                return .state(snap)
+            } catch {
+                return .rejected(error.localizedDescription)
+            }
+        case .agentControl(let req):
+            do {
+                let receipt = try await agentHub.control(req, desktop: desktop as? MacDesktop)
+                guard epoch == generation, online else { return .rejected("共享已结束。") }
+                guard case .state(var snap) = state() else { return .rejected("共享已结束。") }
+                snap.agentReceipt = receipt
+                return .state(snap)
+            } catch {
+                return .rejected(error.localizedDescription)
+            }
         case .readingWindow(let id, let after), .videoWindow(let id, let after):
             guard !capturing, after.isFinite, after >= 0 else { return .rejected("正在刷新画面。") }
             if PeerCapture.mediaTrack && videoSelection != PeerCapture.selection {

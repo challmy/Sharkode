@@ -276,6 +276,7 @@ final class MacDesktop: DesktopIO {
 
     private var watchCacheLoaded=false
     private var watchHandles=[String:(String,String)]()
+    private var cachedAgentWindowSnapshot: (at: TimeInterval, items: [AgentHubReader.OpenDesktopWindow])? = nil
     func watchSource(_ id: String, handle: String) -> String? {
         guard watchHandles[id]?.1 == handle, let owner = listed[id]?.owningApplication else { return nil }
         if owner.bundleIdentifier == "cn.qwenwork.desktop.mac" { return "千问办公" }
@@ -2667,4 +2668,346 @@ extension MacDesktop {
         do {try key(9,flags:.maskCommand,pid:frame.pid);return alreadyPresent ? "inspectOnly" : "inspect"}
         catch {return "savedOnly"}
     }
+
+    // MARK: - Agent Hub Desktop Bridge (Multi-Window Discovery, Silent Reply, Approval & Stop)
+
+    func executeWatchAction(window: String, action: String, text: String?) async throws {
+        if !watchCacheLoaded || listed[window] == nil {
+            _ = try? await windows()
+        }
+        guard let scWindow = listed[window], let owner = scWindow.owningApplication else {
+            throw LinkError("目标窗口已关闭。")
+        }
+        switch action {
+        case "approve":
+            let ok = await Task.detached(priority: .userInitiated) {
+                AgentWatchInspector.performApprovalDecision(pid: owner.processID, wid: scWindow.windowID, approve: true, axWindowNumber: Self.axWindowNumber)
+            }.value
+            if !ok { throw LinkError("未找到可点击的审批允许按钮，可能已在电脑端处理。") }
+        case "deny":
+            let ok = await Task.detached(priority: .userInitiated) {
+                AgentWatchInspector.performApprovalDecision(pid: owner.processID, wid: scWindow.windowID, approve: false, axWindowNumber: Self.axWindowNumber)
+            }.value
+            if !ok { throw LinkError("未找到可点击的拒绝按钮，可能已在电脑端处理。") }
+        case "reply":
+            let clean = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { throw LinkError("回复内容不能为空。") }
+            let (_, ctx) = try await capture(window: window)
+            try await perform(.type(clean, true), on: ctx)
+        default:
+            throw LinkError("不支持的操作类型。")
+        }
+    }
+
+    /// Ghost-filtered snapshot of open Agent desktop windows using public WindowServer + Accessibility APIs.
+    func openAgentWindowsSnapshot(fresh: Bool = false) async -> [AgentHubReader.OpenDesktopWindow] {
+        let now = ProcessInfo.processInfo.systemUptime
+        if !fresh, let cached = cachedAgentWindowSnapshot, now - cached.at < 0.45 {
+            return cached.items
+        }
+
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let rows = (CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+
+        struct RawAgentWindow: Sendable {
+            let id: String
+            let appKey: String
+            let pid: pid_t
+            let wid: CGWindowID
+            let frame: CGRect
+            let cgTitle: String
+            let scTitle: String
+            let isOnScreen: Bool
+            let zOrder: Int
+        }
+
+        var raw: [RawAgentWindow] = []
+        var seen = Set<String>()
+        var countByAppKey: [String: Int] = [:]
+
+        for (zIdx, row) in rows.enumerated() {
+            guard (row[kCGWindowLayer as String] as? Int) == 0,
+                  let wid = row[kCGWindowNumber as String] as? UInt32,
+                  let pid = row[kCGWindowOwnerPID as String] as? pid_t,
+                  let bdict = row[kCGWindowBounds as String] as? NSDictionary,
+                  let b = CGRect(dictionaryRepresentation: bdict),
+                  b.width >= 260, b.height >= 180 else { continue }
+            if let alpha = row[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
+            let owner = (row[kCGWindowOwnerName as String] as? String) ?? ""
+            let ident = AgentWatchInspector.identify(pid: pid, fallbackName: owner, fallbackBundleID: "")
+            guard ["antigravity", "codex", "claude"].contains(ident.appKey) else { continue }
+            let id = "\(pid)/\(wid)"
+            guard seen.insert(id).inserted else { continue }
+            let cgTitle = (row[kCGWindowName as String] as? String) ?? ""
+            let scTitle = listed[id]?.title ?? ""
+            let isOnScreen = (row[kCGWindowIsOnscreen as String] as? Bool) ?? (listed[id]?.isOnScreen ?? false)
+            raw.append(RawAgentWindow(
+                id: id,
+                appKey: ident.appKey,
+                pid: pid,
+                wid: wid,
+                frame: b,
+                cgTitle: cgTitle,
+                scTitle: scTitle,
+                isOnScreen: isOnScreen,
+                zOrder: zIdx
+            ))
+            countByAppKey[ident.appKey, default: 0] += 1
+        }
+
+        guard !raw.isEmpty else {
+            cachedAgentWindowSnapshot = (now, [])
+            return []
+        }
+
+        let axTrusted = AXIsProcessTrusted()
+        let multiWindowKeys = Set(countByAppKey.filter { $0.value >= 2 }.keys)
+
+        struct AgentWindowAXDetail: Sendable {
+            let isDocument: Bool
+            let isMinimized: Bool
+            let isMain: Bool
+            let title: String
+            let documentPath: String?
+            let activeTabHints: [String]
+        }
+
+        var groupedByPID: [pid_t: (deepScan: Bool, items: [RawAgentWindow])] = [:]
+        for item in raw {
+            var entry = groupedByPID[item.pid] ?? (deepScan: false, items: [])
+            entry.deepScan = entry.deepScan || multiWindowKeys.contains(item.appKey)
+            entry.items.append(item)
+            groupedByPID[item.pid] = entry
+        }
+
+        let axDetails: [CGWindowID: AgentWindowAXDetail]
+        if axTrusted {
+            axDetails = await withTaskGroup(of: [CGWindowID: AgentWindowAXDetail].self) { group in
+                for (pid, query) in groupedByPID {
+                    group.addTask {
+                        let owner = AXUIElementCreateApplication(pid)
+                        AXUIElementSetMessagingTimeout(owner, 0.14)
+                        var manual: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(owner, "AXManualAccessibility" as CFString, &manual) != .success || (manual as? Bool) != true {
+                            _ = AXUIElementSetAttributeValue(owner, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+                        }
+                        guard let elements = Self.agentAXAttr(owner, kAXWindowsAttribute) as? [AXUIElement], !elements.isEmpty else {
+                            return [:]
+                        }
+                        var part: [CGWindowID: AgentWindowAXDetail] = [:]
+                        for cand in query.items {
+                            let numbered = elements.filter { Self.agentAXNumber($0) == cand.wid }
+                            let matches: [AXUIElement]
+                            if !numbered.isEmpty {
+                                matches = numbered
+                            } else {
+                                matches = elements.filter {
+                                    guard Self.agentAXNumber($0) == nil, Self.agentAXRect($0) == cand.frame else { return false }
+                                    let t = Self.agentAXAttr($0, kAXTitleAttribute) as? String ?? ""
+                                    let refTitle = !cand.scTitle.isEmpty ? cand.scTitle : cand.cgTitle
+                                    return t.isEmpty || refTitle.isEmpty || t == refTitle
+                                }
+                            }
+                            guard let primary = matches.first else { continue }
+                            let isDoc = matches.contains(where: Self.agentAXIsDocument)
+                            let isMin = matches.contains { (Self.agentAXAttr($0, kAXMinimizedAttribute) as? Bool) == true }
+                            let isMain = matches.contains { (Self.agentAXAttr($0, kAXMainAttribute) as? Bool) == true }
+                            let axTitle = matches.compactMap { Self.agentAXAttr($0, kAXTitleAttribute) as? String }.first { !$0.isEmpty } ?? ""
+                            let docPath: String? = matches.compactMap { el -> String? in
+                                guard let rawDoc = Self.agentAXAttr(el, kAXDocumentAttribute) as? String, !rawDoc.isEmpty else { return nil }
+                                if rawDoc.hasPrefix("file://"), let u = URL(string: rawDoc) { return u.path }
+                                if rawDoc.hasPrefix("/") { return rawDoc }
+                                return nil
+                            }.first
+                            let tabHints = query.deepScan && isDoc && !isMin
+                                ? Self.collectBoundedAgentTabHints(root: primary, windowFrame: cand.frame)
+                                : []
+                            part[cand.wid] = AgentWindowAXDetail(
+                                isDocument: isDoc,
+                                isMinimized: isMin,
+                                isMain: isMain,
+                                title: axTitle,
+                                documentPath: docPath,
+                                activeTabHints: tabHints
+                            )
+                        }
+                        return part
+                    }
+                }
+                var merged: [CGWindowID: AgentWindowAXDetail] = [:]
+                for await p in group {
+                    for (k, v) in p { merged[k] = v }
+                }
+                return merged
+            }
+        } else {
+            axDetails = [:]
+        }
+
+        var out: [AgentHubReader.OpenDesktopWindow] = []
+        out.reserveCapacity(raw.count)
+
+        for item in raw {
+            let ax = axDetails[item.wid]
+            let isMin = (ax?.isMinimized == true)
+            let isDoc = ax?.isDocument == true
+
+            // Filter hidden Electron ghost/helper shells that are neither on-screen nor recognized AX document windows.
+            if let ax, !ax.isDocument && !item.isOnScreen {
+                continue
+            }
+            if axTrusted && ax == nil && !item.isOnScreen && item.scTitle.isEmpty && item.cgTitle.isEmpty {
+                continue
+            }
+
+            let effectiveTitle: String = {
+                if !item.scTitle.isEmpty { return item.scTitle }
+                if let t = ax?.title, !t.isEmpty { return t }
+                return item.cgTitle
+            }()
+
+            let workspaceHint: String? = {
+                if let doc = ax?.documentPath, !doc.isEmpty {
+                    let name = URL(fileURLWithPath: doc).lastPathComponent
+                    if !name.isEmpty { return name }
+                }
+                return Self.extractWorkspaceHintFromWindowTitle(effectiveTitle)
+            }()
+
+            out.append(AgentHubReader.OpenDesktopWindow(
+                id: item.id,
+                appKey: item.appKey,
+                title: effectiveTitle,
+                pid: item.pid,
+                windowNumber: item.wid,
+                documentPath: ax?.documentPath,
+                workspaceHint: workspaceHint,
+                activeTabHints: ax?.activeTabHints ?? [],
+                isOnScreen: item.isOnScreen,
+                isMinimized: isMin,
+                isMain: ax?.isMain ?? false,
+                isFrontmost: item.pid == frontmostPID && item.isOnScreen,
+                zOrder: item.zOrder,
+                width: Int(item.frame.width.rounded()),
+                height: Int(item.frame.height.rounded())
+            ))
+        }
+
+        out.sort { lhs, rhs in
+            let lRank = lhs.isOnScreen ? 0 : (lhs.isMinimized ? 2 : 1)
+            let rRank = rhs.isOnScreen ? 0 : (rhs.isMinimized ? 2 : 1)
+            if lRank != rRank { return lRank < rRank }
+            if lhs.zOrder != rhs.zOrder { return lhs.zOrder < rhs.zOrder }
+            return lhs.id < rhs.id
+        }
+
+        cachedAgentWindowSnapshot = (ProcessInfo.processInfo.systemUptime, out)
+        return out
+    }
+
+    nonisolated private static func agentAXAttr(_ el: AXUIElement, _ key: String) -> CFTypeRef? {
+        var val: CFTypeRef?
+        return AXUIElementCopyAttributeValue(el, key as CFString, &val) == .success ? val : nil
+    }
+
+    nonisolated private static func agentAXNumber(_ el: AXUIElement) -> CGWindowID? {
+        var n: CGWindowID = 0
+        guard Self.axWindowNumber?(el, &n) == .success, n != 0 else { return nil }
+        return n
+    }
+
+    nonisolated private static func agentAXRect(_ el: AXUIElement) -> CGRect? {
+        guard let pVal = agentAXAttr(el, kAXPositionAttribute),
+              let sVal = agentAXAttr(el, kAXSizeAttribute),
+              CFGetTypeID(pVal) == AXValueGetTypeID(),
+              CFGetTypeID(sVal) == AXValueGetTypeID() else { return nil }
+        var p = CGPoint.zero
+        var s = CGSize.zero
+        guard AXValueGetValue(pVal as! AXValue, .cgPoint, &p),
+              AXValueGetValue(sVal as! AXValue, .cgSize, &s) else { return nil }
+        return CGRect(origin: p, size: s)
+    }
+
+    nonisolated private static func agentAXIsDocument(_ el: AXUIElement) -> Bool {
+        let role = (agentAXAttr(el, kAXRoleAttribute) as? String) ?? ""
+        let subrole = (agentAXAttr(el, kAXSubroleAttribute) as? String) ?? ""
+        if role == kAXWindowRole && (subrole.isEmpty || subrole == kAXStandardWindowSubrole) {
+            return true
+        }
+        return agentAXAttr(el, kAXDocumentAttribute) != nil
+    }
+
+    nonisolated private static func collectBoundedAgentTabHints(root: AXUIElement, windowFrame: CGRect) -> [String] {
+        var hints: [String] = []
+        var seen = Set<String>()
+        var stack: [(AXUIElement, Int)] = [(root, 0)]
+        var visited = 0
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.035
+        let topBandMaxY = windowFrame.minY + min(150, windowFrame.height * 0.25)
+
+        func addHint(_ raw: String?) {
+            guard let raw else { return }
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard clean.count >= 2 && clean.count <= 96 else { return }
+            let lower = clean.lowercased()
+            if ["claude", "codex", "chatgpt", "antigravity", "close", "minimize", "zoom", "settings", "设置"].contains(lower) {
+                return
+            }
+            if seen.insert(lower).inserted {
+                hints.append(clean)
+            }
+        }
+
+        while let (node, depth) = stack.popLast() {
+            visited += 1
+            guard visited <= 110, hints.count < 10, ProcessInfo.processInfo.systemUptime < deadline else { break }
+            let role = (agentAXAttr(node, kAXRoleAttribute) as? String) ?? ""
+            let subrole = (agentAXAttr(node, kAXSubroleAttribute) as? String) ?? ""
+            let selected = (agentAXAttr(node, kAXSelectedAttribute) as? Bool) == true
+                || (agentAXAttr(node, kAXValueAttribute) as? Int) == 1 && (role == kAXRadioButtonRole || subrole == "AXTabButton")
+
+            if selected && (role == kAXRadioButtonRole || role == kAXButtonRole || role == kAXRowRole || subrole == "AXTabButton") {
+                addHint(agentAXAttr(node, kAXTitleAttribute) as? String)
+                addHint(agentAXAttr(node, kAXDescriptionAttribute) as? String)
+            } else if role == "AXHeading" {
+                addHint(agentAXAttr(node, kAXTitleAttribute) as? String)
+                addHint(agentAXAttr(node, kAXValueAttribute) as? String)
+            } else if role == kAXStaticTextRole, let rect = agentAXRect(node), rect.minY <= topBandMaxY {
+                addHint(agentAXAttr(node, kAXValueAttribute) as? String)
+            }
+
+            if depth < 8, let children = agentAXAttr(node, kAXChildrenAttribute) as? [AXUIElement], !children.isEmpty {
+                for child in children.prefix(24).reversed() {
+                    stack.append((child, depth + 1))
+                }
+            }
+        }
+        return hints
+    }
+
+    nonisolated private static func extractWorkspaceHintFromWindowTitle(_ title: String) -> String? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        for sep in [" — ", " - ", " | "] {
+            let parts = trimmed.components(separatedBy: sep).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            if parts.count >= 2 {
+                for part in parts {
+                    let lower = part.lowercased()
+                    if ["antigravity", "claude", "codex", "chatgpt"].contains(lower) { continue }
+                    if part.count >= 2 && part.count <= 48 {
+                        return part
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    func sendStopEscape(window id: String) async throws {
+        try await reveal(window: id)
+        let (_, ctx) = try await capture(window: id)
+        try await perform(.manualKey("Esc"), on: ctx)
+    }
 }
+
+extension MacDesktop: AgentHubDesktopBridge {}

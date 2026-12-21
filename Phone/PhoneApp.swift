@@ -265,11 +265,12 @@ struct RemoteDesktopView: View {
     private var pairingSheet: Bool { pairDestination != nil }
     @State private var historySheet = false
     @State private var settingsSheet = false
+    @State private var agentHubSheet = false
     @AppStorage("PulseLink.WindowFraction") private var windowFraction = 0.0
     @State private var padHeight: CGFloat = 300
     @State private var manualFraction: Double?
     private var allowHardware:Bool {
-        !windowSheet && !settingsSheet && !historySheet && !pairingSheet && !phoneIME && !editor &&
+        !windowSheet && !settingsSheet && !historySheet && !agentHubSheet && !pairingSheet && !phoneIME && !editor &&
         !watchSheet && !attachmentSheet && !fullscreenMore && !confirmSky && !membershipPrompt && !confirmFullscreen && !model.sending && (!fullscreen || fullscreenInput)
     }
     private var tablet:Bool { UIDevice.current.userInterfaceIdiom == .pad }
@@ -422,7 +423,7 @@ struct RemoteDesktopView: View {
                     let portrait = fullyOpen && !landscape
                     let nativeBar = !pad && !fullscreen && (outerDisplay || landscape)
                     NavigationStack {
-                        WorkspaceLayer { AnyView(workspace(safeBottom:bounds.safeAreaInsets.bottom, seated:seated && !fullscreen, wide:wide || fullscreen, landscape:landscape || fullscreen)) }
+                        WorkspaceLayer { AnyView(agentHubDecorated(workspace(safeBottom:bounds.safeAreaInsets.bottom, seated:seated && !fullscreen, wide:wide || fullscreen, landscape:landscape || fullscreen))) }
                             .ignoresSafeArea(.container,edges:fullscreen ? .all : [])
                             .overlay(alignment:.bottomTrailing) {
                                 if fullscreen && !phoneIME { fullscreenControls }
@@ -504,7 +505,7 @@ struct RemoteDesktopView: View {
             await WatchIsland.sync(model, enabled:watchIsland, language:locale.identifier)
         }
         .background(FullScreenRotation(enabled:fullscreen && fullscreenLandscape))
-        .modifier(PhoneAnnouncementBanner(quiet: fullscreen || holding || voice.recording || voice.preparing || touchpad || editor || historySheet || settingsSheet || windowSheet || pairingSheet || model.sending))
+        .modifier(PhoneAnnouncementBanner(quiet: fullscreen || holding || voice.recording || voice.preparing || touchpad || editor || historySheet || settingsSheet || agentHubSheet || windowSheet || pairingSheet || model.sending))
         .onReceive(NotificationCenter.default.publisher(for:ASAuthorizationAppleIDProvider.credentialRevokedNotification)){ _ in
             if model.account?.loginMethod=="apple"{model.signOut()}
         }.task(id:model.historyAccount) {
@@ -614,6 +615,11 @@ struct RemoteDesktopView: View {
     }
     private var auxiliaryButtons: some View { auxiliaryActions(portraitStrip:false) }
     @ViewBuilder private func auxiliaryActions(portraitStrip:Bool) -> some View {
+            if model.pairing != nil {
+                Button { agentHubSheet = true } label: {
+                    Image(systemName:"bubble.left.and.text.bubble.right").font(.system(size:portraitStrip ? 22 : 20,weight:portraitStrip ? .medium : .regular)).frame(width:44,height:44)
+                }.buttonStyle(.plain).accessibilityLabel("AI 会话").accessibilityIdentifier("agentHub")
+            }
             Button { historySheet = true } label: {
                 Image(systemName:"clock.arrow.circlepath").font(.system(size:portraitStrip ? 22 : 20,weight:portraitStrip ? .medium : .regular)).frame(width:44,height:44)
             }.buttonStyle(.plain).accessibilityLabel(locale.interfaceText("指令记录")).accessibilityIdentifier("history").disabled(model.sending)
@@ -679,6 +685,9 @@ struct RemoteDesktopView: View {
     @ToolbarContentBuilder
     private func duoToolbar(landscape: Bool) -> some ToolbarContent {
         if model.pairing != nil {
+            ToolbarItem(placement:.topBarTrailing) {
+                Button { agentHubSheet = true } label:{ Label("AI 会话",systemImage:"bubble.left.and.text.bubble.right") }
+            }
             ToolbarItem(placement:.topBarTrailing) {
                 Button { openWindowPicker() } label:{ Label("选择窗口",systemImage:"macwindow") }
             }
@@ -1620,6 +1629,21 @@ struct RemoteDesktopView: View {
         windowSheet=true
     }
     private var watchContext:String {"\(watchDevice)|\(model.target?.id ?? "")|\(settingsSheet)"}
+    private func agentHubDecorated(_ content: some View) -> some View {
+        content
+        .onChange(of: agentHubSheet) { _, opened in
+            if opened { sky.stop(); voice.stop() }
+        }
+        .sheet(isPresented: $agentHubSheet) {
+            AgentHubSheet(model: model, store: model.agentHub) { winID in
+                Task { @MainActor in
+                    if let matched = (try? await model.windows())?.first(where: { $0.id == winID }) {
+                        model.select(matched)
+                    }
+                }
+            }
+        }
+    }
     private func benefitDialogs(_ content: some View) -> some View {
         content
         .alert("电脑已连接，但无法采集画面",isPresented:$model.captureUnavailable) {
