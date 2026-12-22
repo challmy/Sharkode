@@ -397,6 +397,81 @@ struct AgentHubTestRunner {
             )
         }
 
+        // 9. Claude zero-lock background bootstrap state inspection & release state machine
+        do {
+            let tmpClaudeDir = FileManager.default.temporaryDirectory.appendingPathComponent("claude-bg-state-\(UUID().uuidString)", isDirectory: true)
+            let jobDir = tmpClaudeDir.appendingPathComponent("jobs/abcd1234", isDirectory: true)
+            try? FileManager.default.createDirectory(at: jobDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpClaudeDir) }
+
+            let stateJSON = """
+            {
+              "state": "blocked",
+              "inFlight": { "tasks": 0, "queued": 0 },
+              "tokens": 182,
+              "sessionId": "abcd1234-1111-2222-3333-444455556666"
+            }
+            """
+            try? stateJSON.write(to: jobDir.appendingPathComponent("state.json"), atomically: true, encoding: .utf8)
+            try? "{\"state\":\"blocked\",\"text\":\"ok\"}\n".write(to: jobDir.appendingPathComponent("timeline.jsonl"), atomically: true, encoding: .utf8)
+
+            let parsed = AgentHubController.inspectClaudeBgJobState(jobID: "abcd1234", claudeDir: tmpClaudeDir)
+            check(
+                parsed?.state == "blocked"
+                    && parsed?.inFlightTasks == 0
+                    && parsed?.tokens == 182
+                    && parsed?.timelineLines == 1
+                    && parsed?.sessionID == "abcd1234-1111-2222-3333-444455556666"
+                    && parsed?.hasMCPApprovalBlock == false,
+                "inspectClaudeBgJobState parses official jobs/<id>/state.json and timeline.jsonl"
+            )
+
+            // Startup initial blocked state (0 tokens, 0 timeline) must NOT trigger premature release.
+            let initialBlocked = AgentHubController.ClaudeBgJobState(
+                state: "blocked", inFlightTasks: 0, tokens: 0, timelineLines: 0, sessionID: nil, hasMCPApprovalBlock: false
+            )
+            check(
+                !AgentHubController.shouldReleaseClaudeBgJob(
+                    jobState: initialBlocked, liveStatus: "idle", turnFinishedOnDisk: false,
+                    sawBusyOrWorking: false, idleAfterBusyPolls: 0, elapsedSeconds: 2
+                ),
+                "shouldReleaseClaudeBgJob never kills initial startup blocked state before output arrives"
+            )
+
+            // Working / busy state must NOT trigger release.
+            let workingState = AgentHubController.ClaudeBgJobState(
+                state: "working", inFlightTasks: 1, tokens: 50, timelineLines: 1, sessionID: nil, hasMCPApprovalBlock: false
+            )
+            check(
+                !AgentHubController.shouldReleaseClaudeBgJob(
+                    jobState: workingState, liveStatus: "busy", turnFinishedOnDisk: true,
+                    sawBusyOrWorking: true, idleAfterBusyPolls: 5, elapsedSeconds: 10
+                ),
+                "shouldReleaseClaudeBgJob refuses to release while state=working or liveStatus=busy"
+            )
+
+            // Settled state with output triggers immediate release even if liveStatus was transiently nil (spare transition).
+            check(
+                AgentHubController.shouldReleaseClaudeBgJob(
+                    jobState: parsed, liveStatus: nil, turnFinishedOnDisk: false,
+                    sawBusyOrWorking: false, idleAfterBusyPolls: 0, elapsedSeconds: 6
+                ),
+                "shouldReleaseClaudeBgJob releases immediately once state.json reports settled output (even if live session map lagged)"
+            )
+
+            // Interactive MCP approval block releases after grace window instead of leaking a 61-minute lock.
+            let mcpBlocked = AgentHubController.ClaudeBgJobState(
+                state: "blocked", inFlightTasks: 0, tokens: 0, timelineLines: 0, sessionID: nil, hasMCPApprovalBlock: true
+            )
+            check(
+                AgentHubController.shouldReleaseClaudeBgJob(
+                    jobState: mcpBlocked, liveStatus: "idle", turnFinishedOnDisk: false,
+                    sawBusyOrWorking: false, idleAfterBusyPolls: 0, elapsedSeconds: 10
+                ),
+                "shouldReleaseClaudeBgJob releases headless daemon stuck on mcpApprovalBlock after grace window"
+            )
+        }
+
         print("=== Summary: passed=\(passed) failed=\(failed) ===")
         exit(failed == 0 ? 0 : 1)
     }

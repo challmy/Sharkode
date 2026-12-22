@@ -918,7 +918,7 @@ final class AgentHubController {
         // Case 1: Resume an existing Claude session (strict fork-prevention guard).
         if isResume, let sid {
             let runKey = "claude:\(sid)"
-            if stoppingClaudeBgJobs.contains(runKey) {
+            if stoppingClaudeBgJobs.contains(runKey) || activeClaudeBgJobs[runKey] != nil {
                 pendingQueues[runKey, default: []].append(request)
                 return AgentActionReceipt(
                     submissionID: request.submissionID,
@@ -926,7 +926,9 @@ final class AgentHubController {
                     route: "claude_bg_cli",
                     sessionID: sid,
                     queued: true,
-                    note: "上一轮回复已完成并正在释放后台占用，已自动排入下一轮发送队列。"
+                    note: stoppingClaudeBgJobs.contains(runKey)
+                        ? "上一轮回复已完成并正在释放后台占用，已自动排入下一轮发送队列。"
+                        : "当前 Claude 首轮建档正在执行，已自动排入下一轮无占用队列。"
                 )
             }
 
@@ -1019,35 +1021,44 @@ final class AgentHubController {
         let cwd = (isResume ? Self.claudeTranscriptCWD(sessionID: sid!) : nil)
             ?? resolveWorkspaceDirectory(hint: request.workspacePath)
 
-        // Prefer official `claude --bg` (writes `entrypoint: "cli"` + `custom-title` -> 100% visible in Claude Desktop sidebar!).
-        do {
-            let launched = try await launchClaudeBackgroundSession(
-                binary: claudeBin,
-                cwd: cwd,
-                title: isResume ? nil : request.title,
-                resumeSessionID: isResume ? sid : nil,
-                forkSession: false,
-                prompt: text
-            )
-            return AgentActionReceipt(
-                submissionID: request.submissionID,
-                ok: true,
-                route: "claude_bg_cli",
-                sessionID: launched.sessionID,
-                queued: false,
-                note: isResume
-                    ? "已续聊官方 Claude 会话，回复完成后将自动释放占用，桌面端随时可继续对话。"
-                    : "已创建官方 Claude 会话，回复完成后将自动释放占用，桌面端对应项目列表立即可见。"
-            )
-        } catch let bgErr {
-            let msg = bgErr.localizedDescription
-            // For brand-new sessions in an untrusted workspace, surface the explicit trust instruction
-            // rather than silently falling back to `-p` (which writes hidden `sdk-cli` and disappears from Desktop).
-            if !isResume && msg.contains("Workspace not trusted") {
-                throw LinkError("目录 \(cwd) 尚未在 Claude CLI 中授权信任。请先在 Mac 终端进入该目录执行一次 `claude` 并确认信任，即可创建同步至桌面端的会话。")
+        // Zero-lock split routing aligned with Claude Desktop's `CliLivenessRegistry` + `scanTranscriptHead`:
+        // 1) Resuming an existing session (`isResume == true`):
+        //    Claude Desktop only checks the FIRST `entrypoint` in the transcript head (first 50 lines) for sidebar
+        //    visibility, and marks a session "running in your terminal" whenever `~/.claude/sessions/<pid>.json` has
+        //    a live PID. Therefore resuming via one-shot `claude -p --resume <sid>` creates ZERO background daemons,
+        //    ZERO `~/.claude/sessions/<pid>.json` lock files, ZERO `~/.claude/jobs/` entries, exits immediately on
+        //    turn completion, and keeps the session 100% visible & unlocked in Claude Desktop!
+        // 2) Creating a brand-new session (`isResume == false`):
+        //    Bootstrap turn 1 via `claude --bg` so the official CLI stamps `entrypoint: "cli"` in the transcript head
+        //    (visible in Claude Desktop's project sidebar), then immediately release via `claude stop` + `claude rm`
+        //    as soon as turn 1 completes so zero background occupancy remains.
+        if !isResume {
+            do {
+                let launched = try await launchClaudeBackgroundSession(
+                    binary: claudeBin,
+                    cwd: cwd,
+                    title: request.title,
+                    resumeSessionID: nil,
+                    forkSession: false,
+                    prompt: text
+                )
+                return AgentActionReceipt(
+                    submissionID: request.submissionID,
+                    ok: true,
+                    route: "claude_bg_cli",
+                    sessionID: launched.sessionID,
+                    queued: false,
+                    note: "已创建官方 Claude 会话，首轮回复完成后将自动停退并彻底释放占用，桌面端项目列表立即可见。"
+                )
+            } catch let bgErr {
+                let msg = bgErr.localizedDescription
+                // For brand-new sessions in an untrusted workspace, surface the explicit trust instruction
+                // rather than silently falling back to `-p` (which writes hidden `sdk-cli` and disappears from Desktop).
+                if msg.contains("Workspace not trusted") {
+                    throw LinkError("目录 \(cwd) 尚未在 Claude CLI 中授权信任。请先在 Mac 终端进入该目录执行一次 `claude` 并确认信任，即可创建同步至桌面端的会话。")
+                }
+                log.debug("Claude --bg fallback to -p: \(msg, privacy: .public)")
             }
-            // If resuming a legacy session in an untrusted folder or running an older CLI without `--bg`, fall back to `-p`.
-            log.debug("Claude --bg fallback to -p: \(msg, privacy: .public)")
         }
 
         let targetSessionID = isResume ? sid! : UUID().uuidString.lowercased()
@@ -1109,8 +1120,82 @@ final class AgentHubController {
             route: "claude_native_cli",
             sessionID: targetSessionID,
             queued: false,
-            note: isResume ? "已续聊官方 Claude 会话（同源写回 ~/.claude）。" : "已新建官方 Claude 会话（同源写回 ~/.claude）。"
+            note: isResume ? "已通过无常驻进程模式续聊官方 Claude 会话，回复完成后零占用、桌面端随时可继续。" : "已新建官方 Claude 会话（同源写回 ~/.claude）。"
         )
+    }
+
+    struct ClaudeBgJobState: Equatable, Sendable {
+        let state: String
+        let inFlightTasks: Int
+        let tokens: Int
+        let timelineLines: Int
+        let sessionID: String?
+        let hasMCPApprovalBlock: Bool
+    }
+
+    nonisolated static func inspectClaudeBgJobState(jobID: String, claudeDir: URL? = nil) -> ClaudeBgJobState? {
+        guard !jobID.isEmpty else { return nil }
+        let root = claudeDir ?? URL(fileURLWithPath: "\(realHome)/.claude", isDirectory: true)
+        let jobDir = root.appendingPathComponent("jobs/\(jobID)", isDirectory: true)
+        let stateURL = jobDir.appendingPathComponent("state.json")
+        guard let data = try? Data(contentsOf: stateURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let state = (obj["state"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let inFlightDict = obj["inFlight"] as? [String: Any]
+        let inFlightTasks = (inFlightDict?["tasks"] as? Int) ?? (inFlightDict?["queued"] as? Int) ?? 0
+        let tokens = (obj["tokens"] as? Int) ?? 0
+        let sid = (obj["sessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasMCPBlock = obj["mcpApprovalBlock"] != nil
+        let timelineURL = jobDir.appendingPathComponent("timeline.jsonl")
+        let timelineLines: Int = {
+            guard let raw = try? String(contentsOf: timelineURL, encoding: .utf8) else { return 0 }
+            return raw.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
+        }()
+        return ClaudeBgJobState(
+            state: state,
+            inFlightTasks: inFlightTasks,
+            tokens: tokens,
+            timelineLines: timelineLines,
+            sessionID: (sid?.isEmpty == false) ? sid : nil,
+            hasMCPApprovalBlock: hasMCPBlock
+        )
+    }
+
+    nonisolated static func shouldReleaseClaudeBgJob(
+        jobState: ClaudeBgJobState?,
+        liveStatus: String?,
+        turnFinishedOnDisk: Bool,
+        sawBusyOrWorking: Bool,
+        idleAfterBusyPolls: Int,
+        elapsedSeconds: Int
+    ) -> Bool {
+        // Never kill mid-turn while daemon or session explicitly reports active execution.
+        if liveStatus == "busy" || jobState?.state == "working" || (jobState?.inFlightTasks ?? 0) > 0 {
+            return false
+        }
+        // Signal 1: Official `~/.claude/jobs/<jobID>/state.json` confirms turn produced output and settled.
+        if let js = jobState {
+            let settled = (js.state == "done" || js.state == "blocked" || js.state == "failed")
+            let producedOutput = (js.tokens > 0 || js.timelineLines > 0)
+            if settled && producedOutput && js.inFlightTasks == 0 {
+                return true
+            }
+            // Release quickly if an interactive project MCP approval dialog is blocking the headless daemon forever.
+            if js.hasMCPApprovalBlock && elapsedSeconds >= 8 {
+                return true
+            }
+        }
+        // Signal 2: Newly appended `.jsonl` lines show explicit turn end (`end_turn`/`turn_duration`/`stop_hook_summary`).
+        if turnFinishedOnDisk {
+            return true
+        }
+        // Signal 3: Observed active work followed by 3 consecutive idle polls (handles aborted/empty turns).
+        if sawBusyOrWorking && idleAfterBusyPolls >= 3 {
+            return true
+        }
+        return false
     }
 
     private func launchClaudeBackgroundSession(
@@ -1151,9 +1236,14 @@ final class AgentHubController {
         let jobID = Self.extractClaudeBgJobID(from: output.stdout + "\n" + output.stderr) ?? ""
         var resolvedSessionID = (!forkSession ? resumeSessionID : nil) ?? ""
 
-        // Poll `~/.claude/sessions/*.json` briefly (up to 2.5s) to map the 8-char jobId to the full 36-char official sessionId.
+        // Poll both `~/.claude/jobs/<jobID>/state.json` and `~/.claude/sessions/*.json` (up to 3.0s)
+        // to map the 8-char jobId to the full 36-char official sessionId without failing during spare-slot claim.
         if !jobID.isEmpty && (resolvedSessionID.isEmpty || forkSession) {
-            for _ in 0..<25 {
+            for _ in 0..<30 {
+                if let jobSID = Self.inspectClaudeBgJobState(jobID: jobID)?.sessionID, !jobSID.isEmpty {
+                    resolvedSessionID = jobSID
+                    break
+                }
                 let live = AgentHubReader.inspectClaudeLiveSessions()
                 if let match = live.first(where: { $0.value.jobID == jobID || $0.key.hasPrefix(jobID) }) {
                     resolvedSessionID = match.key
@@ -1176,8 +1266,8 @@ final class AgentHubController {
                 startedAt: Date(),
                 baselineOffset: baselineOffset
             )
-            // Monitor turn completion, automatically release `~/.claude/sessions/<pid>.json` lock via `claude stop`,
-            // and drain any queued follow-up sends cleanly without leaving Desktop locked in "running in terminal".
+            // Monitor turn completion via both `jobs/<jobID>/state.json` and transcript lines, then immediately
+            // execute `claude stop <jobID>` + `claude rm <jobID>` so Desktop never shows "running in your terminal".
             Task { @MainActor [weak self] in
                 await self?.watchClaudeBgJobAndAutoRelease(
                     key: finalKey,
@@ -1198,11 +1288,13 @@ final class AgentHubController {
         binary: String,
         baselineOffset: UInt64
     ) async {
-        // Watch up to 60 minutes (1s cadence for first 60s, 2s thereafter) so long refactors/tool turns finish cleanly
-        // and still release the writer lock immediately once the turn completes.
-        var sawBusy = false
+        // Watch up to 60 minutes (1s cadence for first 60s, 2s thereafter).
+        // CRITICAL: Never abort early during the first 20s startup grace window just because `inspectClaudeLiveSessions()`
+        // returns nil while the daemon transitions a `spare: true` slot into the claimed session.
+        var sawBusyOrWorking = false
         var idleAfterBusyPolls = 0
         var elapsedSeconds = 0
+        var resolvedSID = sessionID
 
         while elapsedSeconds < 3600 {
             let sleepSec = elapsedSeconds < 60 ? 1 : 2
@@ -1210,42 +1302,57 @@ final class AgentHubController {
             elapsedSeconds += sleepSec
 
             guard activeClaudeBgJobs[key]?.jobID == jobID else { return }
-            let live = AgentHubReader.inspectClaudeLiveSessions()[sessionID]
-            guard let live else {
-                activeClaudeBgJobs.removeValue(forKey: key)
-                drainNextQueuedSend(forKey: key, desktop: lastDesktopBridge)
-                return
+
+            let jobState = Self.inspectClaudeBgJobState(jobID: jobID)
+            if let jsID = jobState?.sessionID, !jsID.isEmpty, jsID.count > resolvedSID.count {
+                resolvedSID = jsID
+            }
+            let liveMap = AgentHubReader.inspectClaudeLiveSessions()
+            let live = liveMap[resolvedSID]
+                ?? liveMap.values.first(where: { $0.jobID == jobID })
+
+            if live == nil && jobState == nil {
+                // Only assume the job already vanished after the startup grace window.
+                if elapsedSeconds >= 20 {
+                    activeClaudeBgJobs.removeValue(forKey: key)
+                    drainNextQueuedSend(forKey: key, desktop: lastDesktopBridge)
+                    return
+                }
+                continue
             }
 
-            if live.status == "busy" {
-                sawBusy = true
+            if live?.status == "busy" || jobState?.state == "working" || (jobState?.inFlightTasks ?? 0) > 0 {
+                sawBusyOrWorking = true
                 idleAfterBusyPolls = 0
                 continue
             }
 
             let turnFinishedOnDisk = Self.hasClaudeTurnFinishedSince(
-                sessionID: sessionID,
+                sessionID: resolvedSID,
                 baselineOffset: baselineOffset
             )
-            if sawBusy {
+            if sawBusyOrWorking {
                 idleAfterBusyPolls += 1
             }
 
-            // Release only when either:
-            // 1) The newly appended transcript lines show explicit turn completion (`end_turn`/`turn_duration`/`stop_hook_summary`)
-            //    and not inFlight (handles ultra-fast replies that complete between polls), OR
-            // 2) We observed `busy` followed by 3 consecutive `idle` polls (handles aborted/error turns gracefully).
-            let readyToRelease = turnFinishedOnDisk || (sawBusy && idleAfterBusyPolls >= 3)
+            let readyToRelease = Self.shouldReleaseClaudeBgJob(
+                jobState: jobState,
+                liveStatus: live?.status,
+                turnFinishedOnDisk: turnFinishedOnDisk,
+                sawBusyOrWorking: sawBusyOrWorking,
+                idleAfterBusyPolls: idleAfterBusyPolls,
+                elapsedSeconds: elapsedSeconds
+            )
             guard readyToRelease else { continue }
 
             stoppingClaudeBgJobs.insert(key)
-            let stopped = await Self.stopClaudeBackgroundJob(binary: binary, jobID: jobID, pid: live.pid)
+            let stopped = await Self.stopClaudeBackgroundJob(binary: binary, jobID: jobID, pid: live?.pid)
             stoppingClaudeBgJobs.remove(key)
 
             if activeClaudeBgJobs[key]?.jobID == jobID {
                 activeClaudeBgJobs.removeValue(forKey: key)
             }
-            log.info("claude_bg_auto_released sid=\(sessionID, privacy: .public) job=\(jobID, privacy: .public) stopped=\(stopped)")
+            log.info("claude_bg_auto_released sid=\(resolvedSID, privacy: .public) job=\(jobID, privacy: .public) stopped=\(stopped)")
             if !(pendingQueues[key]?.isEmpty ?? true) {
                 drainNextQueuedSend(forKey: key, desktop: lastDesktopBridge)
             }
@@ -1313,7 +1420,9 @@ final class AgentHubController {
             }
             guard sawNewReplyOrEnd else { return false }
             let eval = AgentWatchInspector.analyzeClaudeTranscriptLines(lines, mtime: mtime, isLive: true)
-            return !eval.inFlight && eval.sawExplicitEnd && !eval.hasPendingTodos
+            // Do not hold the background lock open simply because a planning turn emitted pending todos;
+            // once the model explicitly ended the turn (`end_turn`/`turn_duration`/`stop_hook_summary`), release at once.
+            return !eval.inFlight && eval.sawExplicitEnd
         } catch {
             return false
         }
@@ -1339,21 +1448,45 @@ final class AgentHubController {
         jobID: String,
         pid: pid_t?
     ) async -> Bool {
+        let env = buildCleanNativeEnvironment(stripClaudeHost: true)
         _ = try? await runShortCommand(
             binary: binary,
             args: ["stop", jobID],
             cwd: realHome,
-            environment: buildCleanNativeEnvironment(stripClaudeHost: true),
+            environment: env,
             timeoutSeconds: 10
         )
-        guard let pid, pid > 1 else { return true }
-        for _ in 0..<25 {
-            if !AgentHubReader.isProcessAliveNonZombie(pid) {
-                return true
+        var processStopped = true
+        if let pid, pid > 1 {
+            processStopped = false
+            for _ in 0..<25 {
+                if !AgentHubReader.isProcessAliveNonZombie(pid) {
+                    processStopped = true
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(100))
             }
-            try? await Task.sleep(for: .milliseconds(100))
+            if !processStopped {
+                // Escalate cleanly with SIGTERM so no lingering `--bg` process keeps `~/.claude/sessions/<pid>.json` locked.
+                _ = Darwin.kill(pid, SIGTERM)
+                for _ in 0..<15 {
+                    if !AgentHubReader.isProcessAliveNonZombie(pid) {
+                        processStopped = true
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+            }
         }
-        return !AgentHubReader.isProcessAliveNonZombie(pid)
+        // Remove the stopped background entry from `~/.claude/jobs/<jobID>` (`claude rm` strictly preserves the `.jsonl` transcript).
+        _ = try? await runShortCommand(
+            binary: binary,
+            args: ["rm", jobID],
+            cwd: realHome,
+            environment: env,
+            timeoutSeconds: 8
+        )
+        return processStopped
     }
 
     nonisolated static func extractClaudeBgJobID(from output: String) -> String? {
