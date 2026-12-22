@@ -277,12 +277,27 @@ enum MarkdownChunk: Identifiable {
 // MARK: - Full-Featured Markdown Parser (Headings, Lists, Tasks, Quotes, Fenced Code, Rules, Inline, Tables)
 
 enum AgentMarkdownParser {
+    private final class CachedChunksBox: NSObject {
+        let chunks: [MarkdownChunk]
+        init(_ chunks: [MarkdownChunk]) { self.chunks = chunks }
+    }
+
+    private static let chunkCache: NSCache<NSString, CachedChunksBox> = {
+        let cache = NSCache<NSString, CachedChunksBox>()
+        cache.countLimit = 256
+        return cache
+    }()
+
     private struct LineSlice {
         let text: String
         let rawRange: NSRange // UTF-16 range inside normalized source
     }
 
-    static func parseChunks(markdown rawInput: String, theme: AgentMarkdownTheme) -> [MarkdownChunk] {
+    static func parseChunks(markdown rawInput: String, theme: AgentMarkdownTheme, cacheKeyPrefix: String = "") -> [MarkdownChunk] {
+        let key: NSString? = cacheKeyPrefix.isEmpty ? nil : NSString(string: "\(cacheKeyPrefix)\u{0}\(rawInput)")
+        if let key, let cached = chunkCache.object(forKey: key) {
+            return cached.chunks
+        }
         let normalized = rawInput
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -358,6 +373,9 @@ enum AgentMarkdownParser {
             idx += 1
         }
         flushTextAccumulator()
+        if let key {
+            chunkCache.setObject(CachedChunksBox(chunks), forKey: key)
+        }
         return chunks
     }
 
@@ -1123,6 +1141,7 @@ struct SelectableMarkdownTextView: UIViewRepresentable {
             let savedSelection = uiView.selectedRange
             uiView.attributedText = run.attributed
             context.coordinator.lastRenderedMarkdown = run.rawMarkdown
+            context.coordinator.lastFittedSize = .zero
             if savedSelection.length > 0 && savedSelection.location + savedSelection.length <= run.attributed.length {
                 uiView.selectedRange = savedSelection
             }
@@ -1137,6 +1156,13 @@ struct SelectableMarkdownTextView: UIViewRepresentable {
             if uiView.bounds.width > 20 { return uiView.bounds.width }
             return fallbackWidth
         }()
+        let coord = context.coordinator
+        if coord.lastFittedSize.height > 0,
+           coord.lastSizeMarkdown == run.rawMarkdown,
+           coord.lastSizeHugWidth == hugWidth,
+           abs(coord.lastSizeWidth - maxWidth) < 0.5 {
+            return coord.lastFittedSize
+        }
         let fitted = uiView.sizeThatFits(CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
         let finalWidth: CGFloat
         if hugWidth {
@@ -1147,12 +1173,21 @@ struct SelectableMarkdownTextView: UIViewRepresentable {
         } else {
             finalWidth = maxWidth
         }
-        return CGSize(width: finalWidth, height: ceil(max(18, fitted.height)))
+        let resolved = CGSize(width: finalWidth, height: ceil(max(18, fitted.height)))
+        coord.lastSizeWidth = maxWidth
+        coord.lastSizeMarkdown = run.rawMarkdown
+        coord.lastSizeHugWidth = hugWidth
+        coord.lastFittedSize = resolved
+        return resolved
     }
 
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: SelectableMarkdownTextView
         var lastRenderedMarkdown: String = ""
+        var lastSizeWidth: CGFloat = 0
+        var lastSizeMarkdown: String = ""
+        var lastSizeHugWidth: Bool = false
+        var lastFittedSize: CGSize = .zero
 
         init(parent: SelectableMarkdownTextView) {
             self.parent = parent
@@ -1224,8 +1259,8 @@ struct SelectableMarkdownTextView: UIViewRepresentable {
 
 // MARK: - Complete Message Markdown View (Rich Text + Horizontally Scrollable Tables)
 
-struct AgentMarkdownMessageView: View {
-    enum Tone {
+struct AgentMarkdownMessageView: View, Equatable {
+    enum Tone: Equatable {
         case standard
         case onDark
     }
@@ -1236,12 +1271,17 @@ struct AgentMarkdownMessageView: View {
     let onCopyFeedback: (String) -> Void
     let onShareSelection: (String, String) -> Void
 
+    static func == (lhs: AgentMarkdownMessageView, rhs: AgentMarkdownMessageView) -> Bool {
+        lhs.markdown == rhs.markdown && lhs.tone == rhs.tone && lhs.hugWidth == rhs.hugWidth
+    }
+
     private var theme: AgentMarkdownTheme {
         tone == .onDark ? .onDark : .standard
     }
 
     var body: some View {
-        let chunks = AgentMarkdownParser.parseChunks(markdown: markdown, theme: theme)
+        let cachePrefix = tone == .onDark ? "D" : "S"
+        let chunks = AgentMarkdownParser.parseChunks(markdown: markdown, theme: theme, cacheKeyPrefix: cachePrefix)
         let shouldHug = hugWidth && chunks.count == 1 && !chunks.contains(where: { if case .table = $0 { return true } else { return false } })
         VStack(alignment: .leading, spacing: 10) {
             ForEach(chunks) { chunk in

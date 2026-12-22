@@ -24,12 +24,16 @@ final class AgentHubStore: ObservableObject {
     @Published private(set) var loadingSessions: Bool = false
     @Published private(set) var activeSession: AgentSessionSummary?
     @Published private(set) var feedItems: [AgentFeedItem] = []
+    /// Increments only when feed content mutates (new item OR streaming text growth) for zero-jank bottom pinning.
+    @Published private(set) var streamContentVersion: Int = 0
     @Published private(set) var loadingFeed: Bool = false
     @Published private(set) var sending: Bool = false
     @Published private(set) var lastReceiptNote: String = ""
     @Published private(set) var errorMessage: String = ""
-    /// Per-session composer draft text keyed by `AgentSessionSummary.id` (`"<provider>:<sessionID>"`).
-    @Published var draftsBySessionID: [String: String] = [:]
+    /// Non-published per-session draft store so typing into the composer NEVER triggers full-feed SwiftUI redraws.
+    var draftsBySessionID: [String: String] = [:]
+    /// Bumped only when an external action (selection share / send clear) updates a session draft.
+    @Published private(set) var externalDraftRevision: Int = 0
     /// When set, `AgentHubSheet` automatically navigates to this session (e.g. after sharing or forking).
     @Published var pendingNavigationSession: AgentSessionSummary? = nil
 
@@ -127,6 +131,7 @@ final class AgentHubStore: ObservableObject {
     func applySharedText(_ text: String, toSessionID sessionGlobalID: String, mode: AgentDraftInsertMode) {
         let current = draftsBySessionID[sessionGlobalID] ?? ""
         draftsBySessionID[sessionGlobalID] = Self.mergeDraft(existing: current, incoming: text, mode: mode)
+        externalDraftRevision &+= 1
     }
 
     func applySharedTextToMainDraft(_ text: String, mode: AgentDraftInsertMode) {
@@ -201,8 +206,10 @@ final class AgentHubStore: ObservableObject {
             )
             guard let feed = snap.agentFeed, activeSession?.id == current.id else { return }
             let guardedSession = applyStatusGuard(feed.session)
-            activeSession = guardedSession
-            if let idx = sessions.firstIndex(where: { $0.id == guardedSession.id }) {
+            if activeSession != guardedSession {
+                activeSession = guardedSession
+            }
+            if let idx = sessions.firstIndex(where: { $0.id == guardedSession.id }), sessions[idx] != guardedSession {
                 sessions[idx] = guardedSession
             }
             let incomingUserTexts = Set(
@@ -216,9 +223,15 @@ final class AgentHubStore: ObservableObject {
                     guard item.id.hasPrefix("local-") else { return true }
                     return !incomingUserTexts.contains(item.text.trimmingCharacters(in: .whitespacesAndNewlines))
                 }
-            feedItems = AgentTimelineMerger.merge(existing: prunedExisting, incoming: feed.items, reset: feed.reset)
+            let merged = AgentTimelineMerger.merge(existing: prunedExisting, incoming: feed.items, reset: feed.reset)
+            if merged != feedItems {
+                feedItems = merged
+                streamContentVersion &+= 1
+            }
             feedOffset = feed.offset
-            errorMessage = ""
+            if !errorMessage.isEmpty {
+                errorMessage = ""
+            }
         } catch {
             if initial {
                 errorMessage = error.localizedDescription
@@ -246,6 +259,7 @@ final class AgentHubStore: ObservableObject {
             timestamp: Int64(Date().timeIntervalSince1970)
         )
         feedItems.append(optimistic)
+        streamContentVersion &+= 1
 
         let req = AgentSendRequest(
             submissionID: submissionID,
@@ -265,6 +279,7 @@ final class AgentHubStore: ObservableObject {
                 feedItems[idx].state = "done"
             }
             setDraftText("", for: current.id)
+            externalDraftRevision &+= 1
             await fetchFeedOnce(initial: false)
             Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(1200))

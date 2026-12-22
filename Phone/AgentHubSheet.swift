@@ -319,6 +319,272 @@ private struct AgentSessionRow: View {
     }
 }
 
+// MARK: - Native UIScrollView Real-Time Bottom Pinner (Eliminates Streaming Push-Up & Keyboard Clip)
+
+private struct AgentFeedScrollPinBridge: UIViewRepresentable {
+    let streamContentVersion: Int
+    let forceScrollToBottomToken: Int
+    let onPinnedChanged: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPinnedChanged: onPinnedChanged)
+    }
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.isHidden = true
+        view.isUserInteractionEnabled = false
+        view.onAttached = { [weak coord = context.coordinator] anchor in
+            coord?.attachIfNeeded(from: anchor)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        let coord = context.coordinator
+        coord.onPinnedChanged = onPinnedChanged
+        coord.attachIfNeeded(from: uiView)
+
+        if coord.lastForceToken != forceScrollToBottomToken {
+            coord.lastForceToken = forceScrollToBottomToken
+            coord.setPinned(true, notify: true)
+            coord.scrollToBottomNow(animated: true)
+            return
+        }
+
+        if coord.lastStreamVersion != streamContentVersion {
+            coord.lastStreamVersion = streamContentVersion
+            if coord.isPinnedToBottom {
+                DispatchQueue.main.async {
+                    coord.scrollToBottomNow(animated: false)
+                }
+            }
+        }
+    }
+
+    final class AnchorView: UIView {
+        var onAttached: ((UIView) -> Void)?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { onAttached?(self) }
+        }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if window != nil { onAttached?(self) }
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var onPinnedChanged: (Bool) -> Void
+        var isPinnedToBottom: Bool = true
+        var lastStreamVersion: Int = -1
+        var lastForceToken: Int = 0
+
+        private weak var scrollView: UIScrollView?
+        private var contentSizeObs: NSKeyValueObservation?
+        private var boundsObs: NSKeyValueObservation?
+        private var contentOffsetObs: NSKeyValueObservation?
+        private var isProgrammaticScroll: Bool = false
+
+        init(onPinnedChanged: @escaping (Bool) -> Void) {
+            self.onPinnedChanged = onPinnedChanged
+        }
+
+        deinit {
+            contentSizeObs?.invalidate()
+            boundsObs?.invalidate()
+            contentOffsetObs?.invalidate()
+        }
+
+        func attachIfNeeded(from view: UIView) {
+            guard scrollView == nil else { return }
+            var cursor = view.superview
+            while let cur = cursor {
+                if let sv = cur as? UIScrollView {
+                    bind(to: sv)
+                    return
+                }
+                cursor = cur.superview
+            }
+        }
+
+        private func bind(to sv: UIScrollView) {
+            scrollView = sv
+            contentSizeObs = sv.observe(\.contentSize, options: [.new]) { [weak self, weak sv] _, _ in
+                guard let self, let sv, self.isPinnedToBottom else { return }
+                guard !sv.isTracking && !sv.isDragging && !sv.isDecelerating else { return }
+                DispatchQueue.main.async { [weak self, weak sv] in
+                    guard let self, let sv, self.isPinnedToBottom else { return }
+                    guard !sv.isTracking && !sv.isDragging && !sv.isDecelerating else { return }
+                    self.scrollToBottomNow(animated: false)
+                }
+            }
+            boundsObs = sv.observe(\.bounds, options: [.new]) { [weak self, weak sv] _, _ in
+                guard let self, let sv, self.isPinnedToBottom else { return }
+                guard !sv.isTracking && !sv.isDragging else { return }
+                DispatchQueue.main.async { [weak self, weak sv] in
+                    guard let self, let sv, self.isPinnedToBottom else { return }
+                    guard !sv.isTracking && !sv.isDragging else { return }
+                    self.scrollToBottomNow(animated: false)
+                }
+            }
+            contentOffsetObs = sv.observe(\.contentOffset, options: [.new]) { [weak self, weak sv] _, _ in
+                guard let self, let sv, !self.isProgrammaticScroll else { return }
+                guard sv.contentSize.height > sv.bounds.height else {
+                    if !self.isPinnedToBottom { self.setPinned(true, notify: true) }
+                    return
+                }
+                let maxY = max(
+                    -sv.adjustedContentInset.top,
+                    sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.height
+                )
+                let distanceFromBottom = max(0, maxY - sv.contentOffset.y)
+                if (sv.isTracking || sv.isDragging) && distanceFromBottom > 72 {
+                    self.setPinned(false, notify: true)
+                } else if distanceFromBottom <= 32 && !self.isPinnedToBottom {
+                    self.setPinned(true, notify: true)
+                }
+            }
+            if isPinnedToBottom {
+                DispatchQueue.main.async { [weak self] in
+                    self?.scrollToBottomNow(animated: false)
+                }
+            }
+        }
+
+        func setPinned(_ pinned: Bool, notify: Bool) {
+            guard isPinnedToBottom != pinned else { return }
+            isPinnedToBottom = pinned
+            if notify {
+                let cb = onPinnedChanged
+                DispatchQueue.main.async { cb(pinned) }
+            }
+        }
+
+        func scrollToBottomNow(animated: Bool) {
+            guard let sv = scrollView, sv.bounds.height > 0 else { return }
+            let maxY = max(
+                -sv.adjustedContentInset.top,
+                sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.height
+            )
+            guard abs(sv.contentOffset.y - maxY) > 1.0 else { return }
+            isProgrammaticScroll = true
+            sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: maxY), animated: animated)
+            isProgrammaticScroll = false
+        }
+    }
+}
+
+private struct AgentPRComposerBar: View {
+    @ObservedObject var store: AgentHubStore
+    let sessionID: String
+    let summary: AgentSessionSummary
+    let isReadOnly: Bool
+    let resolvedWorkspacePath: String
+    let focusRequestToken: Int
+    let onSentMessage: () -> Void
+    let onOpenNewSession: (NewSessionLaunchConfig) -> Void
+
+    @State private var draft: String = ""
+    @FocusState private var composerFocused: Bool
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            let placeholder = isReadOnly
+                ? "当前会话只读（防分叉）· 可先拟稿后点上方分支/新建…"
+                : "直接发送指令到官方会话（支持 Markdown）…"
+            TextField(placeholder, text: $draft, axis: .vertical)
+                .lineLimit(1...8)
+                .font(.subheadline)
+                .focused($composerFocused)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.5)
+                }
+
+            let hasText = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let canSendDirectly = hasText && !store.sending && !isReadOnly
+            Button {
+                if isReadOnly {
+                    AgentHubStyle.tapHaptic(.light)
+                    if summary.provider == "claude" {
+                        onOpenNewSession(NewSessionLaunchConfig(
+                            provider: "claude",
+                            workspacePath: resolvedWorkspacePath,
+                            forkFromSession: summary,
+                            initialPrompt: draft
+                        ))
+                    } else {
+                        onOpenNewSession(NewSessionLaunchConfig(
+                            provider: summary.provider,
+                            workspacePath: resolvedWorkspacePath,
+                            forkFromSession: nil,
+                            initialPrompt: draft
+                        ))
+                    }
+                    return
+                }
+                let text = draft
+                draft = ""
+                composerFocused = false
+                onSentMessage()
+                AgentHubStyle.tapHaptic(.medium)
+                Task {
+                    let ok = await store.sendMessage(text)
+                    if !ok { draft = text }
+                }
+            } label: {
+                Group {
+                    if store.sending {
+                        ProgressView().tint(.white).controlSize(.small)
+                    } else if isReadOnly {
+                        Image(systemName: summary.provider == "claude" ? "arrow.triangle.branch" : "lock.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                    } else {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                }
+                .frame(width: 38, height: 38)
+                .background(
+                    isReadOnly
+                        ? (hasText ? AgentHubStyle.statusApproval : Color.secondary.opacity(0.3))
+                        : (canSendDirectly ? AgentHubStyle.accent : Color.secondary.opacity(0.3)),
+                    in: Circle()
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(isReadOnly ? (!hasText || store.sending) : !canSendDirectly)
+            .accessibilityLabel(isReadOnly ? "以分支或新会话发送" : "发送指令")
+        }
+        .padding(.horizontal, AgentHubStyle.spaceM)
+        .padding(.vertical, 10)
+        .background(Color(uiColor: .systemBackground))
+        .onAppear {
+            draft = store.draftText(for: sessionID)
+        }
+        .onChange(of: draft) { _, newValue in
+            if store.draftText(for: sessionID) != newValue {
+                store.setDraftText(newValue, for: sessionID)
+            }
+        }
+        .onChange(of: store.externalDraftRevision) { _, _ in
+            let next = store.draftText(for: sessionID)
+            if draft != next { draft = next }
+        }
+        .onChange(of: focusRequestToken) { _, _ in
+            let next = store.draftText(for: sessionID)
+            if draft != next { draft = next }
+            composerFocused = true
+        }
+    }
+}
+
 // MARK: - Interactive Feed View (No-Video Conversation + Occupancy Guidance + Sharing + Composer)
 
 private struct AgentSessionFeedView: View {
@@ -331,13 +597,15 @@ private struct AgentSessionFeedView: View {
     let onOpenNewSession: (NewSessionLaunchConfig) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var draft: String = ""
+    @State private var isPinnedToBottom = true
+    @State private var unseenUpdateCount = 0
+    @State private var forceScrollToBottomToken = 0
+    @State private var composerFocusToken = 0
     @State private var expandedClusters: Set<String> = []
     @State private var toastMessage: String?
     @State private var toastDismissTask: Task<Void, Never>?
     @State private var sharePayload: SelectionSharePayload?
     @State private var previewImage: AgentFeedImage?
-    @FocusState private var composerFocused: Bool
 
     private func showTransientToast(_ message: String) {
         toastDismissTask?.cancel()
@@ -456,47 +724,107 @@ private struct AgentSessionFeedView: View {
             }
 
             ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        if store.loadingFeed && store.feedItems.isEmpty {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                Text("正在加载同源对话记录…")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 40)
-                        } else if timelineBlocks.isEmpty {
-                            ContentUnavailableView("暂无对话条目", systemImage: "text.bubble")
+                ZStack(alignment: .bottomTrailing) {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 12) {
+                            if store.loadingFeed && store.feedItems.isEmpty {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                    Text("正在加载同源对话记录…")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity)
                                 .padding(.top, 40)
-                        } else {
-                            ForEach(timelineBlocks) { block in
-                                switch block {
-                                case .message(let item):
-                                    feedMessageView(item)
-                                        .id(block.id)
-                                case .stepCluster(let id, let items, let isLive):
-                                    stepClusterView(id: id, items: items, defaultExpanded: isLive)
-                                        .id(block.id)
+                            } else if timelineBlocks.isEmpty {
+                                ContentUnavailableView("暂无对话条目", systemImage: "text.bubble")
+                                    .padding(.top, 40)
+                            } else {
+                                ForEach(timelineBlocks) { block in
+                                    switch block {
+                                    case .message(let item):
+                                        feedMessageView(item)
+                                            .id(block.id)
+                                    case .stepCluster(let id, let items, let isLive):
+                                        stepClusterView(id: id, items: items, defaultExpanded: isLive)
+                                            .id(block.id)
+                                    }
                                 }
                             }
+                            Color.clear.frame(height: 8).id("feed-bottom")
                         }
-                        Color.clear.frame(height: 8).id("feed-bottom")
+                        .padding(.horizontal, AgentHubStyle.spaceM)
+                        .padding(.vertical, 12)
+                        .background(
+                            AgentFeedScrollPinBridge(
+                                streamContentVersion: store.streamContentVersion,
+                                forceScrollToBottomToken: forceScrollToBottomToken,
+                                onPinnedChanged: { pinned in
+                                    if isPinnedToBottom != pinned {
+                                        isPinnedToBottom = pinned
+                                    }
+                                    if pinned && unseenUpdateCount != 0 {
+                                        unseenUpdateCount = 0
+                                    }
+                                }
+                            )
+                        )
                     }
-                    .padding(.horizontal, AgentHubStyle.spaceM)
-                    .padding(.vertical, 12)
+
+                    if !isPinnedToBottom && !timelineBlocks.isEmpty {
+                        Button {
+                            AgentHubStyle.tapHaptic(.light)
+                            isPinnedToBottom = true
+                            unseenUpdateCount = 0
+                            forceScrollToBottomToken += 1
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo("feed-bottom", anchor: .bottom)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: 11.5, weight: .bold))
+                                Text(unseenUpdateCount > 0 ? "\(unseenUpdateCount) 条更新" : "回到底部")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay {
+                                Capsule().strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.75)
+                            }
+                            .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 8, y: 3)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 12)
+                        .accessibilityLabel("滚动到对话底部")
+                    }
                 }
-                .onChange(of: store.feedItems.count) { _, _ in
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        proxy.scrollTo("feed-bottom", anchor: .bottom)
+                .onChange(of: store.streamContentVersion) { _, _ in
+                    if !isPinnedToBottom {
+                        unseenUpdateCount += 1
                     }
                 }
             }
 
             Divider()
 
-            composerBar
+            AgentPRComposerBar(
+                store: store,
+                sessionID: initialSummary.id,
+                summary: summary,
+                isReadOnly: isReadOnly,
+                resolvedWorkspacePath: resolvedWorkspacePath,
+                focusRequestToken: composerFocusToken,
+                onSentMessage: {
+                    isPinnedToBottom = true
+                    unseenUpdateCount = 0
+                    forceScrollToBottomToken += 1
+                },
+                onOpenNewSession: onOpenNewSession
+            )
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .overlay(alignment: .top) {
@@ -536,9 +864,8 @@ private struct AgentSessionFeedView: View {
                 store: store,
                 currentSession: summary,
                 payload: payload,
-                onDeliveredToCurrent: { merged, modeLabel in
-                    draft = merged
-                    composerFocused = true
+                onDeliveredToCurrent: { _, modeLabel in
+                    composerFocusToken += 1
                     showTransientToast("已\(modeLabel)到当前会话输入框")
                 },
                 onDeliveredToOtherSession: { target, modeLabel in
@@ -558,19 +885,7 @@ private struct AgentSessionFeedView: View {
             AgentFeedImageLightboxView(image: img)
         }
         .onAppear {
-            draft = store.draftText(for: initialSummary.id)
             store.openSession(initialSummary)
-        }
-        .onChange(of: draft) { _, newValue in
-            if store.draftText(for: initialSummary.id) != newValue {
-                store.setDraftText(newValue, for: initialSummary.id)
-            }
-        }
-        .onChange(of: store.draftsBySessionID[initialSummary.id]) { _, synced in
-            let next = synced ?? ""
-            if draft != next {
-                draft = next
-            }
         }
         .onDisappear {
             toastDismissTask?.cancel()
@@ -681,7 +996,7 @@ private struct AgentSessionFeedView: View {
                                 provider: "claude",
                                 workspacePath: resolvedWorkspacePath,
                                 forkFromSession: summary,
-                                initialPrompt: draft
+                                initialPrompt: store.draftText(for: initialSummary.id)
                             ))
                         } label: {
                             Label("复制分支续聊", systemImage: "arrow.triangle.branch")
@@ -700,7 +1015,7 @@ private struct AgentSessionFeedView: View {
                             provider: summary.provider,
                             workspacePath: resolvedWorkspacePath,
                             forkFromSession: nil,
-                            initialPrompt: draft
+                            initialPrompt: store.draftText(for: initialSummary.id)
                         ))
                     } label: {
                         Label("同目录新建会话", systemImage: "plus.circle")
@@ -961,84 +1276,6 @@ private struct AgentSessionFeedView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.75)
         }
-    }
-
-    private var composerBar: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            let placeholder = isReadOnly
-                ? "当前会话只读（防分叉）· 可先拟稿后点上方分支/新建…"
-                : "直接发送指令到官方会话（支持 Markdown）…"
-            TextField(placeholder, text: $draft, axis: .vertical)
-                .lineLimit(1...8)
-                .font(.subheadline)
-                .focused($composerFocused)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.5)
-                }
-
-            let hasText = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            let canSendDirectly = hasText && !store.sending && !isReadOnly
-            Button {
-                if isReadOnly {
-                    AgentHubStyle.tapHaptic(.light)
-                    if summary.provider == "claude" {
-                        onOpenNewSession(NewSessionLaunchConfig(
-                            provider: "claude",
-                            workspacePath: resolvedWorkspacePath,
-                            forkFromSession: summary,
-                            initialPrompt: draft
-                        ))
-                    } else {
-                        onOpenNewSession(NewSessionLaunchConfig(
-                            provider: summary.provider,
-                            workspacePath: resolvedWorkspacePath,
-                            forkFromSession: nil,
-                            initialPrompt: draft
-                        ))
-                    }
-                    return
-                }
-                let text = draft
-                draft = ""
-                composerFocused = false
-                AgentHubStyle.tapHaptic(.medium)
-                Task {
-                    let ok = await store.sendMessage(text)
-                    if !ok { draft = text }
-                }
-            } label: {
-                Group {
-                    if store.sending {
-                        ProgressView().tint(.white).controlSize(.small)
-                    } else if isReadOnly {
-                        Image(systemName: summary.provider == "claude" ? "arrow.triangle.branch" : "lock.fill")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                    } else {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
-                }
-                .frame(width: 38, height: 38)
-                .background(
-                    isReadOnly
-                        ? (hasText ? AgentHubStyle.statusApproval : Color.secondary.opacity(0.3))
-                        : (canSendDirectly ? AgentHubStyle.accent : Color.secondary.opacity(0.3)),
-                    in: Circle()
-                )
-            }
-            .buttonStyle(.plain)
-            .disabled(isReadOnly ? (!hasText || store.sending) : !canSendDirectly)
-            .accessibilityLabel(isReadOnly ? "以分支或新会话发送" : "发送指令")
-        }
-        .padding(.horizontal, AgentHubStyle.spaceM)
-        .padding(.vertical, 10)
-        .background(Color(uiColor: .systemBackground))
     }
 }
 
