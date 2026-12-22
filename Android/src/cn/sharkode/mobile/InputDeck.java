@@ -11,13 +11,13 @@ import java.util.*;
 final class InputDeck extends LinearLayout {
     interface Output {void send(String kind,Object... parameters);}
     private final Output out;
-    private final boolean windows,windowsKeys;
+    private final boolean windows,windowsKeys,includePad;
     private final LinearLayout keys;
     private boolean shift,caps,extended;
     private final LinkedHashSet<String> mods=new LinkedHashSet<>();
     InputDeck(Context c,boolean windows,Output out){this(c,windows,out,true);}
     InputDeck(Context c,boolean windows,Output out,boolean includePad){
-        super(c);this.windows=windows;this.windowsKeys=windows && ((Main)c).windowsKeys;this.out=out;setOrientation(VERTICAL);
+        super(c);this.includePad=includePad;this.windows=windows;this.windowsKeys=windows && ((Main)c).windowsKeys;this.out=out;setOrientation(VERTICAL);
         setPadding(dp(10),dp(10),dp(10),dp(10));GradientDrawable panel=new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,new int[]{0x8affffff,0x55ffffff,0x80ffffff});panel.setCornerRadius(dp(24));panel.setStroke(1,0xb0ffffff);setBackground(panel);
         keys=new LinearLayout(c);keys.setOrientation(VERTICAL);addView(keys);renderKeys();
         if(includePad)addView(new Pad(c,windows,out,false),new LayoutParams(-1,0,1));
@@ -31,7 +31,7 @@ final class InputDeck extends LinearLayout {
         for(String key:values){
             TextView b=new TextView(getContext());b.setGravity(17);b.setIncludeFontPadding(false);b.setTypeface(Typeface.create("sans-serif-medium",0));b.setTextSize(label(key).length()>1?11:16);b.setTextColor(0xff151515);
             android.graphics.drawable.StateListDrawable surface=new android.graphics.drawable.StateListDrawable();surface.addState(new int[]{android.R.attr.state_pressed},keyShape(true));surface.addState(new int[]{},keyShape((key.equals("⌘")&&((Main)getContext()).commandLocked())||mods.contains(key)||(shift&&key.equals("⇧"))||(caps&&key.equals("⇪"))));b.setBackground(surface);b.setText(label(key));b.setContentDescription(label(key));
-            LayoutParams p=new LayoutParams(0,dp((getResources().getConfiguration().orientation==2?20:36)*(keys.getChildCount()==1?.8f:1)),weight(key));p.setMargins(0,0,line.getChildCount()==values.length-1?0:dp(2),dp(3));line.addView(b,p);
+            LayoutParams p=new LayoutParams(0,dp((getResources().getConfiguration().orientation==2?(includePad?20:31):36)*(keys.getChildCount()==1?.8f:1)),weight(key));p.setMargins(0,0,line.getChildCount()==values.length-1?0:dp(2),dp(3));line.addView(b,p);
             b.setOnClickListener(v->press(key));if(!shift && !((Main)getContext()).commandLocked() && mods.isEmpty() && (key.length()==1 && Character.isLetterOrDigit(key.charAt(0)) || Arrays.asList("space","⌫","←","→","↑","↓").contains(key)))b.setOnTouchListener(new OnTouchListener(){
                 boolean repeating;final Runnable repeat=new Runnable(){public void run(){if(!b.isPressed()||!b.isAttachedToWindow())return;repeating=true;press(key);b.postDelayed(this,95);}};
                 public boolean onTouch(View v,MotionEvent e){switch(e.getActionMasked()){

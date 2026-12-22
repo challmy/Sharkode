@@ -1,5 +1,9 @@
 # 修改记录
 
+## 待发布 · Android 全屏画质和键盘
+
+- 横屏全屏时可直接调整画质。浮动工具栏分别提供手机输入法和电脑快捷键，切换时保留未发送的文字。
+
 ## 2026-12-22 · 高级直连设置
 
 - 感谢 [Kerwin (@JinHaocong)](https://github.com/JinHaocong) 贡献 [#62](https://github.com/challmy/Sharkode/pull/62)。在 iPhone、iPad、Android 的「设置 → 连接与画质 → 高级直连设置」中，可为已绑定电脑单独设置 IPv4、IPv6 或 DDNS。安卓请先切换至目标电脑。地址随本机绑定保存，支持恢复自动发现。

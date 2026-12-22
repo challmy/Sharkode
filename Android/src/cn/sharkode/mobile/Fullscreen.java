@@ -10,7 +10,7 @@ final class Fullscreen {
     private final Main app;
     private FrameLayout overlay;
     private InputDeck keys;
-    private View keyboardButton;
+    private View keyboardButton,phoneButton,qualityButton;
     boolean available(){return app.target!=null&&!app.target.isEmpty();}
     private boolean canControl(){return app.inputEnabled&&app.pointerPad&&!app.frame.isEmpty();}
     private LinearLayout buttons,bubble,actions;
@@ -53,6 +53,7 @@ final class Fullscreen {
         int visibility=enabled?View.VISIBLE:View.GONE;
         if(keyboardButton.getVisibility()!=visibility){
             keyboardButton.setVisibility(visibility);
+            phoneButton.setVisibility(visibility);
             microphone.setVisibility(visibility);
             if(!enabled){
                 if(keys!=null)toggleKeys();
@@ -140,6 +141,7 @@ final class Fullscreen {
         VoiceDock voice=app.voiceDock;
         boolean busy=voice.recording();
         if(busy&&keys!=null)closeKeys();
+        phoneButton.setEnabled(!busy);qualityButton.setEnabled(!busy);
         keyboardButton.setEnabled(!busy);more.setEnabled(!busy);
         String text=voice.preview();
         boolean visible=canControl()&&!skyMode&&keys==null&&(busy||!text.isEmpty());
@@ -163,6 +165,11 @@ final class Fullscreen {
     private void place(){
         int w=overlay.getWidth(),h=overlay.getHeight(),dw=buttons.getWidth(),dh=buttons.getHeight();
         FloatingPlacement dock=FloatingPlacement.dock(dockX,dockY,w,h,dw,dh,app.dp(10));
+        int margin=app.dp(10),size=qualityButton.getWidth();
+        int x=FloatingPlacement.qualityLeft(w,h,size,qualityButton.getHeight(),margin,dock.x,dock.y,dw);
+        boolean show=x>=0&&keys==null&&!app.stage.editing()&&bubble.getVisibility()!=View.VISIBLE;
+        qualityButton.setVisibility(show?View.VISIBLE:View.INVISIBLE);
+        if(show){qualityButton.setX(x);qualityButton.setY(margin);}
         buttons.setX(dock.x);buttons.setY(dock.y);
         View panel=keys!=null?keys:bubble;
         if(panel.getVisibility()!=View.VISIBLE||panel.getWidth()==0||panel.getHeight()==0)return;
@@ -231,7 +238,17 @@ final class Fullscreen {
         buttons.setBackground(glass(29));buttons.setElevation(app.dp(6));
         int inset=app.dp(5);buttons.setPadding(inset,inset,inset,inset);
         buttons.addView(handle(),app.dp(36),app.dp(48));
-        keyboardButton=app.iconButton(buttons,"keys","虚拟键盘",this::toggleKeys);
+        phoneButton=app.iconButton(buttons,"keys","手机输入法",()->{
+            if(!canControl()||app.voiceDock.recording())return;
+            if(keys!=null)closeKeys();
+            app.stage.editOnPhone();voiceChanged();
+        });
+        TextView shortcuts=app.text(app.windowsHost?"Ctrl":"⌘",app.windowsHost?14:22);
+        shortcuts.setContentDescription("电脑快捷键");shortcuts.setOnClickListener(v->toggleKeys());
+        buttons.addView(shortcuts,app.dp(44),app.dp(48));keyboardButton=shortcuts;
+        qualityButton=app.text("画质",14);qualityButton.setBackground(glass(22));
+        qualityButton.setOnClickListener(v->app.showQuality(null));
+        overlay.addView(qualityButton,new FrameLayout.LayoutParams(app.dp(68),app.dp(44),Gravity.LEFT|Gravity.TOP));
         app.iconButton(buttons,"collapse_view","退出全屏",this::exit);
         more=app.text("•••",16);more.setContentDescription("更多操作");
         more.setOnClickListener(v->showMore());buttons.addView(more,app.dp(42),app.dp(48));speakerChanged();
@@ -269,6 +286,7 @@ final class Fullscreen {
     private void toggleKeys(){
         if(keys!=null){closeKeys();voiceChanged();return;}
         if(!canControl()||app.voiceDock.recording())return;
+        app.stage.switchOffPhone();
         keys=new InputDeck(app,app.windowsHost,(kind,args)->{if(canControl())app.gesture(kind,args);},false);
         keys.setBackground(glass(22));keys.setClickable(true);
         overlay.addView(keys,new FrameLayout.LayoutParams(-2,-2,Gravity.LEFT|Gravity.TOP));
@@ -287,7 +305,7 @@ final class Fullscreen {
         if(keys!=null)closeKeys();
         if(app.voiceDock.recording())app.voiceDock.cancelRecording();
         app.sky.stop();
-        app.stage.fullscreen(null);overlay=null;keyboardButton=null;microphone=null;
+        app.stage.fullscreen(null);overlay=null;keyboardButton=phoneButton=qualityButton=null;microphone=null;
         buttons=bubble=actions=null;more=preview=hint=send=null;scroll=null;
         if(app.watching()&&!app.sky.enabled&&!app.keyboard)app.dock();
         for(int i=0;i<app.root.getChildCount();i++)app.root.getChildAt(i).setVisibility(View.VISIBLE);

@@ -11,6 +11,12 @@ final class FloatingPlacement {
     static FloatingPlacement dock(float x,float y,int w,int h,int dw,int dh,int m){
         return new FloatingPlacement(m+limit(x,1)*Math.max(0,w-dw-2*m),m+limit(y,1)*Math.max(0,h-dh-2*m),1);
     }
+    static int qualityLeft(int w,int h,int width,int height,int m,float dockX,float dockY,int dockWidth){
+        if(w<=h||w<width+2*m||h<height+2*m)return -1;
+        int right=w-width-m;
+        if(dockY>=height+2*m||dockX+dockWidth+m<=right)return right;
+        return dockX>=width+2*m?m:-1;
+    }
     FloatingPlacement panel(int w,int h,int dw,int dh,int pw,int ph,int m){
         float above=y-2*m,below=h-y-dh-2*m,left=x-2*m,right=w-x-dw-2*m;
         float vertical=Math.min(1,Math.min((w-2f*m)/pw,Math.max(above,below)/ph));

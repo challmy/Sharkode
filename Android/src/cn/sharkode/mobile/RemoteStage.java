@@ -163,6 +163,12 @@ final class RemoteStage extends ViewGroup {
     void textAccepted(String value){
         if(draft!=null&&draft.getText().toString().equals(value))draft.setText("");
     }
+    void switchOffPhone(){
+        // Preserve unsent text. The IME animation may report a zero inset later.
+        if(!editing)return;
+        dismissPhone();
+        finishEditing();
+    }
     void dismissPhone(){
         app.getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(draft.getWindowToken(),0);
         if(!seenIme)finishEditing();

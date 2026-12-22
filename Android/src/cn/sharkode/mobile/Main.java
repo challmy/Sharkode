@@ -396,31 +396,32 @@ public class Main extends Activity {
             }
             picker.show();
         });
-        String[] qualities={"auto","responsive","smooth","hd","original"};
-        String[] labels={"自动","帧率优先","流畅","高清","原画"};
         TextView quality=sheet.action(content,"画质偏好",0xff171719,()->{});
-        int initial=Math.max(0,Arrays.asList(qualities).indexOf(getPreferences(0).getString("remoteVideoQuality","auto")));
-        settingsIcon(quality,"monitor");quality.setText("画质偏好    "+labels[initial]);
-        quality.setOnClickListener(v->{
-            StationSheet picker=new StationSheet(this,"画质偏好");
-            LinearLayout group=picker.group();
-            String current=getPreferences(0).getString("remoteVideoQuality","auto");
-            for(int i=0;i<labels.length;i++){
-                final int index=i;
-                picker.action(group,labels[i]+(current.equals(qualities[i])?"    ✓":""),Color.BLACK,()->{
-                    picker.dismiss();
-                    if(current.equals(qualities[index]))return;
-                    getPreferences(0).edit().putString("remoteVideoQuality",qualities[index]).apply();
-                    quality.setText("画质偏好    "+labels[index]);
-                    ocean.prioritizeVideo(watching()&&"responsive".equals(qualities[index]));
-                    if(paired)start();
-                });
-            }
-            TextView hint=text("帧率优先会在查看电脑时暂停鲨鱼动画，优先保证画面跟手。原画最长边 4096 像素。实际帧率受电脑采集、网络和手机解码能力影响。",13);
-            hint.setPadding(dp(16),dp(12),dp(16),dp(16));picker.body.addView(hint);
-            picker.show();
-        });
+        int initial=Math.max(0,Arrays.asList(QUALITY_VALUES).indexOf(getPreferences(0).getString("remoteVideoQuality","auto")));
+        settingsIcon(quality,"monitor");quality.setText("画质偏好    "+QUALITY_LABELS[initial]);
+        quality.setOnClickListener(v->showQuality(quality));
         sheet.show();
+    }
+    private static final String[] QUALITY_VALUES={"auto","responsive","smooth","hd","original"};
+    private static final String[] QUALITY_LABELS={"自动","帧率优先","流畅","高清","原画"};
+    void showQuality(TextView quality){
+        StationSheet picker=new StationSheet(this,"画质偏好");
+        LinearLayout group=picker.group();
+        String current=getPreferences(0).getString("remoteVideoQuality","auto");
+        for(int i=0;i<QUALITY_LABELS.length;i++){
+            final int index=i;
+            picker.action(group,QUALITY_LABELS[i]+(current.equals(QUALITY_VALUES[i])?"    ✓":""),Color.BLACK,()->{
+                picker.dismiss();
+                if(current.equals(QUALITY_VALUES[index]))return;
+                getPreferences(0).edit().putString("remoteVideoQuality",QUALITY_VALUES[index]).apply();
+                if(quality!=null)quality.setText("画质偏好    "+QUALITY_LABELS[index]);
+                ocean.prioritizeVideo(watching()&&"responsive".equals(QUALITY_VALUES[index]));
+                if(paired)start();
+            });
+        }
+        TextView hint=text("帧率优先会在查看电脑时暂停鲨鱼动画，优先保证画面跟手。原画最长边 4096 像素。实际帧率受电脑采集、网络和手机解码能力影响。",13);
+        hint.setPadding(dp(16),dp(12),dp(16),dp(16));picker.body.addView(hint);
+        picker.show();
     }
     private void userPreferences(){
         StationSheet sheet=new StationSheet(this,"用户偏好");
