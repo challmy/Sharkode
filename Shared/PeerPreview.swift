@@ -456,6 +456,7 @@ private struct OpeningPicture {
         #if os(iOS)
         let hint = TailnetSession.shared.hint(device)
         if hint != nil || !TailnetSession.shared.addresses.isEmpty {
+            // Keep system VPN interfaces available alongside the embedded node.
             scope = ""
         } else if scope.isEmpty && !thorough && preference != .tailscale {
             scope=DirectProbe.initialInterface(path:path)
@@ -463,6 +464,8 @@ private struct OpeningPicture {
         #endif
         guard let link=PeerNewViewerLink(stun,scope,preference.rawValue,thorough,nil) else {throw LinkError("ICE unavailable")}
         #if os(iOS)
+        // A saved hostname goes to the per-offer ICE link, which resolves it
+        // again when accepting the answer. SecureStore retains the original.
         if let hint { try? link.setTailnetTarget(hint.address, port:hint.port) }
         #endif
         self.device=device

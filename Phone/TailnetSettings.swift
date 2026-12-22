@@ -2,19 +2,43 @@
 import SwiftUI
 import SharkPeer
 
-struct TailnetHint: Codable, Equatable {
+struct TailnetHint: Codable, Equatable, Sendable {
     let address: String
     let port: Int
 
-    init?(_ ip: String, _ number: String) {
-        let address = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-        let digits = number.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let port = digits.isEmpty ? 0 : Int(digits), digits.isEmpty || port > 0,
-              digits.allSatisfy({ $0.isASCII && $0.isNumber }),
-              PeerValidTailnetTarget(address, port) else { return nil }
-        self.address = address
-        self.port = port
+    enum ValidationError: String, Error {
+        case invalidAddress = "invalid-address"
+        case invalidPort = "invalid-port"
+        case dnsFailed = "dns-failed"
+        case noTailnetAddress = "no-tailnet-address"
+        case portRequired = "port-required"
+
+        var message: LocalizedStringKey {
+            switch self {
+            case .invalidAddress: return "地址格式错误。"
+            case .invalidPort: return "UDP 端口无效。请留空或填写 1–65535。"
+            case .dnsFailed: return "域名解析失败。"
+            case .noTailnetAddress: return "没有可用的 Tailnet 地址。"
+            case .portRequired: return "公网域名需要填写可从外网访问的 UDP 端口。"
+            }
+        }
     }
+
+    static func manual(_ input: String, _ number: String) -> Result<Self, ValidationError> {
+        let address = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digits = number.trimmingCharacters(in: .whitespacesAndNewlines)
+        let port: Int
+        if digits.isEmpty {
+            port = 0
+        } else {
+            guard digits.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let parsed = Int(digits), (1...65535).contains(parsed) else { return .failure(.invalidPort) }
+            port = parsed
+        }
+        guard PeerValidTailnetTarget(address, port) else { return .failure(.invalidAddress) }
+        return .success(Self(address: address, port: port))
+    }
+
     static func key(_ account: String, _ device: String) -> String {
         account + "/tailnet/" + device.lowercased()
     }
@@ -216,7 +240,7 @@ struct TailnetSettings: View {
                 TailnetEditor(key:TailnetHint.key(account,computer.id))
                     .id(TailnetHint.key(account,computer.id))
             } else {
-                Section { Text("绑定电脑后可指定 Tailscale 地址。").foregroundStyle(.secondary) }
+                Section { Text("绑定电脑后可指定 IP 地址或域名。").foregroundStyle(.secondary) }
             }
         }
         .contentMargins(.top,6,for:.scrollContent)
@@ -234,16 +258,44 @@ struct TailnetSettings: View {
 private struct TailnetEditor: View {
     let key: String
     @State private var saved: TailnetHint?
-    @State private var ip = ""
+    @State private var address = ""
     @State private var port = ""
     @State private var failed = false
+    @State private var checkError: TailnetHint.ValidationError?
+    @State private var check: Task<Void, Never>?
     @FocusState private var editing: Bool
-    private var value: TailnetHint? { TailnetHint(ip,port) }
+
     private func load(_ hint: TailnetHint?) {
         saved = hint
-        ip = hint?.address ?? ""
+        address = hint?.address ?? ""
         port = hint.map { $0.port == 0 ? "" : String($0.port) } ?? ""
     }
+
+    private func clearCheck() {
+        check?.cancel()
+        check = nil
+        checkError = nil
+    }
+
+    private func apply(_ target: TailnetHint) {
+        clearCheck()
+        check = Task {
+            let status = await Task.detached(priority: .userInitiated) {
+                PeerCheckTailnetTarget(target.address, target.port)
+            }.value
+            guard !Task.isCancelled else { return }
+            check = nil
+            guard TailnetHint.manual(address, port) == .success(target) else { return }
+            if status.isEmpty {
+                save(target)
+            } else if let error = TailnetHint.ValidationError(rawValue: status) {
+                checkError = error
+            } else {
+                failed = true
+            }
+        }
+    }
+
     private func save(_ target: TailnetHint?) {
         do {
             if let target { try SecureStore.save(target,key) }
@@ -253,27 +305,57 @@ private struct TailnetEditor: View {
             TailnetSession.reconnect()
         } catch { failed = true }
     }
+
     var body: some View {
+        let draft = TailnetHint.manual(address, port)
+        let value = try? draft.get()
         Section {
-            LabeledContent("电脑 IP") {
-                TextField("自动发现",text:$ip).multilineTextAlignment(.trailing).textInputAutocapitalization(.never).autocorrectionDisabled().focused($editing).keyboardType(.asciiCapable).accessibilityIdentifier("tailnet-ip")
+            LabeledContent("电脑 IP / 域名") {
+                TextField("自动发现",text:$address)
+                    .multilineTextAlignment(.trailing)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .focused($editing)
+                    .keyboardType(.asciiCapable)
+                    .accessibilityHint("IP 地址或域名，例如 100.121.154.2 或 mac-surge.example.ts.net")
+                    .accessibilityIdentifier("tailnet-ip")
             }
             LabeledContent("UDP 端口") {
                 TextField("自动",text:$port).multilineTextAlignment(.trailing).textInputAutocapitalization(.never).autocorrectionDisabled().focused($editing).keyboardType(.numberPad).accessibilityIdentifier("tailnet-port")
             }
-            if value == nil && (!ip.isEmpty || !port.isEmpty) {
-                Text("请输入 Tailscale IPv4 或 IPv6，端口留空或填写 1–65535。").font(.footnote).foregroundStyle(.orange)
+            if case .failure(let error) = draft, !address.isEmpty || !port.isEmpty {
+                Text(error.message).font(.footnote).foregroundStyle(.orange)
+            } else if let checkError {
+                Text(checkError.message).font(.footnote).foregroundStyle(.orange)
             }
-            Button("保存并应用") { if let value { save(value) } }
-                .disabled(value == nil || value == saved).accessibilityIdentifier("tailnet-apply")
+            Button { if let value { apply(value) } } label: {
+                HStack {
+                    Text("保存并应用")
+                    if check != nil {
+                        Spacer()
+                        ProgressView().controlSize(.small).accessibilityLabel("正在验证地址")
+                    }
+                }
+            }
+            .disabled(value == nil || value == saved || check != nil)
+            .accessibilityIdentifier("tailnet-apply")
             if saved != nil {
-                Button("恢复自动发现",role:.destructive) { save(nil) }.accessibilityIdentifier("tailnet-reset")
+                Button("恢复自动发现", role: .destructive) {
+                    clearCheck()
+                    save(nil)
+                }
+                .accessibilityIdentifier("tailnet-reset")
             }
         } header: { Text("手动地址") } footer: {
-            Text("仅对此电脑生效。端口留空时尝试协商的 UDP 端口。需先连接内置或系统 Tailscale，失败时仍可用其他线路。")
+            VStack(alignment:.leading,spacing:4) {
+                Text("IP 地址或域名，例如 100.121.154.2 或 mac-surge.example.ts.net")
+                Text("仅对此电脑生效。Tailnet 地址可自动协商 UDP 端口。公网域名需填写已对外开放或映射的 UDP 端口。连接失败时仍可用其他线路。")
+            }
         }
-
         .onAppear { load(SecureStore.read(TailnetHint.self,key)) }
+        .onChange(of:address) { _,_ in clearCheck() }
+        .onChange(of:port) { _,_ in clearCheck() }
+        .onDisappear { clearCheck() }
         .alert("无法保存设置",isPresented:$failed) {Button("好"){}}
     }
 }

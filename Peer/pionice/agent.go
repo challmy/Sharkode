@@ -1323,13 +1323,15 @@ func (a *Agent) replaceRedundantPeerReflexiveCandidates(set []Candidate, cand Ca
 	return updatedSet
 }
 
-// addRemoteCandidate assumes you are holding the lock (must be execute using a.run).
-// Returns true when the candidate is accepted (including duplicates).
 func (a *Agent) allowProbe(local, remote Candidate) bool {
-	policy, ok := a.net.(interface{ AllowICEPair(string, string) bool })
-	return !ok || policy.AllowICEPair(local.Address(), remote.Foundation())
+	policy, ok := a.net.(interface {
+		AllowICEPair(string, string, int, string) bool
+	})
+	return !ok || policy.AllowICEPair(local.Address(), remote.Address(), remote.Port(), remote.Foundation())
 }
 
+// addRemoteCandidate assumes you are holding the lock (must be executed using a.run).
+// Returns true when the candidate is accepted (including duplicates).
 func (a *Agent) addRemoteCandidate(cand Candidate) bool { //nolint:cyclop
 	if !a.shouldAcceptRemoteCandidate(cand) {
 		return false
@@ -1339,6 +1341,11 @@ func (a *Agent) addRemoteCandidate(cand Candidate) bool { //nolint:cyclop
 
 	for _, candidate := range set {
 		if candidate.Equal(cand) {
+			// A locally configured endpoint can acquire a system tunnel route
+			// after the matching SDP candidate was received.
+			if cand.Foundation() == "sharktail" && a.addRemotePairs(candidate) {
+				a.requestConnectivityCheck()
+			}
 			return true
 		}
 	}
@@ -1363,19 +1370,24 @@ func (a *Agent) addRemoteCandidate(cand Candidate) bool { //nolint:cyclop
 	set = append(set, cand)
 	a.remoteCandidates[cand.NetworkType()] = set
 
-	if cand.TCPType() != TCPTypePassive {
-		if localCandidates, ok := a.localCandidates[cand.NetworkType()]; ok {
-			for _, localCandidate := range localCandidates {
-				if a.allowProbe(localCandidate, cand) && a.findPair(localCandidate, cand) == nil {
-					a.addPair(localCandidate, cand)
-				}
-			}
-		}
-	}
-
+	a.addRemotePairs(cand)
 	a.requestConnectivityCheck()
 
 	return true
+}
+
+func (a *Agent) addRemotePairs(remote Candidate) bool {
+	if remote.TCPType() == TCPTypePassive {
+		return false
+	}
+	added := false
+	for _, local := range a.localCandidates[remote.NetworkType()] {
+		if a.allowProbe(local, remote) && a.findPair(local, remote) == nil {
+			a.addPair(local, remote)
+			added = true
+		}
+	}
+	return added
 }
 
 // setUniqueLiteCandidatePriority gives each local ICE-lite candidate a unique
@@ -2027,10 +2039,15 @@ func (a *Agent) handleInboundRequest(
 		}
 		remoteCandidate = prflxCandidate
 
+		if !a.allowProbe(local, remoteCandidate) {
+			return nil, false
+		}
 		a.log.Debugf("Adding a new peer-reflexive candidate: %s ", remote)
 		if !a.addRemoteCandidate(remoteCandidate) {
 			return nil, false
 		}
+	} else if !a.allowProbe(local, remoteCandidate) {
+		return nil, false
 	}
 
 	// Support Remotes that don't set a TIE-BREAKER. Not standards compliant, but

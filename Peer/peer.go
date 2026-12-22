@@ -492,6 +492,7 @@ func (p *Link) Accept(answer string) error {
 		return err
 	}
 	p.addTailnetCandidates(snapshotLines(answer, nil, true))
+	p.resolveTailnetHint()
 	if p.updates.requested && !strings.Contains(answer, "\r\n"+trickleAttribute) {
 		p.updates.Lock()
 		p.updates.enabled = false
