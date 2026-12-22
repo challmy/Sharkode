@@ -129,6 +129,7 @@ final class PhoneModel: ObservableObject {
     @Published private(set) var progress = ConnectionProgress()
     @Published private(set) var account: CloudAccount?
     @Published private(set) var computers: [PairedComputer] = []
+    let agentHub = AgentHubStore()
     var pairing: Pairing? { computers.first?.pair }
     var currentName: String { computers.first?.displayName ?? "绑定电脑" }
     private static func library(_ user: CloudAccount) -> String {
@@ -136,6 +137,7 @@ final class PhoneModel: ObservableObject {
         return "devices/\(namespace)/\(user.port)/\(user.username)"
     }
     init() {
+        agentHub.attach(to: self)
         if let user = SecureStore.read(CloudAccount.self, CloudAccount.storage) {
             if UserDefaults.standard.bool(forKey:"erase.pending."+SentHistory.digest(Self.library(user))){do {try completeLocalErasure(user)}catch{self.error=error.localizedDescription}}
             else {signedIn(user)}
@@ -531,6 +533,7 @@ final class PhoneModel: ObservableObject {
         self.target = nil
         select(nil)
         draftByWindow.removeAll()
+        agentHub.resetForDeviceChange()
         snapshot = nil; picture = nil; online = false; draft = ""
     }
     func suspend() {

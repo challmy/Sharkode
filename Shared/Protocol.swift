@@ -132,6 +132,9 @@ struct Snapshot: Codable {
     var relayRelativePad: Bool? = nil
     var supportsFluidScroll: Bool? = nil
     var inputReadBack: Bool?
+    var agentSessions: [AgentSessionSummary]? = nil
+    var agentFeed: AgentFeedSnapshot? = nil
+    var agentReceipt: AgentActionReceipt? = nil
 }
 
 enum Gesture: Codable {
@@ -192,7 +195,7 @@ struct AttachmentPacket: Codable {
     let operation: String
     var bytes: Data?
 }
-enum Request: Codable { case privacyScreen(UUID, UUID, String); case attachment(AttachmentPacket); case detailedWindow(String,Double), peerOffer(UUID,String), peerCandidates(UUID,String), peerLease(UUID), status, screen, windows, window(String), readingWindow(String, Double), videoWindow(String, Double), openPreview(String, UUID, quality:String? = nil), revealWindow(String), control(DesktopAction) }
+enum Request: Codable { case privacyScreen(UUID, UUID, String); case attachment(AttachmentPacket); case detailedWindow(String,Double), peerOffer(UUID,String), peerCandidates(UUID,String), peerLease(UUID), status, screen, windows, window(String), readingWindow(String, Double), videoWindow(String, Double), openPreview(String, UUID, quality:String? = nil), revealWindow(String), control(DesktopAction), agentSessions(String?, Int), agentFeed(String, String, UInt64), agentSend(AgentSendRequest), agentControl(AgentControlRequest) }
 enum Reply: Codable { case state(Snapshot), rejected(String) }
 
 struct LinkError: LocalizedError {
