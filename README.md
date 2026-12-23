@@ -200,7 +200,11 @@ The sharks on the cover come from the app’s ASCII scene. Here are the projects
 | Contributor | Contribution |
 | --- | --- |
 | [BlanCat (@BlanCatOra)](https://github.com/BlanCatOra) | [#2](https://github.com/challmy/Sharkode/pull/2) · Embedded Tailscale for Android and connection tests. Available on the [experimental branch](https://github.com/challmy/Sharkode/tree/experimental/tailscale) only. |
-| [Kerwin (@JinHaocong)](https://github.com/JinHaocong) | [#62](https://github.com/challmy/Sharkode/pull/62) · Manual IPv4, IPv6 and DDNS endpoints for iOS, shared ICE support and connection tests. |
+| [Kerwin (@JinHaocong)](https://github.com/JinHaocong) | [#62](https://github.com/challmy/Sharkode/pull/62) · Manual IPv4, IPv6 and DDNS endpoints for iOS, shared ICE support and connection tests.  [#66](https://github.com/challmy/Sharkode/pull/66) · System VPN routing and loopback delivery |
+| [@otaku-8bit](https://github.com/otaku-8bit) | [#63](https://github.com/challmy/Sharkode/pull/63) · [#64](https://github.com/challmy/Sharkode/pull/64) · Android magnifier and landscape pointer controls |
+| [@snuffpic](https://github.com/snuffpic) | [#60](https://github.com/challmy/Sharkode/pull/60) · Agent Hub session filtering design |
+| [@Ab1Nxx](https://github.com/Ab1Nxx) | [#69](https://github.com/challmy/Sharkode/pull/69) · Settings edge swipe |
+| [@Ysev7n](https://github.com/Ysev7n) | [#70](https://github.com/challmy/Sharkode/pull/70) · Read-only Canvas sessions on Windows |
 | [山川 (@shanchuan1)](https://github.com/shanchuan1) | [#57](https://github.com/challmy/Sharkode/pull/57) · Bilingual pull request template and issue chooser. |
 | [@FuzzyLogic112](https://github.com/FuzzyLogic112) | [#58](https://github.com/challmy/Sharkode/pull/58) · Aligned the Chinese and English contribution guides. |
 
@@ -412,7 +416,11 @@ git grep -n -E 'example[.]invalid|gateway.*example.*invalid|192[.]0[.]2[.]45|REP
 | 贡献者 | 贡献内容 |
 | --- | --- |
 | [BlanCat (@BlanCatOra)](https://github.com/BlanCatOra) | [#2](https://github.com/challmy/Sharkode/pull/2) · Android 内置 Tailscale 与连接测试，目前仅在[实验分支](https://github.com/challmy/Sharkode/tree/experimental/tailscale)提供。 |
-| [Kerwin (@JinHaocong)](https://github.com/JinHaocong) | [#62](https://github.com/challmy/Sharkode/pull/62) · iOS 手动直连地址、共享 ICE 连接能力和连通性测试，支持 IPv4、IPv6 与动态域名。 |
+| [Kerwin (@JinHaocong)](https://github.com/JinHaocong) | [#62](https://github.com/challmy/Sharkode/pull/62) · iOS 手动直连地址、共享 ICE 连接能力和连通性测试，支持 IPv4、IPv6 与动态域名。  [#66](https://github.com/challmy/Sharkode/pull/66) · 系统 VPN 选路和 Mac 回环接收 |
+| [@otaku-8bit](https://github.com/otaku-8bit) | [#63](https://github.com/challmy/Sharkode/pull/63) · [#64](https://github.com/challmy/Sharkode/pull/64) · Android 局部放大镜与横屏触摸板 |
+| [@snuffpic](https://github.com/snuffpic) | [#60](https://github.com/challmy/Sharkode/pull/60) · Agent Hub 会话过滤设计参考 |
+| [@Ab1Nxx](https://github.com/Ab1Nxx) | [#69](https://github.com/challmy/Sharkode/pull/69) · 设置页边缘滑动返回 |
+| [@Ysev7n](https://github.com/Ysev7n) | [#70](https://github.com/challmy/Sharkode/pull/70) · Windows Canvas 本地会话只读支持 |
 | [山川 (@shanchuan1)](https://github.com/shanchuan1) | [#57](https://github.com/challmy/Sharkode/pull/57) · 双语 PR 模板与 Issue 分类入口。 |
 | [@FuzzyLogic112](https://github.com/FuzzyLogic112) | [#58](https://github.com/challmy/Sharkode/pull/58) · 补齐并对齐中英文贡献指南。 |
 

@@ -336,13 +336,13 @@ func localPanel(cloud *profile, h *host) (string, error) {
 				go cmd.Wait()
 				w.WriteHeader(204)
 				return
-			case "canvas-allowed":
+			case "canvas-allowed", "canvas-local-history":
 				if cloud == nil || !cloud.Allowed {
 					w.WriteHeader(409)
 					return
 				}
 				next := r.PostFormValue("enabled") == "true"
-				if _, err := panelSwitch("canvas-allowed", &next); err != nil {
+				if _, err := panelSwitch(r.PostFormValue("action"), &next); err != nil {
 					http.Error(w, panelText(language, "无法保存设置"), 500)
 					return
 				}
@@ -627,20 +627,20 @@ func localPanel(cloud *profile, h *host) (string, error) {
 		label, tone := presence()
 		var out bytes.Buffer
 		err := tmpl.Execute(&out, struct {
-			Status, Tone                                                                                            string
-			Language                                                                                                string
-			Languages                                                                                               []struct{ Code, Name string }
-			View                                                                                                    string
-			Card                                                                                                    *card
-			Mark, Wordmark, User, Ocean, Script, Error, Computer, CodeID, Wake                                      string
-			Revision                                                                                                int
-			Privacy                                                                                                 privacySettings
-			ExitKeys                                                                                                []string
-			CanvasAllowed, SkyAllowed, TemporaryMapping, InitialMapping, Allowed, Animation, KeepRunning, AutoStart bool
-			Version                                                                                                 string
-			Lid                                                                                                     string
+			Status, Tone                                                                                                           string
+			Language                                                                                                               string
+			Languages                                                                                                              []struct{ Code, Name string }
+			View                                                                                                                   string
+			Card                                                                                                                   *card
+			Mark, Wordmark, User, Ocean, Script, Error, Computer, CodeID, Wake                                                     string
+			Revision                                                                                                               int
+			Privacy                                                                                                                privacySettings
+			ExitKeys                                                                                                               []string
+			CanvasAllowed, CanvasHistory, SkyAllowed, TemporaryMapping, InitialMapping, Allowed, Animation, KeepRunning, AutoStart bool
+			Version                                                                                                                string
+			Lid                                                                                                                    string
 		}{
-			panelText(language, label), tone, language, panelLanguages, view, selected, base64.StdEncoding.EncodeToString(brandMark), base64.StdEncoding.EncodeToString(wordmark), user, path + "/ocean", path + "/watch.js", problem, h.name, codeID, wakeMode, revision, h.privacySettings(), privacyExitKeys, sharingPreference("canvas-allowed"), h.sky.enabled(), temporaryMapping, initialMapping, allowed, animation, keepRunning, view == "settings" && autoStartEnabled(), localReleaseLabel(), activeLidLabel(view),
+			panelText(language, label), tone, language, panelLanguages, view, selected, base64.StdEncoding.EncodeToString(brandMark), base64.StdEncoding.EncodeToString(wordmark), user, path + "/ocean", path + "/watch.js", problem, h.name, codeID, wakeMode, revision, h.privacySettings(), privacyExitKeys, sharingPreference("canvas-allowed"), sharingPreference("canvas-local-history"), h.sky.enabled(), temporaryMapping, initialMapping, allowed, animation, keepRunning, view == "settings" && autoStartEnabled(), localReleaseLabel(), activeLidLabel(view),
 		})
 		if err != nil {
 			http.Error(w, "无法显示 Sharkode 界面，请关闭并重新打开应用。", 500)

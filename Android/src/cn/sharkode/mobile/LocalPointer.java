@@ -19,7 +19,14 @@ final class LocalPointer {
         shape=icon;
         if(now-moved>=350){visible=true;x=px;y=py;}
     }
+    void pointAt(double u,double v,long now){
+        visible=true;x=u;y=v;moved=now;awaiting=null;
+    }
     PointerQueue.Entry project(Object[] args,long now){
+        if("dragDownTo".equals(args[0])||"dragMoveTo".equals(args[0])){
+            pointAt(((Number)args[1]).doubleValue(),((Number)args[2]).doubleValue(),now);
+            PointerQueue.Entry e=new PointerQueue.Entry("padRelative",args);awaiting=e.id;return e;
+        }
         if(visible){
             String phase=(String)args[0];
             double dx=((Number)args[1]).doubleValue(),dy=((Number)args[2]).doubleValue();
@@ -30,6 +37,7 @@ final class LocalPointer {
                     PointerQueue.Entry motion=phase.equals("move")?new PointerQueue.Entry("pointerMove",new Object[]{x,y}):
                         new PointerQueue.Entry("padRelative",new Object[]{"dragMoveTo",x,y});
                     awaiting=motion.id;return motion;
+                case "rightDown":return new PointerQueue.Entry("padRelative",new Object[]{"rightDownTo",x,y});
                 case "dragDown":return new PointerQueue.Entry("padRelative",new Object[]{"dragDownTo",x,y});
                 case "click":return new PointerQueue.Entry("click",new Object[]{x,y});
                 case "secondary":return new PointerQueue.Entry("secondaryClick",new Object[]{x,y});

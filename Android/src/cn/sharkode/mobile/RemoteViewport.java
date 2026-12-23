@@ -9,7 +9,8 @@ import android.widget.ImageView;
 /** Stable video surface. The frame, touch mapping and edge wash share this rectangle. */
 final class RemoteViewport extends FrameLayout {
     private final Main app;
-    private static final java.util.concurrent.Executor edgeSampler=java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final ScreenTouch touch;
+    static final java.util.concurrent.Executor edgeSampler=java.util.concurrent.Executors.newSingleThreadExecutor();
     final RectF image=new RectF();
     private final Matrix matrix=new Matrix();
     private final Paint light=new Paint(Paint.FILTER_BITMAP_FLAG);
@@ -35,13 +36,27 @@ final class RemoteViewport extends FrameLayout {
         for(View v:new View[]{video,still}){
             v.setPivotX(0);v.setPivotY(0);addView(v);
         }
-        setOnTouchListener(new ScreenTouch(app));
+        touch=new ScreenTouch(app);
+        setOnTouchListener(touch);
+    }
+    boolean reading(){return touch.reading();}
+    @Override public void onWindowFocusChanged(boolean focused){
+        if(!focused)touch.cancel();
+        super.onWindowFocusChanged(focused);
+    }
+    @Override protected void onDetachedFromWindow(){
+        touch.cancel();super.onDetachedFromWindow();
+    }
+    @Override protected void onSizeChanged(int w,int h,int oldW,int oldH){
+        touch.cancel();super.onSizeChanged(w,h,oldW,oldH);
     }
     void reset(){
+        touch.cancel();
         revision++;sample=null;sampled=0;zoom=1;cx=cy=.5f;manual=false;
         light.setShader(null);requestLayout();invalidate();
     }
     void resizing(boolean enabled){manual=enabled;}
+    boolean zoomed(){return zoom>1.015f;}
     void panZoom(float fromX,float fromY,float x,float y,float ratio){
         if(image.isEmpty())return;
         float current=zoom;
@@ -69,11 +84,13 @@ final class RemoteViewport extends FrameLayout {
     void fit(){
         int w=getWidth(),h=getHeight();
         if(w<=0||h<=0||app.w<=0||app.h<=0||video.getWidth()==0)return;
-        float scale=(manual?h/(float)app.h:Math.min(w/(float)app.w,h/(float)app.h))*zoom;
+        int reserved=full&&app.fullscreen.direct()&&w>h&&w>=app.dp(360)?app.dp(66):0;
+        float scale=(manual?h/(float)app.h:Math.min((w-2*reserved)/(float)app.w,h/(float)app.h))*zoom;
         float iw=app.w*scale,ih=app.h*scale;
         float x=position(iw,w,cx),y=position(ih,h,cy);
         cx=(w*.5f-x)/iw;cy=(h*.5f-y)/ih;
         image.set(x,y,x+iw,y+ih);
+        if(full)app.fullscreen.fitPointer();
         for(View v:new View[]{video,still}){
             v.setScaleX(iw/v.getWidth());v.setScaleY(ih/v.getHeight());
             v.setTranslationX(x);v.setTranslationY(y);
@@ -96,6 +113,7 @@ final class RemoteViewport extends FrameLayout {
         invalidate();
     }
     void refresh(){
+        if(full)app.fullscreen.refreshLens();else touch.frameAvailable();
         if(full||image.isEmpty()||Math.max(image.left,image.top)<=1||copying||!isAttachedToWindow())return;
         long now=android.os.SystemClock.uptimeMillis();
         if(sample!=null&&now-sampled<220)return;
@@ -150,6 +168,10 @@ final class RemoteViewport extends FrameLayout {
         if(sample!=null)pointer.receive(sample.optDouble("x"),sample.optDouble("y"),
             sample.optString("shape","arrow"),sample.optString("applied"),android.os.SystemClock.uptimeMillis());
         if(visible!=pointer.visible||x!=pointer.x||y!=pointer.y||!shape.equals(pointer.shape))invalidate();
+    }
+    void pointAt(double u,double v){
+        pointer.pointAt(u,v,android.os.SystemClock.uptimeMillis());
+        invalidate();
     }
     PointerQueue.Entry project(Object[] args){
         PointerQueue.Entry e=pointer.project(args,android.os.SystemClock.uptimeMillis());

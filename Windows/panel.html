@@ -107,6 +107,7 @@ body:has(.preferences) .sea{opacity:.13}
 <h2>{{tr $.Language "Sharkode Canvas"}}</h2>
 <div class="preference-group">
 <form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasAllowed}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasAllowed}}" name="action" value="canvas-allowed"><span class="setting-label">{{tr $.Language "允许已配对手机访问 AI 会话"}}</span><span class="switch" aria-hidden="true"></span></button></form>
+<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasHistory}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasHistory}}" name="action" value="canvas-local-history"><span class="setting-label">{{tr $.Language "共享 Claude Code 与 Antigravity 本地对话正文（只读）"}}</span><span class="switch" aria-hidden="true"></span></button></form>
 </div>
 <p>{{tr $.Language "允许查看本机 Codex 会话并追加消息。关闭后手机将无法继续访问。"}} </p>
 <h2>{{tr $.Language "Skydive 实时传音"}}</h2>

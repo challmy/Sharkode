@@ -120,6 +120,7 @@ type Agent struct {
 	remotePwd                 string
 	remoteLite                bool
 	remoteCandidates          map[NetworkType][]Candidate
+	mergedFoundations         map[Candidate]string
 	remoteCandidateGeneration uint64
 
 	checklist  []*CandidatePair
@@ -806,6 +807,9 @@ func (a *Agent) pingAllCandidates() {
 	}
 
 	for _, pair := range a.checklist {
+		if a.deferUDPProbe(pair) {
+			continue
+		}
 		if pair.state == CandidatePairStateWaiting {
 			pair.state = CandidatePairStateInProgress
 		} else if pair.state != CandidatePairStateInProgress {
@@ -1323,18 +1327,74 @@ func (a *Agent) replaceRedundantPeerReflexiveCandidates(set []Candidate, cand Ca
 	return updatedSet
 }
 
-// addRemoteCandidate assumes you are holding the lock (must be execute using a.run).
-// Returns true when the candidate is accepted (including duplicates).
 func (a *Agent) allowProbe(local, remote Candidate) bool {
+	if a.allowFoundation(local, remote, remote.Foundation()) {
+		return true
+	}
+	other, merged := a.mergedFoundations[remote]
+	return merged && a.allowFoundation(local, remote, other)
+}
+
+type scopedUDP interface {
+	AllowRemoteUDP(netip.AddrPort, string) bool
+}
+
+func isScopedUDP(c Candidate) bool {
+	host, ok := c.(*CandidateHost)
+	if !ok {
+		return false
+	}
+	_, ok = host.conn.(scopedUDP)
+	return ok
+}
+
+// A UDP dial selects an interface but does not establish reachability. Give
+// the scoped pair a head start without spending the other pairs' ICE budget.
+func (a *Agent) deferUDPProbe(pair *CandidatePair) bool {
+	policy, ok := a.net.(interface {
+		PreferSystemUDP(local, remote netip.AddrPort) bool
+		AllowUDPBackup(primary, backup netip.Addr) bool
+	})
+	if !ok || !pair.Local.NetworkType().IsUDP() || isScopedUDP(pair.Local) ||
+		!policy.PreferSystemUDP(pair.Local.addrPort(), pair.Remote.addrPort()) {
+		return false
+	}
+	for _, primary := range a.checklist {
+		if primary.Remote.addrPort() != pair.Remote.addrPort() || !isScopedUDP(primary.Local) {
+			continue
+		}
+		if !policy.AllowUDPBackup(primary.Local.addrPort().Addr(), pair.Local.addrPort().Addr()) {
+			return true
+		}
+		if primary.state == CandidatePairStateFailed {
+			return false
+		}
+		if primary.state == CandidatePairStateSucceeded {
+			return time.Since(primary.LastResponseReceivedAt()) < a.disconnectedTimeout
+		}
+		first := primary.FirstRequestSentAt()
+		return first.IsZero() || time.Since(first) < 600*time.Millisecond
+	}
+	// The answer or Trickle batch is still installing this socket.
+	return true
+}
+
+func (a *Agent) allowFoundation(local, remote Candidate, foundation string) bool {
+	if host, ok := local.(*CandidateHost); ok {
+		if scoped, ok := host.conn.(scopedUDP); ok {
+			return scoped.AllowRemoteUDP(remote.addrPort(), foundation)
+		}
+	}
 	if policy, ok := a.net.(interface {
 		AllowICEEndpoint(string, string, int, string) bool
 	}); ok {
-		return policy.AllowICEEndpoint(local.Address(), remote.Address(), remote.Port(), remote.Foundation())
+		return policy.AllowICEEndpoint(local.Address(), remote.Address(), remote.Port(), foundation)
 	}
 	policy, ok := a.net.(interface{ AllowICEPair(string, string) bool })
-	return !ok || policy.AllowICEPair(local.Address(), remote.Foundation())
+	return !ok || policy.AllowICEPair(local.Address(), foundation)
 }
 
+// addRemoteCandidate runs inside the agent loop. Duplicates count as accepted.
 func (a *Agent) addRemoteCandidate(cand Candidate) bool { //nolint:cyclop
 	if !a.shouldAcceptRemoteCandidate(cand) {
 		return false
@@ -1344,6 +1404,18 @@ func (a *Agent) addRemoteCandidate(cand Candidate) bool { //nolint:cyclop
 
 	for _, candidate := range set {
 		if candidate.Equal(cand) {
+			// Trickle may deliver both hints before the matching local
+			// sockets are gathered. Keep both scopes on one remote ID.
+			if policy, ok := a.net.(interface{ MergeICEHints(string, string) bool }); ok &&
+				cand.Type() == CandidateTypeHost && cand.NetworkType().IsUDP() &&
+				policy.MergeICEHints(candidate.Foundation(), cand.Foundation()) {
+				if a.mergedFoundations == nil {
+					a.mergedFoundations = make(map[Candidate]string)
+				}
+				a.mergedFoundations[candidate] = cand.Foundation()
+				a.pairRemoteCandidate(candidate)
+				a.requestConnectivityCheck()
+			}
 			return true
 		}
 	}
@@ -1369,18 +1441,20 @@ func (a *Agent) addRemoteCandidate(cand Candidate) bool { //nolint:cyclop
 	a.remoteCandidates[cand.NetworkType()] = set
 
 	if cand.TCPType() != TCPTypePassive {
-		if localCandidates, ok := a.localCandidates[cand.NetworkType()]; ok {
-			for _, localCandidate := range localCandidates {
-				if a.allowProbe(localCandidate, cand) && a.findPair(localCandidate, cand) == nil {
-					a.addPair(localCandidate, cand)
-				}
-			}
-		}
+		a.pairRemoteCandidate(cand)
 	}
 
 	a.requestConnectivityCheck()
 
 	return true
+}
+
+func (a *Agent) pairRemoteCandidate(remote Candidate) {
+	for _, local := range a.localCandidates[remote.NetworkType()] {
+		if a.allowProbe(local, remote) && a.findPair(local, remote) == nil {
+			a.addPair(local, remote)
+		}
+	}
 }
 
 // setUniqueLiteCandidatePriority gives each local ICE-lite candidate a unique
@@ -1708,6 +1782,7 @@ func (a *Agent) abortStartedCandidateIO() {
 //
 // This is used for restarts, failures and on close.
 func (a *Agent) deleteAllCandidates() {
+	a.mergedFoundations = nil
 	for net, cs := range a.localCandidates {
 		for _, c := range cs {
 			if err := c.close(); err != nil {

@@ -118,6 +118,9 @@ func panelSwitch(name string, value *bool) (bool, error) {
 	if value == nil {
 		b, e := os.ReadFile(path)
 		if os.IsNotExist(e) {
+			if name == "canvas-local-history" {
+				return false, nil
+			}
 			// Only a missing setting inherits the default.
 			return true, nil
 		}

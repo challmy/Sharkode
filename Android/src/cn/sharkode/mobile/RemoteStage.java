@@ -1,5 +1,6 @@
 package cn.sharkode.mobile;
 
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
@@ -16,6 +17,25 @@ final class RemoteStage extends ViewGroup {
     private final RecordingHalo halo;
 
     private final View screen, ocean, deck;
+    // While reading, a second finger may land on a key instead of on the picture.
+    // End the entire gesture before ViewGroup splits it between the two children.
+    private boolean discardUntilUp;
+    @Override public boolean dispatchTouchEvent(MotionEvent event){
+        int action=event.getActionMasked();
+        if(action==MotionEvent.ACTION_DOWN)discardUntilUp=false;
+        if(discardUntilUp){
+            if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL)discardUntilUp=false;
+            return true;
+        }
+        if(action==MotionEvent.ACTION_POINTER_DOWN&&app.display!=null&&app.display.reading()){
+            discardUntilUp=true;
+            MotionEvent cancel=MotionEvent.obtain(event);
+            cancel.setAction(MotionEvent.ACTION_CANCEL);
+            try{super.dispatchTouchEvent(cancel);}finally{cancel.recycle();}
+            return true;
+        }
+        return super.dispatchTouchEvent(event);
+    }
     private TranscriptBalloon balloon;
     void balloon(TranscriptBalloon next){
         if(balloon!=null)removeView(balloon);
@@ -110,6 +130,16 @@ final class RemoteStage extends ViewGroup {
     private boolean editing,animatingIme,seenIme,snapped;
     private int inset;
     boolean editing(){return editing;}
+    // The preview starts at the stage origin. Only use space outside keys and tools.
+    int readingTop(float imageBottom,int height,int gap){
+        int y=(int)Math.ceil(imageBottom)+gap;
+        int bottom=full!=null?screen.getHeight():editing?editor.getTop():deckTop;
+        if(tools.isShown()&&y+height>tools.getTop())y=Math.max(y,tools.getBottom()+gap);
+        return y+height+gap<=bottom?y:-1;
+    }
+    int readingBottom(){
+        return horizontal&&tools.isShown()?tools.getTop():screen.getHeight();
+    }
     void resetTarget(){
         if(editing)finishEditing();
         if(draft!=null)draft.setText("");

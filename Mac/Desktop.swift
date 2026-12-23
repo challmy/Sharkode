@@ -200,13 +200,18 @@ final class MacDesktop: DesktopIO {
         }
         return true
     }
+    private var rightDrag=false
+    private var previousMouseDown:(time:TimeInterval,point:CGPoint)?
+    private var clickCount:Int64=1
     private var dragTimeout:Task<Void,Never>?
     func releaseDrag() {
         guard let timeout=dragTimeout else{return}
         timeout.cancel()
         dragTimeout=nil
         if let point=CGEvent(source:nil)?.location {
-            CGEvent(mouseEventSource:nil,mouseType:.leftMouseUp,mouseCursorPosition:point,mouseButton:.left)?.post(tap:.cghidEventTap)
+            let up=CGEvent(mouseEventSource:nil,mouseType:rightDrag ? .rightMouseUp : .leftMouseUp,mouseCursorPosition:point,mouseButton:rightDrag ? .right : .left)
+            up?.setIntegerValueField(.mouseEventClickState,value:clickCount)
+            up?.post(tap:.cghidEventTap)
         }
     }
     private func renewDrag() {
@@ -1672,7 +1677,7 @@ final class MacDesktop: DesktopIO {
             return
         }
         if case .padRelative(let phase,let dx,let dy)=gesture {
-            let absolute = phase == "dragDownTo" || phase == "dragMoveTo"
+            let absolute = phase == "rightDownTo" || phase == "dragDownTo" || phase == "dragMoveTo"
             let kind = absolute ? String(phase.dropLast(2)) : phase
             guard dx.isFinite,dy.isFinite,abs(dx)<=2048,abs(dy)<=2048,
                   var pointer=CGEvent(source:nil)?.location else {throw LinkError("触摸板参数无效。")}
@@ -1686,11 +1691,18 @@ final class MacDesktop: DesktopIO {
             if absolute { pointer = try location(dx,dy,bounds) }
             let x=(pointer.x-bounds.minX)/max(1,bounds.width-1), y=(pointer.y-bounds.minY)/max(1,bounds.height-1)
             let ex=absolute ? dx : min(1,max(0,x+dx)),ey=absolute ? dy : min(1,max(0,y+dy))
-            if kind=="dragDown" {
+            if kind=="dragDown" || kind=="rightDown" {
                 releaseDrag()
                 guard bounds.contains(pointer) else {throw LinkError("请先将指针移入目标窗口。")}
                 try await verifyPoint(pointer,frame:frame)
-                guard let down=CGEvent(mouseEventSource:nil,mouseType:.leftMouseDown,mouseCursorPosition:pointer,mouseButton:.left) else {throw LinkError("无法按下鼠标。")}
+                rightDrag = kind=="rightDown"
+                guard let down=CGEvent(mouseEventSource:nil,mouseType:rightDrag ? .rightMouseDown : .leftMouseDown,mouseCursorPosition:pointer,mouseButton:rightDrag ? .right : .left) else {throw LinkError("无法按下鼠标。")}
+                let now=ProcessInfo.processInfo.systemUptime
+                clickCount=1
+                if !rightDrag,let last=previousMouseDown,now-last.time <= NSEvent.doubleClickInterval,
+                   hypot(pointer.x-last.point.x,pointer.y-last.point.y)<4 {clickCount=2}
+                previousMouseDown = rightDrag || clickCount==2 ? nil : (now,pointer)
+                down.setIntegerValueField(.mouseEventClickState,value:clickCount)
                 down.post(tap:.cghidEventTap)
                 renewDrag()
                 return
@@ -1698,8 +1710,9 @@ final class MacDesktop: DesktopIO {
             if kind=="dragMove" {
                 guard dragTimeout != nil else{return}
                 if absolute || dx != 0 || dy != 0 {
+                    previousMouseDown=nil
                     let point=try location(ex,ey,bounds)
-                    CGEvent(mouseEventSource:nil,mouseType:.leftMouseDragged,mouseCursorPosition:point,mouseButton:.left)?.post(tap:.cghidEventTap)
+                    CGEvent(mouseEventSource:nil,mouseType:rightDrag ? .rightMouseDragged : .leftMouseDragged,mouseCursorPosition:point,mouseButton:rightDrag ? .right : .left)?.post(tap:.cghidEventTap)
                 }
                 renewDrag()
                 return

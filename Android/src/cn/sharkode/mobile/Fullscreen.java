@@ -24,6 +24,8 @@ final class Fullscreen {
         if(!active()||app.voiceDock.recording()||app.sky.active)return;
         menu=new PopupMenu(app,more);
         Menu items=menu.getMenu();
+        items.add(0,6,0,direct()?"切换为触摸板":"切换为直接触控").setEnabled(canControl());
+        if(app.getPreferences(0).getBoolean("loupe",false))items.add(0,5,0,"局部放大");
         items.add(0,1,0,"文件传输");
         items.add(0,2,1,"手机输入法").setEnabled(canControl());
         if(app.sky.available())items.add(0,3,2,app.sky.title()).setEnabled(canControl());
@@ -32,6 +34,19 @@ final class Fullscreen {
             if(!active())return true;
             if(item.getItemId()==3||item.getItemId()==4)app.haptic(more,HapticFeedbackConstants.CLOCK_TICK);
             switch(item.getItemId()){
+                case 6:
+                    center.end();touch.cancel();pointer.stop();
+                    tablet=!tablet;
+                    app.getPreferences(0).edit().putBoolean("fullscreen.direct",tablet).apply();
+                    app.display.fit();updateControls();
+                    app.temporaryNote(tablet?"点按画面，长按拖动。横屏可用侧边鼠标":"滑动移动指针，双指滚动");
+                    break;
+                case 5:
+                    if(keys!=null)closeKeys();
+                    voiceChanged();
+                    ((ToolsLayer)overlay).readNext=true;
+                    app.temporaryNote("在画面上按住滑动查看，松手结束");
+                    break;
                 case 1:app.files();break;
                 case 2:if(keys!=null)closeKeys();app.stage.editOnPhone();voiceChanged();break;
                 case 3:app.sky.toggle(more);break;
@@ -46,9 +61,84 @@ final class Fullscreen {
     private ScrollView scroll;
     private float dockX,dockY;
     private boolean skyMode;
+    private PointerLayer pointer;
+    private InputDeck.Pad center;
+    private final DirectSurface touch=new DirectSurface();
+    private boolean tablet;
+    boolean direct(){return tablet&&active();}
+    private final class DirectSurface implements View.OnTouchListener,Runnable {
+        private final android.graphics.RectF frame=new android.graphics.RectF();
+        private boolean tracking,drag,consumed;
+        private int epoch;
+        private float x,y;
+        private boolean valid(){
+            return direct()&&canControl()&&!app.paused&&epoch==app.generation&&app.display!=null
+                &&frame.equals(app.display.image)&&overlay.hasWindowFocus();
+        }
+        void cancel(){
+            app.main.removeCallbacks(this);
+            if(drag&&epoch==app.generation)app.gesture("padRelative","dragUp",0d,0d);
+            tracking=drag=false;consumed=true;
+        }
+        private void send(String cmd,float px,float py){
+            double u=Math.max(0,Math.min(1,(px-frame.left)/frame.width()));
+            double v=Math.max(0,Math.min(1,(py-frame.top)/frame.height()));
+            if("click".equals(cmd)){
+                app.display.pointAt(u,v);
+                app.gesture(cmd,u,v);
+            }
+            else app.gesture("padRelative",cmd,u,v);
+        }
+        public void run(){
+            if(!tracking||!valid()){cancel();return;}
+            if(!drag){drag=true;send("dragDownTo",x,y);app.haptic(center,HapticFeedbackConstants.LONG_PRESS);}
+            else app.gesture("padRelative","dragMove",0d,0d);
+            app.main.postDelayed(this,500);
+        }
+        public boolean onTouch(View v,MotionEvent e){
+            if(!direct())return false;
+            int a=e.getActionMasked();
+            if(a==MotionEvent.ACTION_DOWN){
+                cancel();epoch=app.generation;frame.set(app.display.image);
+                x=e.getX();y=e.getY();
+                tracking=valid()&&frame.contains(x,y)&&!pointer.holding()&&!pointer.pad.state.active();
+                if(tracking)app.main.postAtTime(this,e.getDownTime()+350);
+                return true;
+            }
+            if(!tracking)return consumed;
+            if(!valid()||a==MotionEvent.ACTION_CANCEL){cancel();return true;}
+            if(a==MotionEvent.ACTION_POINTER_DOWN){
+                boolean handoff=!drag;
+                cancel();
+                if(handoff){
+                    // Let the existing full-screen pad own pinch, scroll and three-finger gestures.
+                    MotionEvent first=MotionEvent.obtain(e.getDownTime(),e.getEventTime(),MotionEvent.ACTION_DOWN,x,y,0);
+                    center.onTouchEvent(first);first.recycle();consumed=false;return false;
+                }
+                return true;
+            }
+            if(a==MotionEvent.ACTION_MOVE||a==MotionEvent.ACTION_UP){
+                if(drag)send("dragMoveTo",e.getX(),e.getY());
+                else if(Math.hypot(e.getX()-x,e.getY()-y)>center.slop){cancel();return true;}
+                else if(a==MotionEvent.ACTION_UP)send("click",x,y);
+                if(a==MotionEvent.ACTION_UP)cancel();
+            }
+            return true;
+        }
+    }
+    private int homePadWidth,homePadHeight;
+    void rememberPad(int width,int height){homePadWidth=width;homePadHeight=height;}
+    void fitPointer(){if(pointer!=null)pointer.position();}
+    void cancelInput(){
+        touch.cancel();
+        if(center!=null)center.end();
+        if(pointer!=null)pointer.stop();
+    }
     void updateControls(){
         if(!active())return;
         if(skyMode!=app.sky.enabled)mountMic();
+        if(!canControl()||app.paused)cancelInput();
+        if(pointer!=null)pointer.controlsChanged();
         boolean enabled=canControl();
         int visibility=enabled?View.VISIBLE:View.GONE;
         if(keyboardButton.getVisibility()!=visibility){
@@ -102,6 +192,192 @@ final class Fullscreen {
             }
         });
         return grip;
+    }
+    private final class PointerLayer extends ViewGroup {
+        private final SidePad pad;
+        private final int referenceWidth,referenceHeight;
+        private final TextView left,right;
+        private boolean offered;
+        private int epoch=-1;
+        PointerLayer(){
+            super(app);
+            setMotionEventSplittingEnabled(true);
+            int shortEdge=Math.min(app.root.getWidth(),app.root.getHeight());
+            referenceWidth=homePadWidth>0?homePadWidth:Math.max(app.dp(160),shortEdge-app.dp(44));
+            referenceHeight=Math.max(app.dp(160),homePadHeight);
+            pad=new SidePad();
+            addView(pad);
+            left=key("左键","click");right=key("右键","secondary");
+            controlsChanged();
+        }
+        private boolean allowed(){
+            return direct()&&app.paired&&canControl()&&keys==null&&bubble.getVisibility()!=View.VISIBLE
+                    &&!app.paused&&!app.stage.editing();
+        }
+        void controlsChanged(){
+            boolean next=allowed();
+            if(offered==next&&epoch==app.generation)return;
+            stop();
+            left.cancelPendingInputEvents();right.cancelPendingInputEvents();
+            left.setPressed(false);right.setPressed(false);
+            epoch=app.generation;offered=next;position();
+        }
+        private View pressedKey;
+        boolean holding(){return pressedKey!=null||pad.state.dragging();}
+        private final Runnable heartbeat=new Runnable(){
+            public void run(){
+                if(pressedKey==null)return;
+                if(!allowed()||epoch!=app.generation||!isShown()||!hasWindowFocus()){release();return;}
+                app.gesture("padRelative","dragMove",0d,0d);
+                postDelayed(this,500);
+            }
+        };
+        private void release(){
+            removeCallbacks(heartbeat);
+            if(pressedKey==null)return;
+            pressedKey.setPressed(false);pressedKey=null;
+            if(epoch==app.generation)app.gesture("padRelative","dragUp",0d,0d);
+        }
+        void stop(){release();pad.stop();}
+        @Override protected void onDetachedFromWindow(){stop();super.onDetachedFromWindow();}
+        private TextView key(String title,String command){
+            TextView view=app.text(title,14);
+            view.setGravity(Gravity.CENTER);view.setSingleLine(true);
+            view.setAutoSizeTextTypeUniformWithConfiguration(11,14,1,android.util.TypedValue.COMPLEX_UNIT_DIP);
+            view.setTextColor(0xfff7f6f2);
+            android.graphics.drawable.GradientDrawable shape=app.rounded(0xff252527,23);
+            shape.setStroke(app.dp(1),0x40ffffff);
+            view.setBackground(new android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(0x66ffffff),shape,null));
+            view.setContentDescription("鼠标"+title);
+            view.setOnClickListener(v->{
+                if(allowed()&&!holding()&&epoch==app.generation)app.gesture("padRelative",command,0d,0d);
+            });
+            view.setOnTouchListener((v,e)->{
+                int a=e.getActionMasked();
+                if(a==MotionEvent.ACTION_DOWN&&allowed()&&epoch==app.generation&&!holding()&&!touch.tracking){
+                    pressedKey=v;v.setPressed(true);pad.removeCallbacks(pad);
+                    app.haptic(v,HapticFeedbackConstants.VIRTUAL_KEY);
+                    app.gesture("padRelative",command.equals("click")?"dragDown":"rightDown",0d,0d);
+                    postDelayed(heartbeat,500);
+                }else if(v==pressedKey&&a!=MotionEvent.ACTION_MOVE)release();
+                return true;
+            });
+            addView(view);
+            return view;
+        }
+        @Override protected void onMeasure(int w,int h){
+            setMeasuredDimension(MeasureSpec.getSize(w),MeasureSpec.getSize(h));
+        }
+        @Override protected void onLayout(boolean changed,int l,int t,int r,int b){position();}
+        private void slot(View item,int x,int y,int w,int h){
+            if(item.getWidth()!=w||item.getHeight()!=h){
+                item.measure(MeasureSpec.makeMeasureSpec(w,MeasureSpec.EXACTLY),MeasureSpec.makeMeasureSpec(h,MeasureSpec.EXACTLY));
+            }
+            item.layout(x,y,x+w,y+h);
+        }
+        void position(){
+            int w=getWidth(),h=getHeight();
+            if(w<=0||h<=0||app.display==null||buttons==null)return;
+            android.graphics.RectF img=app.display.image;
+            float density=getResources().getDisplayMetrics().density;
+            int padWidth=LandscapePointer.width(img.left,120,density);
+            int width=LandscapePointer.width(w-img.right,96,density);
+            if(!allowed()||app.display.zoomed()||w<=h||img.left>=img.right||h<app.dp(160)||padWidth==0||width==0){
+                stop();setVisibility(INVISIBLE);return;
+            }
+            int inset=app.dp(8),gap=app.dp(10),keyHeight=app.dp(64);
+            int height=Math.min(app.dp(176),h-2*inset);
+            int padX=Math.round((img.left-padWidth)/2),keyX=Math.round((w+img.right-width)/2);
+            int dl=Math.round(buttons.getX()),dt=Math.round(buttons.getY());
+            int dr=dl+buttons.getWidth(),db=dt+buttons.getHeight();
+            int sy=LandscapePointer.top(padX,padWidth,height,h,inset,dl,dt,dr,db);
+            int ky=LandscapePointer.top(keyX,width,keyHeight*2+gap,h,inset,dl,dt,dr,db);
+            if(sy<0){
+                height=app.dp(108);
+                sy=LandscapePointer.top(padX,padWidth,height,h,inset,dl,dt,dr,db);
+            }
+            if(ky<0){
+                keyHeight=app.dp(48);
+                ky=LandscapePointer.top(keyX,width,keyHeight*2+gap,h,inset,dl,dt,dr,db);
+            }
+            if(sy<app.dp(60)||ky<app.dp(60)){stop();setVisibility(INVISIBLE);return;}
+            if(pad.getWidth()!=padWidth||pad.getHeight()!=height||pad.getLeft()!=padX||pad.getTop()!=sy)stop();
+            slot(pad,padX,sy,padWidth,height);
+            slot(left,keyX,ky,width,keyHeight);
+            slot(right,keyX,ky+keyHeight+gap,width,keyHeight);
+            setVisibility(VISIBLE);
+        }
+        @Override public void onWindowFocusChanged(boolean focused){
+            if(!focused)stop();
+            super.onWindowFocusChanged(focused);
+        }
+        private final class SidePad extends View implements Runnable {
+            final LandscapePointer state=new LandscapePointer((kind,x,y)->{
+                if(epoch==app.generation)app.gesture("padRelative",pressedKey!=null&&kind.equals("move")?"dragMove":kind,x,y);
+            });
+            final android.graphics.Paint ink=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            final android.graphics.drawable.Drawable hand=app.getDrawable(app.drawableId("hand_draw")).mutate();
+            final int slop=ViewConfiguration.get(app).getScaledTouchSlop();
+            SidePad(){
+                super(app);
+                setContentDescription("鼠标触控板，滑动移动，长按后滑动拖拽，松手释放");
+                hand.setTint(0xffe3e2de);
+                ink.setTextAlign(android.graphics.Paint.Align.CENTER);
+                ink.setTextSize(app.dp(11));
+            }
+            void stop(){
+                removeCallbacks(this);
+                if(state.active()){state.cancel();invalidate();}
+            }
+            @Override protected void onDetachedFromWindow(){stop();super.onDetachedFromWindow();}
+            @Override public boolean onTouchEvent(MotionEvent e){
+                if(touch.tracking||!allowed()||epoch!=app.generation||!hasWindowFocus()){stop();return true;}
+                int action=e.getActionMasked();
+                if(action==MotionEvent.ACTION_DOWN){
+                    stop();
+                    requestUnbufferedDispatch(e);
+                    state.down(e.getX(),e.getY(),referenceWidth,referenceHeight,slop,
+                        app.getPreferences(0).getInt("pointerGain",55)/100f,e.getEventTime());
+                    if(pressedKey==null)postDelayed(this,LandscapePointer.HOLD);
+                    invalidate();
+                }else if(action==MotionEvent.ACTION_MOVE&&e.getPointerCount()==1){
+                    state.move(e.getX(),e.getY(),e.getEventTime());
+                    postInvalidateOnAnimation();
+                }else stop();
+                return true;
+            }
+            @Override public void run(){
+                if(!state.active())return;
+                if(!allowed()||!isShown()||epoch!=app.generation||!hasWindowFocus()){stop();return;}
+                boolean held=state.dragging();
+                int next=state.tick(android.os.SystemClock.uptimeMillis());
+                if(!held&&state.dragging()){app.haptic(this,HapticFeedbackConstants.LONG_PRESS);invalidate();}
+                if(next>0)postDelayed(this,next);
+            }
+            @Override protected void onDraw(android.graphics.Canvas canvas){
+                int w=getWidth(),h=getHeight(),radius=Math.min(w/2,app.dp(22));
+                ink.setStyle(android.graphics.Paint.Style.FILL);
+                ink.setColor(0xff1b1b1d);
+                canvas.drawRoundRect(0,0,w,h,radius,radius,ink);
+                ink.setStyle(android.graphics.Paint.Style.STROKE);
+                ink.setStrokeWidth(app.dp(1));
+                ink.setColor(state.dragging()?0xfff8f7f3:0x55ffffff);
+                float b=app.dp(1);
+                canvas.drawRoundRect(b,b,w-b,h-b,radius,radius,ink);
+                ink.setStyle(android.graphics.Paint.Style.FILL);
+                if(!state.active()){
+                    int half=app.dp(13),cy=h/2-app.dp(10);
+                    hand.setBounds(w/2-half,cy-half,w/2+half,cy+half);hand.draw(canvas);
+                    ink.setColor(0xffc3c2bf);
+                    canvas.drawText("长按拖动",w*.5f,cy+app.dp(32),ink);
+                }else{
+                    int r=app.dp(10);
+                    ink.setColor(state.dragging()?0xfff8f7f3:0x80f8f7f3);
+                    canvas.drawCircle(Math.max(r,Math.min(w-r,state.x)),Math.max(r,Math.min(h-r,state.y)),r,ink);
+                }
+            }
+        }
     }
     private void mountMic(){
         if(microphone!=null)buttons.removeView(microphone);
@@ -171,6 +447,7 @@ final class Fullscreen {
         qualityButton.setVisibility(show?View.VISIBLE:View.INVISIBLE);
         if(show){qualityButton.setX(x);qualityButton.setY(margin);}
         buttons.setX(dock.x);buttons.setY(dock.y);
+        fitPointer();
         View panel=keys!=null?keys:bubble;
         if(panel.getVisibility()!=View.VISIBLE||panel.getWidth()==0||panel.getHeight()==0)return;
         FloatingPlacement p=dock.panel(w,h,dw,dh,panel.getWidth(),panel.getHeight(),app.dp(8));
@@ -179,6 +456,39 @@ final class Fullscreen {
     }
     private final class ToolsLayer extends FrameLayout {
         ToolsLayer(){super(app);}
+        // The normal full-screen pad owns long presses for dragging. Only divert
+        // one gesture when the user explicitly requests the lens from More.
+        private boolean readNext;
+        private RemoteLoupe lens;
+        private void closeLens(){
+            if(lens!=null){lens.close();lens=null;}
+        }
+        @Override public boolean dispatchTouchEvent(MotionEvent event){
+            int action=event.getActionMasked();
+            if(action==MotionEvent.ACTION_DOWN){
+                closeLens();
+                if(readNext){
+                    readNext=false;
+                    float x=event.getX(),y=event.getY();
+                    if(!app.display.image.contains(x,y))return true;
+                    lens=new RemoteLoupe(app,app.display);
+                    lens.open(x,y);
+                    return true;
+                }
+            }
+            if(lens==null)return super.dispatchTouchEvent(event);
+            if(action==MotionEvent.ACTION_MOVE&&event.getPointerCount()==1)
+                lens.move(event.getX(),event.getY());
+            else closeLens();
+            return true;
+        }
+        @Override public void onWindowFocusChanged(boolean focused){
+            if(!focused){cancelInput();readNext=false;closeLens();}
+            super.onWindowFocusChanged(focused);
+        }
+        @Override protected void onDetachedFromWindow(){
+            closeLens();super.onDetachedFromWindow();
+        }
         @Override protected void onMeasure(int width,int height){
             super.onMeasure(width,height);
             int available=Math.max(1,getMeasuredWidth()-app.dp(16));
@@ -191,6 +501,15 @@ final class Fullscreen {
             super.onLayout(changed,l,t,r,b);
             if(this==overlay)place();
         }
+    }
+    void refreshLens(){
+        if(overlay==null)return;
+        RemoteLoupe lens=((ToolsLayer)overlay).lens;
+        if(lens!=null)lens.frameAvailable();
+    }
+    void toolbarBounds(android.graphics.RectF out){
+        if(buttons==null||!buttons.isShown()){out.setEmpty();return;}
+        out.set(buttons.getX(),buttons.getY(),buttons.getX()+buttons.getWidth(),buttons.getY()+buttons.getHeight());
     }
     private boolean checking;
     private int previousUi;
@@ -228,12 +547,16 @@ final class Fullscreen {
         dockX=app.getPreferences(0).getFloat("fullscreen.dock.x",1);
         dockY=app.getPreferences(0).getFloat("fullscreen.dock.y",1);
         overlay=new ToolsLayer();
-        // A single transparent trackpad spans video and letterboxing, including
-        // the space around the floating keyboard. Never fall through to absolute taps.
-        overlay.addView(new InputDeck.Pad(app,app.windowsHost,(kind,args)->{
+        tablet=app.getPreferences(0).getBoolean("fullscreen.direct",false);
+        center=new InputDeck.Pad(app,app.windowsHost,(kind,args)->{
             if(canControl())app.gesture(kind,args);
-        },true),-1,-1);
+        },true);
+        center.setOnTouchListener(touch);
+        overlay.addView(center,-1,-1);
         mountReview();
+        overlay.setMotionEventSplittingEnabled(true);
+        pointer=new PointerLayer();
+        overlay.addView(pointer,1,new FrameLayout.LayoutParams(-1,-1));
         buttons=new LinearLayout(app);buttons.setGravity(Gravity.CENTER_VERTICAL);buttons.setClickable(true);
         buttons.setBackground(glass(29));buttons.setElevation(app.dp(6));
         int inset=app.dp(5);buttons.setPadding(inset,inset,inset,inset);
@@ -278,7 +601,7 @@ final class Fullscreen {
             View.SYSTEM_UI_FLAG_FULLSCREEN|View.SYSTEM_UI_FLAG_HIDE_NAVIGATION|
             View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
         app.root.requestApplyInsets();
-        if(canControl())app.temporaryNote("拖动点阵移动工具栏，三指左右滑切换桌面");
+        if(canControl())app.temporaryNote(tablet?"直接触控 · 点按定位，长按拖动":"拖动点阵移动工具栏，更多操作可切换为直接触控");
     }
     private void closeKeys(){
         app.releaseCommand();overlay.removeView(keys);keys=null;
@@ -294,6 +617,8 @@ final class Fullscreen {
     }
     boolean back(){
         if(!active())return false;
+        ToolsLayer layer=(ToolsLayer)overlay;
+        if(layer.readNext||layer.lens!=null){layer.readNext=false;layer.closeLens();return true;}
         if(app.stage.editing())app.stage.dismissPhone();else if(keys!=null)toggleKeys();else exit();
         return true;
     }
@@ -301,6 +626,8 @@ final class Fullscreen {
         if(!active())return;
         if(menu!=null)menu.dismiss();
         if(app.stage.editing())app.stage.dismissPhone();
+        cancelInput();center=null;
+        pointer=null;
         app.speaker.stop();
         if(keys!=null)closeKeys();
         if(app.voiceDock.recording())app.voiceDock.cancelRecording();

@@ -18,9 +18,10 @@ const maxUpdates = 48
 var errUpdate = errors.New("invalid or expired ICE update")
 
 type candidateUpdate struct {
-	Generation string
-	Lines      []string
-	Complete   bool
+	Generation     string
+	Lines          []string
+	Complete       bool
+	DirectLoopback bool `json:",omitempty"`
 }
 type exchangeState struct {
 	sync.Mutex
@@ -76,6 +77,7 @@ func (p *Link) CandidateBatch() string {
 	complete := p.pc.ICEGatheringState() == w.ICEGatheringStateComplete
 	d := p.pc.LocalDescription()
 	u := candidateUpdate{Generation: iceGeneration(d), Complete: complete}
+	u.DirectLoopback = p.network.directLoopbackReady.Load()
 	if u.Generation == "" {
 		return ""
 	}
@@ -204,6 +206,11 @@ func (p *Link) ApplyBatch(raw string) error {
 		pending = append(pending, line)
 	}
 	// Reject a malformed tail before submitting any part of a snapshot.
+	if len(pending) != 0 && p.direct.hasResolvedAddress() {
+		if routes := p.holdDirectRoutes(); routes != nil {
+			defer p.network.installingDirect.CompareAndSwap(routes, nil)
+		}
+	}
 	for _, line := range pending {
 		if e := p.pc.AddICECandidate(w.ICECandidateInit{Candidate: "candidate:" + line}); e != nil {
 			return e
@@ -213,6 +220,9 @@ func (p *Link) ApplyBatch(raw string) error {
 		s.lastRemote = time.Now()
 	}
 	p.addTailnetCandidates(pending)
+	if u.DirectLoopback {
+		p.network.peerLoopbackReady.Store(true)
+	}
 	p.addDirectCandidates(p.direct.candidates(p.network, pending))
 	s.remoteDone = u.Complete
 	if u.Complete && p.network != nil {

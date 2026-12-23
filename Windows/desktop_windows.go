@@ -34,6 +34,7 @@ var sendInput = user.NewProc("SendInput")
 type winDesktop struct {
 	dragMu         sync.Mutex
 	dragTimer      *time.Timer
+	rightDrag      bool
 	dragGeneration uint64
 	field          uintptr
 	title          string
@@ -620,7 +621,11 @@ func (d *winDesktop) releaseDragLocked() {
 		d.dragTimer.Stop()
 		d.dragTimer = nil
 		d.dragGeneration++
-		send([]inputRecord{mouseRecord(4, 0)})
+		up := uint32(4)
+		if d.rightDrag {
+			up = 16
+		}
+		send([]inputRecord{mouseRecord(up, 0)})
 	}
 }
 
@@ -658,14 +663,14 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 		if json.Unmarshal(raw, &v) != nil || v.X == nil || v.Y == nil || math.Abs(*v.X) > 2048 || math.Abs(*v.Y) > 2048 {
 			return errors.New("无效触摸板输入。")
 		}
-		absolute := v.Kind == "dragDownTo" || v.Kind == "dragMoveTo"
+		absolute := v.Kind == "rightDownTo" || v.Kind == "dragDownTo" || v.Kind == "dragMoveTo"
 		if absolute {
 			if *v.X < 0 || *v.X > 1 || *v.Y < 0 || *v.Y > 1 {
 				return errors.New("拖动位置无效。")
 			}
 			v.Kind = strings.TrimSuffix(v.Kind, "To")
 		}
-		if v.Kind == "dragUp" || v.Kind == "dragDown" || v.Kind == "dragMove" {
+		if v.Kind == "rightDown" || v.Kind == "dragUp" || v.Kind == "dragDown" || v.Kind == "dragMove" {
 			d.dragMu.Lock()
 			defer d.dragMu.Unlock()
 			if v.Kind == "dragUp" {
@@ -697,7 +702,7 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 		if v.Kind != "move" && (x < 0 || x > 1 || y < 0 || y > 1) {
 			return errors.New("请先将指针移入目标窗口。")
 		}
-		if v.Kind == "dragDown" {
+		if v.Kind == "rightDown" || v.Kind == "dragDown" {
 			if ctx.pinned != "" {
 				hit, _, _ := user.NewProc("WindowFromPoint").Call(uintptr(uint64(uint32(point.X)) | uint64(uint32(point.Y))<<32))
 				root, _, _ := user.NewProc("GetAncestor").Call(hit, 2)
@@ -711,7 +716,12 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 					return errors.New("无法移动指针。")
 				}
 			}
-			if err := send([]inputRecord{mouseRecord(2, 0)}); err != nil {
+			d.rightDrag = v.Kind == "rightDown"
+			down := uint32(2)
+			if d.rightDrag {
+				down = 8
+			}
+			if err := send([]inputRecord{mouseRecord(down, 0)}); err != nil {
 				return err
 			}
 			d.renewDragLocked()

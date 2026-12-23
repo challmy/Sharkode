@@ -79,6 +79,27 @@ func (t *directTarget) usesManualPort() bool {
 	return t.port != 0
 }
 
+func (t *directTarget) listenerRequest(network *routeNet) string {
+	t.Lock()
+	defer t.Unlock()
+	if t.port != 0 {
+		return directPortAttribute
+	}
+	if t.address == "" || !network.supportsSystemDirect() {
+		return ""
+	}
+	// DNS can still be in flight at offer time. Only use the confirmation
+	// for a VPN address, never to infer a public DDNS port mapping.
+	if ip, err := netip.ParseAddr(t.address); err == nil && !vpnDirectIP(ip.Unmap()) {
+		return ""
+	}
+	return directLoopbackAttribute
+}
+
+func vpnDirectIP(ip netip.Addr) bool {
+	return overlayAddress(ip) || synthetic4.Contains(ip) || surgeSynthetic6.Contains(ip)
+}
+
 func (t *directTarget) hasResolvedAddress() bool {
 	t.Lock()
 	defer t.Unlock()
@@ -216,6 +237,8 @@ func (t *directTarget) candidates(network *routeNet, lines []string) []string {
 		switch {
 		case t.port != 0:
 			ports = append(ports, uint16(t.port))
+		case vpnDirectIP(ip) && network.peerLoopbackReady.Load() && network.supportsSystemDirect():
+			ports = append(ports, directHostPort)
 		case lanDirectIP(ip):
 			for _, end := range lan {
 				if end.Addr().Is4() == ip.Is4() {

@@ -50,16 +50,23 @@ type routeNet struct {
 	*pathPlanner
 	interfaces []*transport.Interface
 	overlay    map[netip.Addr]bool
+	tunnels    map[netip.Addr]bool
 	embedded   tailnetOverlay
 	owned      map[netip.Addr]bool
 	preference string
 	primary    string
 	directHost *directHostLease
 
-	lookups         sync.Map
-	directEndpoints sync.Map
-	hasDirect       atomic.Bool
-	directPending   atomic.Bool
+	directLoopbackReady atomic.Bool
+	peerLoopbackReady   atomic.Bool
+	installingDirect    atomic.Pointer[pendingDirectRoutes]
+	directSetup         sync.Mutex
+	addSystemUDP        func(net.PacketConn) bool
+	systemAttempts      map[netip.Addr]int
+	lookups             sync.Map
+	directEndpoints     sync.Map // netip.AddrPort -> whether a system-routed socket is available
+	hasDirect           atomic.Bool
+	directPending       atomic.Bool
 }
 
 // Gathering runs once per interface. Share each family lookup within this
@@ -213,6 +220,20 @@ func networkForLink(base transport.Net, prefix string, policy *pathPlanner) (*ro
 		return nil, err
 	}
 	r := &routeNet{Net: base, pathPlanner: policy, overlay: make(map[netip.Addr]bool)}
+	// A cellular retry narrows ICE gathering, but the system UDP route may
+	// still use a tunnel outside that scope. Keep its addresses private.
+	if r.supportsSystemDirect() {
+		r.tunnels = make(map[netip.Addr]bool)
+		for _, iface := range all {
+			if iface.Flags&net.FlagUp == 0 || !strings.HasPrefix(iface.Name, "utun") {
+				continue
+			}
+			addrs, _ := iface.Addrs()
+			for _, addr := range addrs {
+				r.tunnels[interfaceIP(addr)] = true
+			}
+		}
+	}
 	if prefix == "" {
 		node := currentOverlay()
 		if iface := tailnetInterface(node); iface != nil {
@@ -312,7 +333,12 @@ func (r *routeNet) PreferredICE(local, remote string) bool {
 }
 
 func (r *routeNet) recordDirectEndpoint(end netip.AddrPort) {
-	r.directEndpoints.Store(end, struct{}{})
+	r.directSetup.Lock()
+	defer r.directSetup.Unlock()
+	if _, loaded := r.directEndpoints.Load(end); loaded {
+		return
+	}
+	r.directEndpoints.Store(end, r.addSystemEndpoint(end))
 	r.hasDirect.Store(true)
 }
 
@@ -336,6 +362,14 @@ func (r *routeNet) PreferredICEEndpoint(local, remote string, port int) bool {
 }
 
 func (r *routeNet) AllowICEEndpoint(local, remote string, port int, foundation string) bool {
+	if r.directHost != nil {
+		src, _ := netip.ParseAddr(local)
+		dst, _ := netip.ParseAddr(remote)
+		// Only an authenticated inbound check may form a loopback pair.
+		if src.IsLoopback() || dst.IsLoopback() {
+			return false
+		}
+	}
 	if foundation == directFoundation {
 		return r.directEndpointAllowed(local, remote, port)
 	}
@@ -347,11 +381,11 @@ func (r *routeNet) directEndpointAllowed(local, remote string, port int) bool {
 		return false
 	}
 	src, err := netip.ParseAddr(local)
-	if err != nil || r.overlay[src.Unmap()] {
+	if err != nil {
 		return false
 	}
 	dst, err := netip.ParseAddr(remote)
-	if err != nil || src.Unmap().Is4() != dst.Unmap().Is4() {
+	if err != nil || src.Unmap().Is4() != dst.Unmap().Is4() || !r.directSourceAllowed(src.Unmap(), dst.Unmap()) {
 		return false
 	}
 	_, ok := r.directEndpoints.Load(netip.AddrPortFrom(dst.Unmap(), uint16(port)))

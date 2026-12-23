@@ -40,6 +40,7 @@ type canvasClient struct {
 	cursors     map[string]bool
 	receipts    map[string]string
 	order       []string
+	local       *canvasLocalCache
 }
 type canvasRequest struct {
 	Workspace, Provider, Prompt                                                 string
@@ -47,6 +48,7 @@ type canvasRequest struct {
 	Op, Thread, ID, Text, Session, Before, Cursor, ModelID, Effort, ChatOptions string
 	Timeline                                                                    bool
 	FileIDs, MacIDs                                                             []string
+	Offsets                                                                     map[string]canvasPosition
 }
 
 func cs(x any) string { s, _ := x.(string); return s }
@@ -224,10 +226,14 @@ func canvasLines(row object, q canvasRequest) ([]object, bool) {
 	return lines, more
 }
 func (c *canvasClient) ensureEpoch(epoch string) {
+	if c.local == nil {
+		c.local = newCanvasLocalCache()
+	}
 	if c.epoch != epoch {
 		c.disconnect()
 		c.folders = nil
 		c.efforts = nil
+		c.local.reset()
 		c.epoch = epoch
 		c.watchCursor = ""
 		c.watchRetry = time.Time{}
@@ -301,7 +307,17 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 	}
 	c.ensureEpoch(epoch)
 	page := object{"project": "", "threads": []object{}, "lines": []object{}, "more": false}
+	localAllowed := sharingPreference("canvas-local-history")
+	if !localAllowed {
+		c.local.reset()
+		if canvasLocalThreadID(q.Thread) {
+			return reject("请先在电脑端允许共享本地对话正文。")
+		}
+	}
 	reply := func() object {
+		if localAllowed && !sharingPreference("canvas-local-history") {
+			return reject("本地会话共享已关闭。")
+		}
 		h.Lock()
 		defer h.Unlock()
 		if h.paused || h.instance != epoch || !sharingPreference("canvas-allowed") {
@@ -320,7 +336,7 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 		page["receipt"] = r
 		return reply()
 	}
-	if q.Op != "create" && q.Op != "list" && c.catalog[q.Thread] == nil {
+	if q.Op != "create" && q.Op != "list" && !canvasLocalThreadID(q.Thread) && c.catalog[q.Thread] == nil {
 		return reject("请刷新会话列表。")
 	}
 	if q.Op == "follow" {
@@ -344,10 +360,16 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 	if q.Cursor != "" && !c.cursors[q.Cursor] {
 		return reject("请刷新会话列表。")
 	}
-	if c.connect() != nil {
+	if canvasLocalThreadID(q.Thread) && q.Op != "list" && q.Op != "read" && q.Op != "follow" && q.Op != "receipt" {
+		return reject("此会话为只读本地会话，请在电脑端继续。")
+	}
+	codexOK := !(q.Op == "read" && canvasLocalThreadID(q.Thread)) && c.connect() == nil
+	if !codexOK && q.Op != "list" && !(q.Op == "read" && canvasLocalThreadID(q.Thread)) {
 		return reject("请在电脑启动新版 Codex 共享服务，并确认已安装 Codex CLI。")
 	}
-	c.expire()
+	if codexOK {
+		c.expire()
+	}
 	d := c.drafts[q.Thread]
 	switch q.Op {
 	case "create":
@@ -373,40 +395,67 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 		page["receipt"] = "accepted"
 
 	case "list":
-		params := canvasListParams(q.Cursor)
-		result, e := c.call("thread/list", params)
-		if e != nil {
-			c.disconnect()
-			return reject("暂时无法读取 Codex 列表。")
-		}
 		rooms := []object{}
-		for _, v := range ca(result["data"]) {
-			row := co(v)
-			id := cs(row["id"])
-			if id == "" || !canvasUserThread(row) {
-				continue
+		providers := []string{}
+		detected := []string{}
+		if codexOK {
+			params := canvasListParams(q.Cursor)
+			result, e := c.call("thread/list", params)
+			if e != nil {
+				c.disconnect()
+				codexOK = false
+			} else {
+				for _, v := range ca(result["data"]) {
+					row := co(v)
+					id := cs(row["id"])
+					if id == "" || !canvasUserThread(row) {
+						continue
+					}
+					room := canvasRoom(row)
+					c.registerWorkspace(row, room)
+					if c.drafts[id] != nil {
+						room["owned"] = true
+					}
+					c.catalog[id] = room
+					rooms = append(rooms, room)
+				}
+				providers = append(providers, "Codex")
+				if cursor := cs(result["nextCursor"]); cursor != "" {
+					c.cursors[cursor] = true
+					page["cursor"] = cursor
+					page["more"] = true
+				}
 			}
-			room := canvasRoom(row)
-			c.registerWorkspace(row, room)
-			if c.drafts[id] != nil {
-				room["owned"] = true
-			}
-			c.catalog[id] = room
-			rooms = append(rooms, room)
+		}
+		// Read-only local sessions (Claude Code, Antigravity) from official stores,
+		// appended once on the first list page (subsequent pages carry Codex cursor).
+		if localAllowed && q.Cursor == "" {
+			rooms, detected = c.appendLocalSessions(rooms, detected)
 		}
 		page["threads"] = rooms
-		page["providers"] = []string{"Codex"}
+		page["providers"] = providers
+		page["detected"] = detected
 		projects := []object{}
 		for k, folder := range c.folders {
 			projects = append(projects, object{"id": k, "name": filepath.Base(folder)})
 		}
 		page["workspaces"] = projects
-		if cursor := cs(result["nextCursor"]); cursor != "" {
-			c.cursors[cursor] = true
-			page["cursor"] = cursor
-			page["more"] = true
-		}
 	case "read":
+		if canvasLocalThreadID(q.Thread) {
+			rec := c.local.find(q.Thread)
+			if rec == nil {
+				return reject("会话不存在，请刷新列表。")
+			}
+			if q.ChatOptions != "" || q.Timeline {
+				return reject("此会话为只读本地会话，请在电脑端继续。")
+			}
+			rows := c.local.rows(rec)
+			lines, more := canvasLocalPage(rec, rows, q)
+			page["thread"] = rec.threadObject()
+			page["lines"] = lines
+			page["more"] = more
+			return reply()
+		}
 		if d != nil && q.ChatOptions == "models" {
 			if msg := c.models(page); msg != "" {
 				return reject(msg)

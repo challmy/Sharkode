@@ -89,6 +89,10 @@ final class InputDeck extends LinearLayout {
             hand.setAlpha(110);
             hintGlow.setShader(new RadialGradient(0, 0, dp(23), 0xe6ffffff, 0x00ffffff, Shader.TileMode.CLAMP));
         }
+        @Override protected void onSizeChanged(int w,int h,int oldW,int oldH){
+            super.onSizeChanged(w,h,oldW,oldH);
+            if(!overlay&&w>0&&h>0)((Main)getContext()).fullscreen.rememberPad(w,h);
+        }
         void emit(String phase,double dx,double dy){if(phase.equals("move")||phase.equals("dragMove")){float gain=((Main)getContext()).getPreferences(0).getInt("pointerGain",55)/100f;dx*=gain;dy*=gain;}out.send("padRelative",phase,dx,dy);}
         void end(){three=false;removeCallbacks(arm);removeCallbacks(keepAlive);if(held)emit("dragUp",0,0);held=false;down=false;invalidate();}
         protected void onDetachedFromWindow(){end();super.onDetachedFromWindow();}

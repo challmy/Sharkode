@@ -42,7 +42,7 @@ func (s *controllingSelector) applyPolicy(policy PathPolicy) {
 	}
 	paths := make([]CandidatePath, 0, len(a.checklist))
 	for _, p := range a.checklist {
-		if p.state == CandidatePairStateFailed {
+		if p.state == CandidatePairStateFailed || (p != current && a.deferUDPProbe(p)) {
 			continue
 		}
 		paths = append(paths, CandidatePath{ID: p.ID(), Preferred: policy.PreferredICE(p.Local.Address(), p.Remote.Address()), Valid: p.state == CandidatePairStateSucceeded,
@@ -285,6 +285,7 @@ func (s *controllingSelector) recheckInbound(pair *CandidatePair) {
 	time.AfterFunc(28*time.Millisecond, func() {
 		_ = a.loop.Run(a.loop, func(context.Context) {
 			if a.getSelector() != s || s.startTime != generation || s.nominatedPair != nil || a.getSelectedPair() != nil ||
+				a.deferUDPProbe(pair) ||
 				a.pairsByID[pair.ID()] != pair || pair.RequestsSent() != sent || pair.bindingRequestCount >= a.maxBindingRequests ||
 				(pair.state != CandidatePairStateWaiting && pair.state != CandidatePairStateInProgress) {
 				return

@@ -1,8 +1,24 @@
 # 修改记录
 
-## 待发布 · Android 全屏画质和键盘
+## 未发布
 
-- 横屏全屏时可直接调整画质。浮动工具栏分别提供手机输入法和电脑快捷键，切换时保留未发送的文字。
+- Android 横屏全屏时可直接调整画质。浮动工具栏分别提供手机输入法和电脑快捷键，切换时保留未发送的文字。
+
+- Windows Canvas 可单独授权共享 Claude Code 和 Antigravity 本地对话正文，默认关闭。支持只读分页、增量读取与常见凭据脱敏。感谢 [@Ysev7n](https://github.com/challmy/Sharkode/pull/70)。
+
+- 修复 iPhone 设置详情页从左边缘右滑超过返回距离、松手后仍停在当前页的问题（[#67](https://github.com/challmy/Sharkode/issues/67)）。
+
+## 2026-12-23 · Android 直接触控和局部放大、Canvas 会话过滤
+
+- 采用 [@otaku-8bit 的 #64](https://github.com/challmy/Sharkode/pull/64) 并改为可选模式。在全屏「更多」切换触摸板或直接触控。点按定位、长按拖动，横屏为左侧触摸板和右侧鼠标键预留空间。配套桌面端支持按住右键拖动。松手、取消、失焦时释放，电脑端保留超时保护。
+- 采用 [#63](https://github.com/challmy/Sharkode/pull/63) 的局部放大镜。默认关闭，在「用户偏好」开启后，普通画面长按查看，全屏从「更多」单次使用。
+- 借鉴 [@snuffpic 的 #60](https://github.com/challmy/Sharkode/pull/60)，Mac 端过滤 Claude 上下文压缩摘要并按记录 UUID 去重。不重启本机代理进程。
+
+## 2026-12-23 · iOS 系统 VPN 手动直连
+
+- 修复 iPhone 通过 Surge 等系统 VPN 手动直连 Mac 时，地址解析成功却回退到服务器中转的问题。iOS 让系统为手填的 Tailnet 地址或 VPN 合成地址选择 UDP 出口，Mac 按需接收 VPN 交付到本机回环接口的连接请求。
+- 两端更新后，使用这类地址时可留空 UDP 端口。Mac 确认监听就绪后，iOS 才会尝试对应端口，连接仍需通过 ICE 校验。
+- 改善双栈 VPN 和多网卡的选路，避免对同一 VPN 目标重复发包。修复 Mac 重连复用源端口、内置 Tailscale 与手动直连提示重合，以及仅有回环监听时的协商问题。
 
 ## 2026-12-22 · 高级直连设置
 

@@ -1778,7 +1778,7 @@ private struct LocalRecord: Sendable {
     updated: Int
   var rows: [ChatLine] = []
   static func message(_ obj: Object) -> (String, String)? {
-    if obj["isMeta"] as? Bool == true || obj["isSidechain"] as? Bool == true { return nil }
+    if obj["isCompactSummary"] as? Bool == true || obj["isMeta"] as? Bool == true || obj["isSidechain"] as? Bool == true { return nil }
     let m = obj["message"] as? Object ?? obj
     let role = m.str("role")
     guard ["user", "assistant"].contains(role) else { return nil }
@@ -1801,6 +1801,7 @@ private struct LocalRecord: Sendable {
       source: source, id: native, cwd: "", path: url.path, title: "", preview: "",
       updated: Int(v.contentModificationDate?.timeIntervalSince1970 ?? 0))
     var buffer = Data()
+    var seen = Set<String>()
     var count = 0
     func parse(_ line: Data) {
       guard let obj = try? JSONSerialization.jsonObject(with: line) as? Object else { return }
@@ -1810,6 +1811,8 @@ private struct LocalRecord: Sendable {
         entry.title = String(obj.str("customTitle").prefix(54))
       }
       guard let (role, text) = message(obj) else { return }
+      let uuid = obj.str("uuid")
+      if !uuid.isEmpty && !seen.insert(uuid).inserted { return }
       if entry.title.isEmpty && role == "user" { entry.title = String(text.prefix(54)) }
       entry.preview = String(text.prefix(100))
       if full {

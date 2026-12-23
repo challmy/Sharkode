@@ -74,8 +74,13 @@ func answerLinkOnNetwork(stun, offer string, base transport.Net) (*Link, error) 
 	bounded := len(offer) <= 48000
 	full := bounded && strings.Contains(offer, "\r\n"+retryAttribute)
 	p, err := configuredLink(stun, "", "auto", full, base, answerTCP(offer, full && builtInPrimary(stun)), bounded && (full || builtInPrimary(stun)) && strings.Contains(offer, "\r\n"+trickleAttribute))
-	if err == nil && bounded && strings.Contains(offer, "\r\n"+directPortAttribute) {
-		p.network.directHost = &directHostLease{sockets: make(map[netip.Addr]*directHostSocket)}
+	if err == nil && bounded {
+		fixed := strings.Contains(offer, "\r\n"+directPortAttribute)
+		if fixed || strings.Contains(offer, "\r\n"+directLoopbackAttribute) {
+			p.network.directHost = &directHostLease{
+				sockets: make(map[netip.Addr]*directHostSocket), onlyLoopback: !fixed,
+			}
+		}
 	}
 	return p, err
 }
@@ -386,7 +391,9 @@ func (p *Link) finishLocal(g *localGather) (string, error) {
 	default:
 	}
 	l := p.pc.LocalDescription()
-	if l == nil || (!p.updates.requested && !strings.Contains(l.SDP, "a=candidate:")) {
+	// A registered loopback listener can receive checks without publishing its address.
+	loopbackAnswer := g.kind == w.SDPTypeAnswer && p.network.directLoopbackReady.Load()
+	if l == nil || (!p.updates.requested && !loopbackAnswer && !strings.Contains(l.SDP, "a=candidate:")) {
 		return "", errors.New("no ICE candidates")
 	}
 	hints := ""
@@ -403,8 +410,10 @@ func (p *Link) finishLocal(g *localGather) (string, error) {
 	if g.kind == w.SDPTypeOffer || p.planner.enabled.Load() {
 		hints += routingAttribute
 	}
-	if g.kind == w.SDPTypeOffer && p.direct.usesManualPort() {
-		hints += directPortAttribute
+	if g.kind == w.SDPTypeOffer {
+		hints += p.direct.listenerRequest(p.network)
+	} else if loopbackAnswer {
+		hints += directLoopbackAttribute
 	}
 	if len(l.SDP)+len(hints) <= 48000 {
 		return strings.Replace(l.SDP, "\r\nm=", "\r\n"+hints+"m=", 1), nil
@@ -509,6 +518,9 @@ func (p *Link) Accept(answer string) error {
 	// candidates time to enter the checklist without recording rejected ones.
 	if resolved {
 		p.network.setDirectPending(true)
+		if pending := p.holdDirectRoutes(); pending != nil {
+			defer p.network.installingDirect.CompareAndSwap(pending, nil)
+		}
 	}
 	// Commit negotiated capabilities only after Pion accepts this answer.
 	if err := p.pc.SetRemoteDescription(w.SessionDescription{Type: w.SDPTypeAnswer, SDP: answer}); err != nil {
@@ -518,6 +530,9 @@ func (p *Link) Accept(answer string) error {
 		return err
 	}
 	p.addTailnetCandidates(lines)
+	if strings.Contains(answer, "\r\n"+directLoopbackAttribute) {
+		p.network.peerLoopbackReady.Store(true)
+	}
 	p.addDirectCandidates(p.direct.candidates(p.network, lines))
 	if resolved && (!trickle || p.direct.usesManualPort()) {
 		p.network.setDirectPending(false)

@@ -368,6 +368,30 @@ func (a *Agent) gatherCandidatesLocal(
 		delete(networks, udp)
 	}
 
+	// The application can supply private, endpoint-scoped UDP sockets. Keep
+	// them in the normal ICE lifecycle without advertising them in SDP.
+	if policy, ok := a.net.(interface {
+		GatherLocalOnlyUDP(string, func(net.PacketConn) bool)
+	}); ok && a.udpMux == nil && !a.shouldRewriteHostCandidates() {
+		policy.GatherLocalOnlyUDP(localUfrag, func(conn net.PacketConn) bool {
+			addr, ok := conn.LocalAddr().(*net.UDPAddr)
+			if !ok {
+				_ = conn.Close()
+				return false
+			}
+			c, err := NewCandidateHost(&CandidateHostConfig{
+				Network: udp, Address: addr.IP.String(), Port: addr.Port,
+				Component: ComponentRTP, IsLocationTracked: true,
+			})
+			if err != nil || !slices.Contains(configuredNetworkTypes(networkTypes), c.NetworkType()) ||
+				a.addCandidate(a.loop, c, conn, &generation, true) != nil {
+				_ = conn.Close()
+				return false
+			}
+			return true
+		})
+	}
+
 	_, localAddrs, err := localInterfaces(a.net, a.interfaceFilter, a.ipFilter, networkTypes, a.includeLoopback)
 	if err != nil {
 		a.log.Warnf("Failed to iterate local interfaces, host candidates will not be gathered %s", err)

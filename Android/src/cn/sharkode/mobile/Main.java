@@ -430,6 +430,9 @@ public class Main extends Activity {
         Switch landscape=sheet.toggle(content,"全屏自动横屏",getPreferences(0).getBoolean("fullscreenLandscape",true));
         settingsIcon(landscape,"monitor");
         landscape.setOnCheckedChangeListener((v,on)->getPreferences(0).edit().putBoolean("fullscreenLandscape",on).apply());
+        Switch lens=sheet.toggle(content,"长按局部放大",getPreferences(0).getBoolean("loupe",false));
+        settingsIcon(lens,"monitor");
+        lens.setOnCheckedChangeListener((v,on)->getPreferences(0).edit().putBoolean("loupe",on).apply());
         Switch sharks=sheet.toggle(content,"鲨鱼动画",getPreferences(0).getBoolean("swimming",true));
         sharks.setOnCheckedChangeListener((v,on)->{getPreferences(0).edit().putBoolean("swimming",on).apply();if(ocean!=null){ocean.setVisibility(on?View.VISIBLE:View.INVISIBLE);if(on)ocean.onResume();else ocean.onPause();}});
         TextView sensitivity=sheet.action(content,"触摸板灵敏度",0xff171719,()->{});
@@ -1060,6 +1063,7 @@ public class Main extends Activity {
     private void pauseRemote(BackgroundConnection option){
         main.removeCallbacks(expireBackground);
         speaker.stop();dismissConnectionSheet();privacyScreen.pause(option.seconds>0);wave.clear();voiceDock.cancelRecording();releaseCommand();
+        fullscreen.cancelInput();
         paused=true;invalidatePreview();
         long at=SystemClock.elapsedRealtime(),revision=routeRevision;
         HostClient current=host;

@@ -6,6 +6,10 @@ import android.view.*;
 final class ScreenTouch implements View.OnTouchListener {
     private final Main app;
     private final int slop;
+    private static final int HOLD_MS=350;
+    private RemoteViewport pending;
+    private RemoteLoupe loupe;
+    private final Runnable hold=this::beginReading;
     private int epoch;
     private float span,midX,midY;
     private float startX,startY,lastY;
@@ -15,11 +19,46 @@ final class ScreenTouch implements View.OnTouchListener {
         this.app=app;
         slop=ViewConfiguration.get(app).getScaledTouchSlop();
     }
+    private void disarm(){
+        if(pending!=null){app.main.removeCallbacks(hold);pending=null;}
+    }
+    boolean reading(){return loupe!=null;}
+    void cancel(){
+        disarm();
+        if(loupe!=null){loupe.close();loupe=null;}
+        tracking=false;consumed=true;
+    }
+    private void beginReading(){
+        RemoteViewport source=pending;pending=null;
+        if(source==null||!tracking||moved||consumed)return;
+        // Claim the rest of the gesture before asking for pixels, even if copying fails.
+        tracking=false;consumed=true;
+        if(source!=app.display||epoch!=app.generation||!app.watching()||app.paused||
+                app.frame.isEmpty()||!source.isShown()||!source.hasWindowFocus())return;
+        loupe=new RemoteLoupe(app,source);
+        loupe.open(startX,startY);
+        app.haptic(source,HapticFeedbackConstants.LONG_PRESS);
+    }
+    void frameAvailable(){
+        if(loupe!=null)loupe.frameAvailable();
+    }
     public boolean onTouch(View view, MotionEvent e){
         int action=e.getActionMasked();
         RemoteViewport viewport=(RemoteViewport)view;
-        if(action==MotionEvent.ACTION_DOWN){three=false;consumed=false;}
+        if(action==MotionEvent.ACTION_DOWN){
+            cancel();
+            three=false;consumed=false;epoch=app.generation;
+            if(!app.paired||app.frame.isEmpty()||app.paused){consumed=true;return true;}
+        }else if(epoch!=app.generation||action==MotionEvent.ACTION_CANCEL||app.paused){
+            cancel();return true;
+        }
+        if(loupe!=null){
+            if(action==MotionEvent.ACTION_MOVE&&e.getPointerCount()==1)loupe.move(e.getX(),e.getY());
+            else cancel();
+            return true;
+        }
         if(consumed)return true;
+        if(e.getPointerCount()>1)disarm();
         if(three||e.getPointerCount()>=3){
             tracking=false;span=0;
             if(epoch!=app.generation||e.getPointerCount()!=3||action==MotionEvent.ACTION_CANCEL){
@@ -58,6 +97,10 @@ final class ScreenTouch implements View.OnTouchListener {
             unit=precise?image.height()/10000.0:app.dp(12);
             epoch=app.generation;
             tracking=x>=0&&x<=1&&y>=0&&y<=1;
+            if(tracking&&app.getPreferences(0).getBoolean("loupe",false)&&e.getToolType(0)!=MotionEvent.TOOL_TYPE_MOUSE){
+                pending=viewport;
+                app.main.postAtTime(hold,e.getDownTime()+HOLD_MS);
+            }
             return true;
         }
         if(epoch!=app.generation || action==MotionEvent.ACTION_CANCEL || e.getPointerCount()!=1)tracking=false;
@@ -66,7 +109,7 @@ final class ScreenTouch implements View.OnTouchListener {
         for(int i=0;i<=e.getHistorySize();i++){
             float px=i==e.getHistorySize()?e.getX():e.getHistoricalX(i);
             float py=i==e.getHistorySize()?e.getY():e.getHistoricalY(i);
-            if(!moved && Math.hypot(px-startX,py-startY)>slop)moved=true;
+            if(!moved && Math.hypot(px-startX,py-startY)>slop){moved=true;disarm();}
             if(!moved)continue;
             int amount=(int)((py-lastY)/unit);
             if(amount==0)continue;
@@ -78,8 +121,11 @@ final class ScreenTouch implements View.OnTouchListener {
             app.gesture(precise?"scrollPixels":"scroll",x,y,Math.max(-cap,Math.min(cap,delta)));
         }
         if(action==MotionEvent.ACTION_UP){
+            // An input batch may arrive ahead of the long-press runnable on a busy UI thread.
+            boolean held=pending!=null&&e.getEventTime()-e.getDownTime()>=HOLD_MS;
+            disarm();
             tracking=false;
-            if(!moved)app.gesture("click",x,y);
+            if(!moved&&!held)app.gesture("click",x,y);
         }
         return true;
     }
