@@ -4,6 +4,8 @@
 
 - Windows Canvas 可单独授权共享 Claude Code 和 Antigravity 本地对话正文，默认关闭。支持只读分页、增量读取与常见凭据脱敏。感谢 [@Ysev7n](https://github.com/challmy/Sharkode/pull/70)。
 
+- Android 开启本轮完成提醒后，可在通知栏分别查看正在运行的任务，轻点返回相应对话或窗口。运行状态静默更新，需配套服务端支持。
+
 - 修复 iPhone 设置详情页从左边缘右滑超过返回距离、松手后仍停在当前页的问题（[#67](https://github.com/challmy/Sharkode/issues/67)）。
 
 ## 2026-12-23 · Android 直接触控和局部放大、Canvas 会话过滤

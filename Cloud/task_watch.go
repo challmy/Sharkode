@@ -164,19 +164,15 @@ func (g *gateway) taskWatch(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(500)
 		return
 	}
-	if !ok && f.Kind != "finished" && f.Kind != "failed" {
-		w.WriteHeader(204)
+	// Clear stale progress even when the next alert is muted or over quota.
+	// A running state never enters the Android alert queue.
+	if e := g.androidWatchEvent(key, task, f.ID, f.Kind, f.Source, ok); e != nil {
+		w.WriteHeader(500)
 		return
 	}
-	// Running updates only change an active Live Activity. Never send an alert
-	// or put a start event into the Android notification queue.
-	if f.Kind == "running" {
-		if sub.Island.LiveToken == "" || !sub.Completed {
-			w.WriteHeader(204)
-			return
-		}
-	} else if e := g.androidWatchEvent(key, task, f.ID, f.Kind, f.Source, ok); e != nil {
-		w.WriteHeader(500)
+	if (!ok && f.Kind != "finished" && f.Kind != "failed") ||
+		(f.Kind == "running" && (sub.Island.LiveToken == "" || !sub.Completed)) {
+		w.WriteHeader(204)
 		return
 	}
 	if sub.Expires <= time.Now().Unix() || sub.Last == f.ID {

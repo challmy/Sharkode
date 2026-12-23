@@ -533,6 +533,7 @@ async function reminders(item){
   let b=btn(panel,'',()=>{flags[k]=!flags[k];render()});
   function render(){b.textContent=(flags[k]?'✓   ':'○   ')+label;b.classList.toggle('accent',flags[k])}render()
  }
+ node(panel,'p','开启本轮回复完成提醒后，运行状态可在通知栏静默显示，需服务端支持。');
  btn(panel,'保存 · 24 小时',()=>setWatch(item,flags))
 }
 async function setWatch(item,flags){

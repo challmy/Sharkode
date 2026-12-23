@@ -121,7 +121,7 @@ public final class TaskAlerts extends Service {
                     switches[i].setEnabled(limit!=0);
                 }
                 setSymbol(app,id,window,flags.optBoolean("input")||flags.optBoolean("approval")||flags.optBoolean("completed")||flags.optBoolean("failure"));
-                TextView duration=app.text("保存后提醒有效期为 24 小时。再次保存可续期，全部关闭可取消此窗口的提醒。",14);
+                TextView duration=app.text("开启本轮回复完成提醒后，运行状态将在通知栏静默显示（需服务端支持）。保存后提醒有效期为 24 小时。再次保存可续期，全部关闭可取消此窗口的提醒。",14);
                 duration.setPadding(app.dp(12),0,app.dp(12),app.dp(12));
                 dialog.body.addView(duration);
                 dialog.action(dialog.group(),"锁屏提醒检查与测试",0xff1476d9,()->AlertCheck.show(app));
@@ -183,16 +183,20 @@ public final class TaskAlerts extends Service {
     }
     private void poll(String device){
         int backoff=1000;
+        TaskProgress progress=null;
         try{
             JSONObject saved=Session.read(this);if(saved==null)return;HostClient host=new HostClient();host.restore(saved);
             String owner=saved.getString("email"),key="watch.seq."+device,installation=install(this);
+            progress=new TaskProgress(this,owner,device,installation);
             while(!stopped && available(this) && prefs(this).getStringSet(ACTIVE,Collections.emptySet()).contains(device)){
                 long epoch;
                 synchronized(retry){epoch=networkEpoch;}
                 try{
                     long cursor=prefs(this).getLong(key,0);
-                    JSONObject r=host.post("android/watch/"+device+"/poll",Main.obj("install",installation,"after",cursor));
+                    JSONObject r=host.post("android/watch/"+device+"/poll",Main.obj("install",installation,"after",cursor,"progress",progress.version()));
                     if(stopped||!available(this)||!prefs(this).getStringSet(ACTIVE,Collections.emptySet()).contains(device)||!prefs(this).contains("session")||!installation.equals(prefs(this).getString("watch.install","")))break;
+                    // The optional snapshot must not block approval or completion alerts.
+                    try{progress.update(r);}catch(JSONException|RuntimeException ignored){}
                     JSONArray events=r.getJSONArray("events");List<JSONObject> ordered=new ArrayList<>();for(int i=0;i<events.length();i++)ordered.add(events.getJSONObject(i));
                     ordered.sort(Comparator.comparingLong(e->e.optLong("Seq")));
                     // Coalesce only identical kinds for the same target within a single catch-up batch.
@@ -215,7 +219,7 @@ public final class TaskAlerts extends Service {
                 }catch(Exception ex){if(stopped)break;synchronized(retry){if(epoch==networkEpoch&&!stopped)retry.wait(backoff);}
                     backoff=Math.min(10000,backoff*2);}
             }
-        }catch(Exception ignored){}finally{new android.os.Handler(getMainLooper()).post(()->{running.remove(device);
+        }catch(Exception ignored){}finally{if(progress!=null)progress.clear();new android.os.Handler(getMainLooper()).post(()->{running.remove(device);
             if(running.isEmpty())stopSelf();
         });}
     }

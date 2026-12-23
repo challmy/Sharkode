@@ -70,3 +70,81 @@ func TestAndroidWatchReceivesHostEventAlongsideApple(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+func TestAndroidProgressIsSilentAndScoped(t *testing.T) {
+	f := mailSetup(t)
+	u := "progress-watcher"
+	c := credential{Salt: random(16), Hash: random(32)}
+	if err := publishCredential(f.g.dir, u, c, false); err != nil {
+		t.Fatal(err)
+	}
+	token := f.g.issue(u, c, "session", time.Hour)
+	device := "00000000-0000-4000-8000-000000000011"
+	android := "android/watch/" + device + "/"
+	install := strings.Repeat("d", 32)
+	a, b := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	request := func(path, body string) string {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/v1/"+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		f.public.ServeHTTP(w, req)
+		if w.Code/100 != 2 {
+			t.Fatalf("%s: HTTP %d", path, w.Code)
+		}
+		return w.Body.String()
+	}
+	set := func(task, flags string) {
+		request(android+"set", `{"install":"`+install+`","task":"`+task+`","window":"chat/`+task+`","source":"Codex"`+flags+`}`)
+	}
+	event := func(task, id, kind string) {
+		request("watch/"+device+"/"+task+"/event", `{"ID":"`+strings.Repeat(id, 32)+`","kind":"`+kind+`"}`)
+	}
+	cursor := ""
+	poll := func(wantRunning, wantEvents int) []androidEvent {
+		t.Helper()
+		var got struct {
+			Running, Events []androidEvent
+			Progress        string
+		}
+		body := request(android+"poll", `{"install":"`+install+`","progress":"`+cursor+`"}`)
+		if err := json.Unmarshal([]byte(body), &got); err != nil || len(got.Running) != wantRunning || len(got.Events) != wantEvents {
+			t.Fatalf("unexpected state %s", body)
+		}
+		cursor = got.Progress
+		return got.Running
+	}
+	set(a, `,"completed":true,"approval":true`)
+	set(b, `,"completed":true`)
+	event(a, "1", "running")
+	event(a, "1", "running")
+	event(b, "2", "running")
+	if got := poll(2, 0); got[0].Task != a || got[1].Task != b || got[1].Source != "Codex" || cursor == "" {
+		t.Fatal(got)
+	}
+	if other := request(android+"poll", `{"install":"`+strings.Repeat("f", 32)+`","progress":""}`); strings.Contains(other, "chat/") {
+		t.Fatal(other)
+	}
+	event(a, "3", "approval")
+	if got := poll(1, 1); got[0].Window != "chat/"+b {
+		t.Fatal(got)
+	}
+	if old := request(android+"poll", `{"install":"`+install+`"}`); strings.Contains(old, "running") || strings.Contains(old, "progress") {
+		t.Fatal(old)
+	}
+	event(b, "4", "input_required") // Muted, but must clear the previous state.
+	poll(0, 1)
+	event(a, "5", "running")
+	poll(1, 1)
+	event(a, "6", "turn_finished")
+	poll(0, 2)
+	event(b, "7", "running")
+	set(b, `,"approval":true`)
+	event(b, "8", "running")
+	poll(0, 2)
+	set(b, "")
+	event(a, "9", "running")
+	poll(1, 2)
+	event(a, "c", "failed")
+	poll(0, 2)
+}
