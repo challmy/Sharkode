@@ -159,7 +159,7 @@ final class CanvasDialog extends Dialog {
     JSONObject request(JSONObject q)throws Exception{
         String op=q.getString("op");
         if(op.equals("watch"))return watch(q);
-        if(!Arrays.asList("list","read","create","send","answer","interrupt","follow","receipt").contains(op))throw new IOException();
+        if(!Arrays.asList("list","read","create","send","answer","interrupt","follow","receipt","notebook").contains(op))throw new IOException();
         if(!q.has("thread"))q.put("thread","");
         if(!q.has("text"))q.put("text","");
         if(!q.has("id"))q.put("id",UUID.randomUUID().toString().toUpperCase(Locale.ROOT));

@@ -314,6 +314,12 @@ final class Host: ObservableObject {
         return ChatPage(lines:lines,revision:revision,note:text.isEmpty ? "没有可读取的窗口文字，请使用 Core。":nil)
     }
     private var savingFiles = Set<UUID>()
+    func sharesNotes(_ device: UUID) -> Bool {
+        UserDefaults.standard.bool(forKey: "canvas.notes." + device.uuidString)
+    }
+    func shareNotes(_ enabled: Bool, device: UUID) {
+        UserDefaults.standard.set(enabled, forKey: "canvas.notes." + device.uuidString)
+    }
     private let agentHost=AgentHost()
     private var agentKey:String? { savedPairing?.device.map{"agent.chat."+($0.uuidString)} }
     var agentFolder:String {agentKey.flatMap{UserDefaults.standard.string(forKey:$0)} ?? ""}
@@ -674,6 +680,19 @@ final class Host: ObservableObject {
             guard desktop.inputEnabled,account != nil else{return .rejected("请先在 Mac 上允许远程输入。")}
             if call.op != .list && call.session != epoch {return .rejected("共享已变化，请重新打开 AI 对话。")}
             do {
+                if call.op == .notebook {
+                    guard let device = savedPairing?.device, sharesNotes(device) else {
+                        return .rejected("请先在 Mac 笔记本中允许手机读写。")
+                    }
+                    let notes: [CanvasNote]
+                    do { notes = try await CanvasNotebook.shared.access(device, change: call.noteChange) }
+                    catch let problem as CanvasNotebook.Problem { return .rejected(problem.localizedDescription) }
+                    catch { return .rejected("无法读写 Mac 笔记本，请检查磁盘空间与权限。") }
+                    guard online, generation == epoch, desktop.inputEnabled, sharesNotes(device),
+                          savedPairing?.device == device else { return .rejected("共享已结束。") }
+                    return .state(Snapshot(instance: epoch, computer: ProcessInfo.processInfo.hostName,
+                                           inputEnabled: true, agentPage: ChatPage(notes: notes)))
+                }
                 if call.thread.hasPrefix("live/") {
                     let page = try canvasWindow(call)
                     return .state(Snapshot(instance:epoch,computer:ProcessInfo.processInfo.hostName,inputEnabled:true,agentPage:page))
@@ -684,6 +703,9 @@ final class Host: ObservableObject {
                           self.desktop.inputEnabled,let mac=self.desktop as? MacDesktop else {throw CancellationError()}
                     return try mac.deliverCanvas(provider,id,text)
                 })
+                if call.op == .list, let device = savedPairing?.device, sharesNotes(device) {
+                    page.supportsNotes = true
+                }
                 if call.op == .list && call.cursor == nil && call.chatOptions == "includeWindows" {page.liveWindows = await canvasWindowList()}
                 guard online,generation==epoch,desktop.inputEnabled else{return .rejected("共享已结束。")}
                 return .state(Snapshot(instance:epoch,computer:ProcessInfo.processInfo.hostName,inputEnabled:true,agentPage:page))

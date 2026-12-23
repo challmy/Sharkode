@@ -512,9 +512,10 @@ enum PilotReplyPages {
 
 struct ChatCall: Codable {
   enum Operation: String, Codable {
-    case list, create, read, send, interrupt, answer, receipt, follow
+    case list, create, read, send, interrupt, answer, receipt, follow, notebook
   }
   let op: Operation
+  var noteChange: CanvasNoteChange?
   var thread = ""
   var session: UUID?
   var id = UUID()
@@ -602,6 +603,8 @@ struct ChatFileChoice: Codable, Identifiable {
   var bytes: Int?
 }
 struct ChatPage: Codable {
+  var supportsNotes: Bool?
+  var notes: [CanvasNote]?
   var waitingForDesktop: Bool?
   var liveWindows:[ChatThread]?
   var models: [ChatModelChoice]?
