@@ -18,6 +18,7 @@ final class CanvasDialog extends Dialog {
     final WebView web;
     final String target;
     final String owner;
+    final String pairedDevice;
     static final java.util.concurrent.ExecutorService draftIO=java.util.concurrent.Executors.newSingleThreadExecutor();
     String draftKey(String thread)throws Exception{return "canvas.draft."+handle(owner+"/"+host.deviceId()+"/"+thread);}
 
@@ -66,7 +67,7 @@ final class CanvasDialog extends Dialog {
 
     CanvasDialog(Main a,String target,boolean arrival){
         super(a,android.R.style.Theme_Material_NoActionBar);
-        app=a;owner=a.email;this.arrival=arrival;host=a.host;this.target=target;
+        app=a;owner=a.email;this.arrival=arrival;host=a.host;pairedDevice=host.deviceId();this.target=target;
         web=new WebView(a);web.setBackgroundColor(Color.BLACK);
         Window w=getWindow();w.setWindowAnimations(0);
         w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
@@ -156,6 +157,11 @@ final class CanvasDialog extends Dialog {
         app.main.post(()->{if(!active())return;TaskAlerts.setSymbol(app,device,window,on);if(on)TaskAlerts.track(app,device,true);TaskAlerts.resume(app);});
         return result;
     }
+    // Store only an opaque request ID. A lost response must survive WebView
+    // recreation, but must never cause a second send or expose note contents.
+    String pendingKey(String note)throws Exception{
+        return "canvas.dispatch."+handle(owner+"/"+pairedDevice+"/"+UUID.fromString(note));
+    }
     JSONObject request(JSONObject q)throws Exception{
         String op=q.getString("op");
         if(op.equals("watch"))return watch(q);
@@ -165,10 +171,31 @@ final class CanvasDialog extends Dialog {
         if(!q.has("id"))q.put("id",UUID.randomUUID().toString().toUpperCase(Locale.ROOT));
         if(!op.equals("list"))q.put("session",session);
         if(op.equals("send"))files.upload(q);
+        boolean selecting=op.equals("list")&&q.optBoolean("noteTargets");
+        q.remove("noteTargets");
+        if((op.equals("notebook")||selecting)&&(!active()||!Objects.equals(owner,app.email)||
+                pairedDevice==null||!pairedDevice.equals(host.deviceId())))
+            throw new HostClient.Rejected("账号或电脑已变化，请重新打开 AI 对话。");
+        if(op.equals("notebook")&&q.has("noteDispatch")){
+            JSONObject job=q.getJSONObject("noteDispatch");
+            String key=pendingKey(job.getString("note"));
+            String id=UUID.fromString(job.getString("id")).toString();
+            synchronized(CanvasDialog.class){
+                android.content.SharedPreferences prefs=TaskAlerts.prefs(app);
+                String previous=prefs.getString(key,"");
+                if(!previous.isEmpty()&&!previous.equals(id))
+                    throw new HostClient.Rejected("上次派发尚未确认，请先核对派发记录。");
+                if(!active()||!prefs.edit().putString(key,id).commit())
+                    throw new HostClient.Rejected("无法保存派发标识，已暂停发送。");
+            }
+        }
         JSONObject r=host.handle("remote",Main.obj("chat",Main.obj("_0",q)));
         if(!r.has("agentPage"))throw new HostClient.Rejected("请更新电脑端并开启 Canvas。");
         if(op.equals("list")){
-            session=r.getString("instance");
+            if(selecting&&!session.equals(r.getString("instance")))
+                throw new HostClient.Rejected("共享已变化，请重新打开 AI 对话。");
+            if(!selecting)session=r.getString("instance");
+            r.getJSONObject("agentPage").put("computer",r.optString("computer",""));
             r.getJSONObject("agentPage").put("windowsHost","windows".equals(r.optString("hostPlatform")));
         }
         JSONObject page=r.getJSONObject("agentPage");
@@ -219,6 +246,18 @@ final class CanvasDialog extends Dialog {
         @JavascriptInterface public void cancelUpload(){files.cancelled=true;}
         @JavascriptInterface public void clearFiles(){files.reset("");}
         @JavascriptInterface public String target(){return target;}
+        @JavascriptInterface public String pendingNote(String note){
+            try{return TaskAlerts.prefs(app).getString(pendingKey(note),"");}
+            catch(Exception e){return "";}
+        }
+        @JavascriptInterface public boolean resolveNote(String note,String id){
+            synchronized(CanvasDialog.class){
+                try{
+                    if(!active()||!id.equalsIgnoreCase(pendingNote(note)))return false;
+                    return TaskAlerts.prefs(app).edit().remove(pendingKey(note)).commit();
+                }catch(Exception e){return false;}
+            }
+        }
         @JavascriptInterface public String messageID(){return UUID.randomUUID().toString().toUpperCase(Locale.ROOT);}
         @JavascriptInterface public String windowName(String id){
             JSONArray windows=app.windows;

@@ -85,6 +85,7 @@ body{margin:0;background:#101010}
 #flight{bottom:calc(var(--base) + 74px);width:42px;height:32px;text-align:center;border-radius:16px;background:#191919c9;line-height:32px;margin-left:-21px}
 #panel{height:50%;max-height:93%;min-height:0;overscroll-behavior:contain;transition:height .28s,transform .23s;background-color:#1c1c1cab;left:max(0px,calc((100vw - 680px)/2));right:max(0px,calc((100vw - 680px)/2))}
 #panel.full{height:93%}
+#panel .dispatchBody{white-space:pre-wrap;line-height:1.55;max-height:38vh;overflow:auto;padding:12px;background:#ffffff13;border-radius:12px;user-select:text}
 #panel .noteText{height:36vh;min-height:104px;resize:none;line-height:1.55;font-size:16px}
 #panel small{display:block;opacity:.65;font-size:12px;margin-top:6px}
 #panel button[hidden]{display:none}
@@ -253,7 +254,7 @@ function setup(){
 function progress(){
  el('working').hidden=room?.phase!=='running'||!!question||sending||!el('flight').hidden
 }
-let notesEnabled=false,noteBack=null;
+let notesEnabled=false,dispatchEnabled=false,noteBack=null;
 function homeActions(){
  dock.replaceChildren();
  if(notesEnabled)btn(dock,'笔记本',()=>notebook(),null,'glass').style.padding='0 16px';
@@ -285,21 +286,227 @@ function notesList(items,archived){
  btn(panel,archived?'返回笔记':'归档',()=>notesList(items,!archived));
  if(archived)noteBack=()=>notesList(items,false)
 }
-function editNote(items,n){
+// Keep the editor snapshot separate from the conversation composer. Returning
+// from any selection sheet restores the same text, selection and note ID.
+function dispatchSheet(title,back){
+ sheet(title);panel.classList.add('full');noteBack=back
+}
+function dispatchBody(body){
+ let box=node(panel,'p',body,'dispatchBody');box.dir='auto'
+}
+const dispatchLabels={
+ preparing:'正在核对目标',sending:'等待回执',creationUnknown:'创建结果未确认，请在电脑核对',
+ unavailable:'目标已变化或不可写，未发送',unknown:'未确认是否送达，请先核对会话',
+ rejected:'未接收',accepted:'已接收',running:'执行中',approval:'等待审批',
+ input_required:'需要回复',turn_finished:'已完成',failed:'执行失败',stopped:'已停止'
+};
+function jobLabel(job){
+ if(job.request.provider===independent&&job.state==='accepted')return '已创建，请在 Mac 的 Antigravity 查看';
+ return dispatchLabels[job.state]||'请核对会话'
+}
+function resolveJob(job){
+ let q=job.request;
+ if(['accepted','running','approval','input_required','turn_finished','failed','stopped','rejected','unavailable'].includes(job.state))
+  Shark.resolveNote(q.note,q.id)
+}
+async function openJob(job,b){
+ if(sending||voice||selectedFiles.length)return warn('当前对话有附件或正在输入，请先处理后再切换');
+ b.disabled=true;
+ try{
+  let r=(await rpc('read',{thread:job.thread})).thread;
+  if(!b.isConnected)return;
+  if(sending||voice||selectedFiles.length)throw '请先处理当前会话的附件或输入';
+  if(!r||r.id!==job.thread||(r.provider||'Codex')!==job.request.provider||r.workspace!==job.request.workspace)
+   throw '会话已变化，请在电脑上核对';
+  saveDraft();noteBack=null;enter(r)
+ }finally{b.disabled=false}
+}
+async function dispatchHistory(id,back,offset=0,message='',dirtyNote=false){
+ dispatchSheet('派发记录',back);
+ let mark=node(panel,'small',message||'正在查询原请求…');
+ const refresh=()=>dispatchHistory(id,back,offset,'',dirtyNote);
+ try{
+  let page=await rpc('notebook',{thread:'',noteHistory:id,cursor:String(offset)});
+  if(!mark.isConnected)return;
+  if(!Array.isArray(page.noteJobs))throw '请更新 Mac 后再查看记录';
+  let jobs=page.noteJobs;
+  jobs.forEach(resolveJob);
+  let pending=Shark.pendingNote(id);
+  mark.textContent=(message&&pending?message:'')||(!jobs.length?'暂无派发记录':'按派发时间排列 · 只显示可核实的状态');
+  btn(panel,'刷新状态',refresh);
+  if(pending){
+   node(panel,'p','上次派发尚未确认。请刷新或在电脑核对，未自动重发。');
+   let found=jobs.find(j=>j.request.id.toLowerCase()===pending.toLowerCase());
+   if(!found||!['preparing','sending'].includes(found.state))
+    btn(panel,'我已核对，允许下次新派发',()=>{if(Shark.resolveNote(id,pending))refresh()})
+  }
+  for(let job of jobs){
+   let q=job.request;
+   let row=btn(panel,q.provider+' · '+jobLabel(job),()=>{
+    dispatchSheet('派发详情',refresh);
+    node(panel,'b',q.provider+' · '+jobLabel(job));
+    node(panel,'small',[job.project,job.title,new Date(job.created*1000).toLocaleString()].filter(Boolean).join(' · '));
+    dispatchBody(q.body);
+    if(job.thread&&q.provider!==independent){
+     if(dirtyNote)node(panel,'p','笔记还有未保存的修改，请先返回保存后再打开会话。');
+     else btn(panel,'打开对应会话',b=>openJob(job,b),null,'accent')
+    }
+    btn(panel,'返回记录',refresh)
+   });
+   node(row,'small',[job.project,job.title,new Date(job.created*1000).toLocaleString()].filter(Boolean).join(' · '));
+   node(row,'small',q.body.slice(0,72))
+  }
+  if(offset)btn(panel,'上一页',()=>dispatchHistory(id,back,Math.max(0,offset-8),'',dirtyNote));
+  if(page.more)btn(panel,'下一页',()=>dispatchHistory(id,back,offset+jobs.length,'',dirtyNote));
+ }catch(e){
+  if(!mark.isConnected)return;
+  mark.textContent=String(e||'未收到回执，未自动重发');
+  btn(panel,'重新查询',refresh)
+ }
+ btn(panel,'返回笔记',back)
+}
+function targetReason(r){
+ if(r.liveID||r.id.startsWith('live/')||r.provider===independent)return '请在电脑查看';
+ if(r.access||!r.workspace)return r.access||'项目不可用';
+ if(r.phase==='approval')return '等待审批';
+ if(r.phase==='input_required')return '等待回复';
+ if(r.turn||r.phase==='running')return '运行中，请稍后派发';
+ return ''
+}
+async function chooseDispatch(ctx){
+ let {id,back,body}=ctx;
+ if(Shark.pendingNote(id))return dispatchHistory(id,back,0,'',ctx.changed);
+ dispatchSheet('发给 Agent',back);
+ let mark=node(panel,'p','正在读取电脑上的 Agent…');
+ try{
+  let page=await rpc('list',{thread:'',noteTargets:true});
+  if(!mark.isConnected)return;
+  if(!page.supportsDispatch||!page.computer)throw '请重新打开 Canvas，确认电脑已允许笔记共享';
+  let projects=page.workspaces||[],providers=page.providers||[],rows=page.threads||[];
+  const agent=r=>r.provider||'Codex';
+  function agents(){
+   dispatchSheet('发给 Agent',back);
+   node(panel,'small',page.computer+' · '+(ctx.partial?'仅发送选中文字':'发送笔记正文'));
+   let names=new Set([...providers,...rows.map(agent)]);
+   if(!names.size)node(panel,'p','未发现可用工具，请先在 Mac 接入 Agent');
+   for(let provider of names)btn(panel,provider,()=>destinations(provider));
+   if(page.cursor)btn(panel,'加载更多历史工具',b=>more(b,agents));
+   btn(panel,'返回笔记',back)
+  }
+  async function more(b,render){
+   b.disabled=true;
+   try{
+    let next=await rpc('list',{thread:'',noteTargets:true,cursor:page.cursor});
+    if(!b.isConnected)return;
+    if(!next.supportsDispatch||next.computer!==page.computer||next.cursor===page.cursor)throw '列表已变化，请返回笔记重新选择';
+    rows.push(...(next.threads||[]));page.cursor=next.cursor;render()
+   }finally{b.disabled=false}
+  }
+  function destinations(provider){
+   dispatchSheet(provider,agents);
+   if(providers.includes(provider)){
+    if(provider===independent){
+     node(panel,'p','仅创建独立对话，后续进度和操作请在 Mac 查看。');
+     btn(panel,'新建桌面对话',()=>preview(provider,null,null,()=>destinations(provider)),null,'accent')
+    }else if(projects.length){
+     btn(panel,'新建对话',()=>{
+      const pick=()=>{
+       dispatchSheet('选择项目',()=>destinations(provider));
+       for(let project of projects){
+        let b=btn(panel,project.name,()=>preview(provider,project,null,pick));
+        if(projects.some(p=>p!==project&&p.name===project.name))node(b,'small','项目编号 '+project.id.slice(-8))
+       }
+      };
+      pick()
+     },null,'accent')
+    }else node(panel,'p','尚无可用项目')
+   }
+   if(provider!==independent)btn(panel,'继续历史对话',()=>history(provider))
+  }
+  function history(provider,filter=''){
+   dispatchSheet(provider+' · 继续历史对话',()=>destinations(provider));
+   let search=node(panel,'input');search.type='text';search.placeholder='搜索已加载的对话或项目';search.value=filter;
+   let list=node(panel,'div');
+   function show(){
+    list.replaceChildren();
+    let query=search.value.trim().toLowerCase();
+    for(let r of rows.filter(r=>agent(r)===provider&&[r.title,r.preview,r.project].join(' ').toLowerCase().includes(query))){
+     let reason=targetReason(r),project=projects.find(p=>p.id===r.workspace)||{id:r.workspace,name:r.project};
+     let row=btn(list,r.title||'未命名会话',()=>preview(provider,project,r,()=>history(provider,search.value)));
+     row.disabled=!!reason;
+     node(row,'small',[reason,project.name,new Date(r.updated*1000).toLocaleString(),r.id.slice(-8)].filter(Boolean).join(' · '));
+     if(r.preview)node(row,'small',r.preview.slice(0,86))
+    }
+    if(!list.childElementCount)node(list,'p','未找到匹配的对话');
+    if(page.cursor)btn(list,'加载更多对话',b=>more(b,show))
+   }
+   search.oninput=show;show()
+  }
+  function preview(provider,project,thread,goBack){
+   dispatchSheet('确认派发',goBack);
+   node(panel,'b',[page.computer,provider,project?.name].filter(Boolean).join(' · '));
+   node(panel,'p',thread?(thread.title||'未命名会话')+' · '+thread.id.slice(-8):'新建对话');
+   node(panel,'small',(ctx.partial?'仅发送选中文字':'发送笔记正文')+' · 不附带聊天草稿和附件');
+   dispatchBody(body);
+   if(ctx.changed)node(panel,'small','确认时会先保存整条笔记到 Mac');
+   if(provider===independent)node(panel,'small','后续请在 Mac 查看');
+   let cancel=btn(panel,'取消并返回笔记',back);
+   btn(panel,'确认派发',async b=>{
+    if(b.disabled)return;
+    cancel.disabled=b.disabled=true;noteBack=()=>warn('正在核对派发，请稍候');
+    let saved;
+    try{
+     saved=await ctx.save();
+     if(!b.isConnected)return
+    }catch(e){if(b.isConnected)back(String(e||'保存未确认，未派发'));return}
+    let request={id:Shark.messageID(),note:id,revision:saved.note.revision,body,provider,workspace:project?.id,thread:thread?.id};
+    let done=()=>editNote(saved.items,saved.note);
+    try{
+     let response=await rpc('notebook',{thread:'',noteDispatch:request});
+     if(!b.isConnected)return;
+     let job=response.noteJobs?.[0];
+     if(job?.request.id!==request.id||job.request.note!==id)throw '未确认派发结果';
+     resolveJob(job);
+     dispatchHistory(id,done)
+    }catch(e){
+     if(b.isConnected)dispatchHistory(id,done,0,String(e||'未确认派发结果')+' · 已暂停重发')
+    }
+   },null,'accent')
+  }
+  agents()
+ }catch(e){
+  if(!mark.isConnected)return;
+  mark.textContent=String(e||'未能读取目标');btn(panel,'返回笔记',back)
+ }
+}
+function editNote(items,n,resume){
  sheet(n?.archived?'已归档':'笔记');panel.classList.add('full');
- let original=n?.text||'',id=n?.id||Shark.messageID(),busy=false;
- let field=node(panel,'textarea');field.value=original;field.readOnly=!!n?.archived;
+ let original=n?.text||'',id=resume?.id||n?.id||Shark.messageID(),busy=false;
+ let field=node(panel,'textarea');field.value=resume?.value??original;field.readOnly=!!n?.archived;
  field.className='noteText';field.placeholder='写点什么…';field.setAttribute('aria-label','笔记正文');
  let info=node(panel,'small'),error=node(panel,'p');
  let save=btn(panel,'保存到 Mac',()=>store(false),null,'accent');
  save.hidden=!!n?.archived;
- let insert=btn(panel,'放入当前对话草稿',()=>{
-  if(!room||room.access||sending||voice||question)return warn('请先回到可输入的对话');
-  // Copy the saved value once. The normal composer owns delivery and replies.
-  let next=draft?draft+'\n'+original:original;
-  if(new TextEncoder().encode(next).length>12000)return warn('合并后消息过长，请先缩短草稿');
-  draft=next;dirty=true;saveDraft();noteBack=null;closeSheet();compose(true);el('entry')?.focus()
+ function snapshot(){
+  let value=field.value,start=field.selectionStart,end=field.selectionEnd;
+  const back=message=>editNote(items,n,{id,value,start,end,error:typeof message==='string'?message:''});
+  return {id,back,partial:end>start,body:end>start?value.slice(start,end):value,changed:value!==original,
+   save:async()=>{
+    if(n&&value===original)return {items,note:n};
+    let change={id,revision:n?.revision,text:value,archived:false};
+    let {notes}=await rpc('notebook',{thread:'',noteChange:change});
+    let note=notes?.find(x=>x.id===id&&x.text===value&&!x.archived);
+    if(!note)throw '未确认保存，未派发';
+    return {items:notes,note}
+   }}
+ }
+ let sendNote=btn(panel,'发给 Agent',()=>{
+  let ctx=snapshot();
+  if(!ctx.body.trim())return warn('请选择有效文字');
+  chooseDispatch(ctx)
  });
+ let records=btn(panel,'派发记录',()=>dispatchHistory(id,snapshot().back,0,'',field.value!==original));
+ records.hidden=!dispatchEnabled||!n;
  let archive=btn(panel,n?.archived?'恢复到笔记':'归档',()=>store(!n?.archived));
  let copy=btn(panel,'另存为新笔记',()=>store(false,true));copy.hidden=true;
  function sync(){
@@ -307,8 +514,9 @@ function editNote(items,n){
   info.textContent=size+' / 8000 字节';
   save.disabled=busy||!changed||!field.value.trim()||size>8000;
   copy.disabled=busy||!field.value.trim()||size>8000;
-  insert.hidden=!room||!n||n.archived||changed;archive.hidden=!n||changed;
-  insert.disabled=archive.disabled=busy
+  sendNote.hidden=!dispatchEnabled||!!n?.archived;
+  sendNote.disabled=busy||!field.value.trim()||size>8000;
+  archive.hidden=!n||changed;records.disabled=archive.disabled=busy
  }
  async function store(archived,asCopy=false){
   if(busy)return;
@@ -336,7 +544,11 @@ function editNote(items,n){
   notesList(items,!!n?.archived)
  };
  field.oninput=()=>{discard.hidden=true;sync()};sync();
- if(!n)field.focus()
+ if(resume){
+  field.setSelectionRange(resume.start,resume.end);
+  error.textContent=resume.error;
+  copy.hidden=!(n&&resume.error.includes('另存'))
+ }else if(!n)field.focus()
 }
 function home(){
  el('working').hidden=true;
@@ -396,10 +608,12 @@ function cards(){
 let homeY=0;
 let pages=new Set();
 async function list(next){
- if(loading||room||sleeping)return;loading=true;let stamp=epoch;
+ if(loading||room||sleeping)return;
+ if(noteBack&&!next){schedule();return}
+ loading=true;let stamp=epoch;
  try{
   let r=await rpc('list',{cursor:next,chatOptions:next?undefined:'includeWindows'});if(epoch!==stamp)return;
-  if(!next){pages.clear();windowsHost=!!r.windowsHost;notesEnabled=!!r.supportsNotes;rooms=[];projects=r.workspaces||[];providers=r.providers||[];detected=r.detected||[];homeY=feed.scrollTop;
+  if(!next){pages.clear();windowsHost=!!r.windowsHost;notesEnabled=!!r.supportsNotes;dispatchEnabled=!!r.supportsDispatch;rooms=[];projects=r.workspaces||[];providers=r.providers||[];detected=r.detected||[];homeY=feed.scrollTop;
    if(!head.querySelector('input')){dock.replaceChildren();homeActions()}
   }else for(let project of r.workspaces||[])if(!projects.some(x=>x.id===project.id))projects.push(project)
   if(next)pages.add(next);

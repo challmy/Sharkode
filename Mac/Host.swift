@@ -320,6 +320,7 @@ final class Host: ObservableObject {
     func shareNotes(_ enabled: Bool, device: UUID) {
         UserDefaults.standard.set(enabled, forKey: "canvas.notes." + device.uuidString)
     }
+    private let noteDispatcher = NoteDispatcher()
     private let agentHost=AgentHost()
     private var agentKey:String? { savedPairing?.device.map{"agent.chat."+($0.uuidString)} }
     var agentFolder:String {agentKey.flatMap{UserDefaults.standard.string(forKey:$0)} ?? ""}
@@ -681,17 +682,44 @@ final class Host: ObservableObject {
             if call.op != .list && call.session != epoch {return .rejected("共享已变化，请重新打开 AI 对话。")}
             do {
                 if call.op == .notebook {
-                    guard let device = savedPairing?.device, sharesNotes(device) else {
+                    guard let device = savedPairing?.device, sharesNotes(device), let owner = account?.username else {
                         return .rejected("请先在 Mac 笔记本中允许手机读写。")
                     }
-                    let notes: [CanvasNote]
-                    do { notes = try await CanvasNotebook.shared.access(device, change: call.noteChange) }
-                    catch let problem as CanvasNotebook.Problem { return .rejected(problem.localizedDescription) }
-                    catch { return .rejected("无法读写 Mac 笔记本，请检查磁盘空间与权限。") }
-                    guard online, generation == epoch, desktop.inputEnabled, sharesNotes(device),
-                          savedPairing?.device == device else { return .rejected("共享已结束。") }
+                    let permitted: @MainActor @Sendable () -> Bool = { [weak self] in
+                        guard let self else { return false }
+                        return self.online && self.generation == epoch && self.authorized() &&
+                            self.account?.username == owner && self.desktop.inputEnabled &&
+                            self.savedPairing?.device == device && self.sharesNotes(device)
+                    }
+                    let run: NoteDispatcher.Call = { [weak self] request in
+                        guard let self, permitted() else { throw CancellationError() }
+                        return try await AgentHost.$noteAccess.withValue(permitted) {
+                            try await self.agentHost.perform(request, folder: self.agentPaths("folders").first ?? "",
+                                auto: self.agentAuto, manual: self.agentPaths("folders"),
+                                hidden: self.agentPaths("excluded"), adapters: self.agentPaths("adapters"),
+                                imports: self.agentPaths("imports"))
+                        }
+                    }
+                    let page: ChatPage
+                    do {
+                        if let request = call.noteDispatch {
+                            guard call.noteChange == nil, call.noteHistory == nil else { return .rejected("请求无效。") }
+                            let job = try await noteDispatcher.submit(device: device, request: request,
+                                authorized: permitted, validate: { self.agentHost.validNoteTarget(request) }, call: run)
+                            page = ChatPage(noteJobs: [job])
+                        } else if let note = call.noteHistory {
+                            guard call.noteChange == nil, let offset = Int(call.cursor ?? "0"),
+                                  (0...100000).contains(offset) else { return .rejected("请求无效。") }
+                            page = try await noteDispatcher.history(device: device, note: note, offset: offset,
+                                authorized: permitted, observe: { await self.agentHost.notePhase($0, $1) }, call: run)
+                        } else {
+                            page = ChatPage(notes: try await CanvasNotebook.shared.access(device, change: call.noteChange))
+                        }
+                    } catch let problem as CanvasNotebook.Problem { return .rejected(problem.localizedDescription) }
+                    catch { return .rejected("无法核实笔记操作，请检查共享和派发记录。") }
+                    guard permitted() else { return .rejected("共享已结束。") }
                     return .state(Snapshot(instance: epoch, computer: ProcessInfo.processInfo.hostName,
-                                           inputEnabled: true, agentPage: ChatPage(notes: notes)))
+                                           inputEnabled: true, agentPage: page))
                 }
                 if call.thread.hasPrefix("live/") {
                     let page = try canvasWindow(call)
@@ -705,6 +733,7 @@ final class Host: ObservableObject {
                 })
                 if call.op == .list, let device = savedPairing?.device, sharesNotes(device) {
                     page.supportsNotes = true
+                    page.supportsDispatch = true
                 }
                 if call.op == .list && call.cursor == nil && call.chatOptions == "includeWindows" {page.liveWindows = await canvasWindowList()}
                 guard online,generation==epoch,desktop.inputEnabled else{return .rejected("共享已结束。")}

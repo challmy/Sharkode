@@ -55,6 +55,7 @@ private enum DesktopTranscript {
     var rows = [ChatLine]()
     var start: UInt64 = 0
     var end: UInt64 = 0
+    var finished = [(String, String)]()
     var activeID:String?
     var phase: String?
   }
@@ -116,8 +117,11 @@ private enum DesktopTranscript {
       if let skipTurn, payload.str("turn_id") == skipTurn { continue }
       switch payload.str("type") {
       case "task_started": batch.phase = "running"; batch.activeID=payload.str("turn_id")
-      case "task_complete": batch.phase = "turn_finished"
-      case "turn_aborted": batch.phase = "idle"
+      case "task_complete", "turn_aborted":
+        let completed = payload.str("type") == "task_complete"
+        batch.phase = completed ? "turn_finished" : "idle"
+        let turn = payload.str("turn_id")
+        if !turn.isEmpty { batch.finished.append((turn, completed ? "turn_finished" : "stopped")) }
       case "item_completed":
         let item = payload.obj("item")
         let type = item.str("type")
@@ -309,8 +313,8 @@ private final class DesktopFollower: @unchecked Sendable {
       return nil
     }.value
   }
-  func submit(_ q:ChatCall,cwd:String,images:[URL]) async throws {
-    try await Task.detached(priority:.userInitiated) { [self] in
+  func submit(_ q:ChatCall,cwd:String,images:[URL]) async throws -> String? {
+    try await Task.detached(priority:.userInitiated) { [self] () throws -> String? in
       guard thread==q.thread else {throw WriterOccupied()}
       var p:Object=["conversationId":thread]
       if q.op == .interrupt,let expected=q.prompt {
@@ -318,7 +322,7 @@ private final class DesktopFollower: @unchecked Sendable {
         p["mode"]="user-stop"
         let reply=try rpc("thread-follower-interrupt-turn",p,version:4)
         guard reply["result"] != nil else {throw WriterOccupied()}
-        return
+        return nil
       }
       guard q.op == .send else {throw WriterOccupied()}
       var input:[Object]=images.map{["type":"localImage","path":$0.path]}
@@ -343,6 +347,7 @@ private final class DesktopFollower: @unchecked Sendable {
       let result=body["result"] == nil ? body : body.obj("result")
       let tid=[result.obj("turn").str("id"),result.str("turnId"),result.str("turn_id")].first{!$0.isEmpty}
       guard let tid,q.prompt==nil || q.prompt==tid else {throw WriterOccupied()}
+      return tid
     }.value
   }
 }
@@ -681,7 +686,41 @@ private enum CanvasNames {
   private var creationOrder = [UUID]()
   private var submitting = Set<UUID>()
   private var desktopService: GravityDesktop?
-  private static let independent = "Antigravity 桌面"
+  private static let independent = NoteDispatcher.desktop
+  // Scoped to the notebook request, never shared with concurrent chat sends.
+  @TaskLocal static var noteAccess: (@MainActor @Sendable () -> Bool)?
+  private static func checkNoteAccess() throws {
+    if let permitted = noteAccess, !permitted() { throw CancellationError() }
+  }
+
+  func validNoteTarget(_ request: NoteDispatch) -> Bool {
+    if request.provider == Self.independent {
+      return request.thread == nil && request.workspace == nil && desktopService != nil &&
+        available.contains(Self.independent)
+    }
+    guard let key = request.workspace, let path = paths[key], allowed(path), isProject(path) else { return false }
+    guard let id = request.thread else { return available.contains(request.provider) }
+    guard catalog.contains(id), let r = rooms[id], r.cwd == path, !r.busy, r.turn.isEmpty,
+          r.questions.isEmpty, r.queuedIDs.isEmpty else { return false }
+    var info = r.info
+    info.turn = nil // page() populates this cached field. Check the live room above.
+    return NoteDispatcher.accepts(info, request)
+  }
+
+  func notePhase(_ thread: String, _ turn: String) async -> String? {
+    guard let r = rooms[thread], !turn.isEmpty else { return nil }
+    if let last = r.finished.last(where: { $0.0 == turn }) { return last.1 }
+    if r.info.agentName == "Codex", !r.info.owned, !r.busy, !r.loading, !r.path.isEmpty,
+       allowed(r.cwd) {
+      try? await history(r)
+      guard rooms[thread] === r else { return nil }
+      if let last = r.finished.last(where: { $0.0 == turn }) { return last.1 }
+    }
+    if r.turn == turn {
+      return r.questions.first.map { $0.0.input ? "input_required" : "approval" } ?? "running"
+    }
+    return r.desktopTurn == turn && r.info.phase == "running" ? "running" : nil
+  }
 
   @MainActor private final class Room {
     var options = [ChatModelChoice]()
@@ -693,6 +732,13 @@ private enum CanvasNames {
     var queuedIDs=Set<String>()
     var checkingQueue=false
     var desktopTurn:String?
+    var submittedDesktopTurn: String?
+    var finished = [(String,String)]()
+    func markFinished(_ id: String, _ phase: String) {
+      if finished.contains(where: { $0.0 == id }) { return }
+      finished.append((id,phase))
+      if finished.count > 64 { finished.removeFirst() }
+    }
     var verifiedTurn:String?
     var nextProbe:TimeInterval=0
     var turn = "", revision = UUID().uuidString
@@ -1043,11 +1089,15 @@ private enum CanvasNames {
       r.lastLocalTurn = turn.id
       release(r,channel,checkpoint:true)
       switch turn.status {
-      case .completed: notify(r, "turn_finished")
+      case .completed:
+        r.markFinished(turn.id, "turn_finished")
+        notify(r, "turn_finished")
       case .interrupted:
+        r.markFinished(turn.id, "stopped")
         r.update("idle")
         r.problem = "已停止本轮任务。"
       default:
+        r.markFinished(turn.id, "failed")
         r.problem = "Codex 未能完成本轮任务，请检查电脑端的模型与连接。"
         notify(r, "failed")
       }
@@ -1132,6 +1182,7 @@ private enum CanvasNames {
       }
     }.value
     guard rooms[id] === r else { throw CancellationError() }
+    for (id, phase) in batch.finished.suffix(64) { r.markFinished(id, phase) }
     if older {
       r.start = batch.start
       r.lines.insert(contentsOf: batch.rows, at: 0)
@@ -1351,6 +1402,7 @@ private enum CanvasNames {
   // Queue through the catalog connection. Only the existing desktop owner
   // dispatches the next turn. Never resume, start or replay an enqueued input.
   private func enqueueDesktop(_ r:Room,_ q:ChatCall,_ images:[URL],_ deliver:CanvasDesktopSend?) async throws {
+    if Self.noteAccess != nil { receipts[q.id] = "rejected"; throw WriterOccupied() }
     guard q.op == .send, q.prompt == nil, !r.privateDraft, r.turnPipe == nil,
       let channel=pipe, initialized, rooms[q.thread] === r, !r.path.isEmpty,
       r.info.agentName=="Codex",r.questions.isEmpty else {throw WriterOccupied()}
@@ -1443,7 +1495,8 @@ private enum CanvasNames {
     if receipts[q.id]==nil {order.append(q.id)}
     receipts[q.id]="pending"
     while order.count>500 {receipts[order.removeFirst()]=nil}
-    do {try await client.submit(q,cwd:r.cwd,images:images)}
+    try Self.checkNoteAccess()
+    do {r.submittedDesktopTurn = try await client.submit(q,cwd:r.cwd,images:images)}
     catch {
       guard rooms[q.thread] === r else {throw CancellationError()}
       receipts[q.id]="unknown"
@@ -1520,6 +1573,12 @@ private enum CanvasNames {
 
   private func dispatchCall(_ request:ChatCall, files:[URL], deliver:CanvasDesktopSend?) async throws -> ChatPage {
     var q = request
+    try Self.checkNoteAccess()
+    if Self.noteAccess != nil, q.op == .send {
+      guard let r = rooms[q.thread], r.info.agentName == q.provider, r.info.workspace == q.workspace,
+            r.info.access == nil, r.questions.isEmpty, r.queuedIDs.isEmpty, r.turn.isEmpty,
+            r.info.phase != "running", !r.busy, q.prompt == nil else { return ChatPage(receipt: "rejected") }
+    }
     if q.op == .create && q.provider == Self.independent {
       guard discoverAll, excluded.isEmpty, q.workspace == nil, let service = desktopService,
             service == GravityDesktop.discover() else { throw LinkError("请打开 Antigravity 并刷新列表。") }
@@ -1548,6 +1607,7 @@ private enum CanvasNames {
       order.append(q.id)
       while order.count > 500 { receipts[order.removeFirst()] = nil }
       do {
+        try Self.checkNoteAccess()
         let native = try await service.create(q.text)
         guard rooms[q.thread] === r else { throw CancellationError() }
         r.nativeID = native
@@ -1652,6 +1712,7 @@ private enum CanvasNames {
       let channel = try await newWriter()
       var keep = false
       defer { if !keep { channel.finishWriting() } }
+      try Self.checkNoteAccess()
       let reply = try await channel.call("thread/start", settings)
       guard reader === pipe, allowed(folder) else { throw CancellationError() }
       guard reply.obj("thread").str("cwd") == folder else { throw LinkError("项目目录已变更。") }
@@ -1685,13 +1746,17 @@ private enum CanvasNames {
     }
     r.busy = true
     defer { r.busy = false }
+    var submittedTurn: String?
     switch q.op {
     case .send:
       if r.info.phase == "running" && !r.info.owned { try await history(r) }
       guard r.questions.isEmpty,
         !q.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, q.text.utf8.count <= 12000
       else { throw LinkError("请等待本轮结束或检查消息长度。") }
-      if r.turnPipe==nil && r.queuedIDs.isEmpty,try await followDesktop(r,q,images) {break}
+      if r.turnPipe==nil && r.queuedIDs.isEmpty,try await followDesktop(r,q,images) {
+        submittedTurn = r.submittedDesktopTurn
+        break
+      }
       if let expected = q.prompt {
         guard let active = r.turnPipe, !expected.isEmpty, expected == r.turn else {
           throw LinkError("本轮已结束或切换，草稿已保留，请重新发送。")
@@ -1734,6 +1799,7 @@ private enum CanvasNames {
         var args: Object = ["threadId":q.thread,"input":input,"clientUserMessageId":q.id.uuidString]
         if let model = q.modelID ?? (q.effort != nil ? r.configuredModel : nil) { args["model"] = model }
         if let effort = q.effort { args["effort"] = effort }
+        try Self.checkNoteAccess()
         turn = try await channel.call("turn/start",args)
       } catch is WriterOccupied {
         if r.turn.isEmpty { release(r,channel,checkpoint:false) }
@@ -1750,6 +1816,7 @@ private enum CanvasNames {
         receipts[q.id] = "unknown"
         throw LinkError("未收到任务回执。")
       }
+      submittedTurn = turn.obj("turn").str("id")
       if r.info.title == "新对话" { r.info.title = String(q.text.prefix(42)) }
     case .interrupt:
       if r.turnPipe==nil,q.prompt != nil,try await followDesktop(r,q,[]) {break}
@@ -1768,6 +1835,7 @@ private enum CanvasNames {
     receipts[q.id] = "accepted"
     while order.count > 500 { receipts[order.removeFirst()] = nil }
     var result = page(r, q)
+    if Self.noteAccess != nil { result.dispatchTurn = submittedTurn }
     result.receipt = "accepted"
     return result
   }
@@ -2440,6 +2508,7 @@ extension AgentHost {
       let native: String
       var reply: Object = [:]
       if let client {
+        try Self.checkNoteAccess()
         reply = try await client.call("session/new", ["cwd": folder, "mcpServers": []])
         native = reply.str("sessionId")
       } else if provider == "Claude Code" {
@@ -2568,6 +2637,7 @@ extension AgentHost {
           guard rooms[q.thread] === r,!Task.isCancelled else{throw CancellationError()}
           guard !busy else{throw LinkError("Claude 正在其他窗口使用此会话，未重复启动，草稿已保留。")}
         }
+        try Self.checkNoteAccess()
         try runClaude(r, q, turn, images)
       } else if let client, r.acpPipe === client {
         var blocks: [Object] = [["type":"text","text":q.text]]
@@ -2603,6 +2673,7 @@ extension AgentHost {
         Task { [weak self, weak r] in
           guard let r, r.turn == turn else { return }
           do {
+            try Self.checkNoteAccess()
             let result = try await client.call(
               "session/prompt",
               ["sessionId": r.nativeID, "prompt": blocks], timeout: 3600
@@ -2658,6 +2729,7 @@ extension AgentHost {
     order.append(q.id)
     while order.count > 500 { receipts[order.removeFirst()] = nil }
     var result = page(r, q)
+    if Self.noteAccess != nil && q.op == .send { result.dispatchTurn = q.id.uuidString }
     result.receipt = "accepted"
     return result
   }
@@ -2668,7 +2740,9 @@ extension AgentHost {
     r.questions = []
     r.turn = ""
     r.process = nil
+    r.info.turn = nil
     r.problem = error
+    r.markFinished(turn, error == nil ? "turn_finished" : "failed")
     notify(r, error == nil ? "turn_finished" : "failed")
   }
   private static func writeControl(_ writer: FileHandle, id: Any, decision: Object) throws {

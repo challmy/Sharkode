@@ -48,3 +48,54 @@ actor CanvasNotebook {
         return notes
     }
 }
+
+extension CanvasNotebook {
+    private func journal(_ device: UUID, _ note: UUID) -> URL {
+        root.appendingPathComponent(device.uuidString + "-" + note.uuidString + ".jobs")
+    }
+
+    func jobs(_ device: UUID, _ note: UUID) throws -> [NoteJob] {
+        do {
+            return try JSONDecoder().decode([NoteJob].self, from: Data(contentsOf: journal(device, note)))
+        } catch CocoaError.fileReadNoSuchFile {
+            return []
+        }
+    }
+
+    // Atomic reservation precedes *both* side effects, including creating a
+    // conversation. An interrupted reservation is never replayed on restart.
+    func reserve(_ device: UUID, _ request: NoteDispatch) throws -> (NoteJob, Bool) {
+        var entries = try jobs(device, request.note)
+        if let prior = entries.first(where: { $0.id == request.id }) {
+            guard prior.request == request else { throw Problem.conflict }
+            return (prior, false)
+        }
+        let notes = try access(device)
+        guard let note = notes.first(where: { $0.id == request.note }),
+              note.revision == request.revision, !note.archived else { throw Problem.conflict }
+        guard !request.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              request.body.utf8.count <= 8000, note.text.range(of: request.body, options: .literal) != nil,
+              !request.provider.isEmpty, request.provider.utf8.count <= 256,
+              (request.workspace?.utf8.count ?? 0) <= 128, (request.thread?.utf8.count ?? 0) <= 1024
+        else { throw Problem.invalid }
+        let entry = NoteJob(request: request, created: Date().timeIntervalSince1970,
+                            createID: UUID(), sendID: UUID(), state: "preparing")
+        entries.insert(entry, at: 0)
+        try writeJobs(device, request.note, entries)
+        return (entry, true)
+    }
+
+    private func writeJobs(_ device: UUID, _ note: UUID, _ entries: [NoteJob]) throws {
+        let data = try JSONEncoder().encode(entries)
+        guard data.count < 4 * 1024 * 1024 else { throw Problem.full }
+        try data.write(to: journal(device, note), options: .atomic)
+    }
+
+    func record(_ device: UUID, _ entry: NoteJob, replacing state: String) throws {
+        var entries = try jobs(device, entry.request.note)
+        guard let index = entries.firstIndex(where: { $0.id == entry.id }),
+              entries[index].state == state else { throw Problem.conflict }
+        entries[index] = entry
+        try writeJobs(device, entry.request.note, entries)
+    }
+}

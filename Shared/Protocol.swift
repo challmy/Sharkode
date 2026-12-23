@@ -516,6 +516,8 @@ struct ChatCall: Codable {
   }
   let op: Operation
   var noteChange: CanvasNoteChange?
+  var noteDispatch: NoteDispatch?
+  var noteHistory: UUID?
   var thread = ""
   var session: UUID?
   var id = UUID()
@@ -604,6 +606,9 @@ struct ChatFileChoice: Codable, Identifiable {
 }
 struct ChatPage: Codable {
   var supportsNotes: Bool?
+  var supportsDispatch: Bool?
+  var noteJobs: [NoteJob]?
+  var dispatchTurn: String?
   var notes: [CanvasNote]?
   var waitingForDesktop: Bool?
   var liveWindows:[ChatThread]?
