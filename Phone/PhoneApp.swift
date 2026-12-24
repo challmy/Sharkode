@@ -509,6 +509,8 @@ struct RemoteDesktopView: View {
     @State private var fullyOpen = false
     @AppStorage("preferManualInput") private var preferManualInput = false
     @State private var confirmFullscreen = false
+    @AppStorage("fullscreen.direct") private var directTouch=false
+    @AppStorage("preview.loupe") private var useLoupe=false
     @AppStorage("fullscreenLandscape") private var fullscreenLandscape = true
     @State private var fullscreen = false
     @State private var fullscreenKeys = false
@@ -649,9 +651,14 @@ struct RemoteDesktopView: View {
                     let nativeBar = !pad && !fullscreen && (outerDisplay || landscape)
                     NavigationStack {
                         WorkspaceLayer { AnyView(workspace(safeBottom:bounds.safeAreaInsets.bottom, seated:seated && !fullscreen, wide:wide || fullscreen, landscape:landscape || fullscreen)) }
-                            .ignoresSafeArea(.container,edges:fullscreen ? .all : [])
+                            // Keep both landscape sensor insets even when the system bars are hidden.
+                            .ignoresSafeArea(.container,edges:fullscreen ? (directTouch ? .vertical : .all) : [])
                             .overlay(alignment:.bottomTrailing) {
-                                if fullscreen && !phoneIME { fullscreenControls }
+                                if fullscreen && !phoneIME {
+                                    GeometryReader { area in
+                                        fullscreenControls.padding(.horizontal,directTouch ? DirectControlLayout.rail(area.size) : 0)
+                                    }
+                                }
                             }
                             .safeAreaInset(edge:.top,spacing:0) {
                                 if pad && !fullscreen && !landscape && !phoneIME { tabletBar(collapsible:false).disabled(windowSheet) }
@@ -662,8 +669,12 @@ struct RemoteDesktopView: View {
                             .statusBarHidden(fullscreen)
                             .persistentSystemOverlays(fullscreen ? .hidden : .automatic)
                             .background {
-                                Station.paper.ignoresSafeArea()
-                                homeSharks
+                                if fullscreen && directTouch {
+                                    Color.black.ignoresSafeArea()
+                                } else {
+                                    Station.paper.ignoresSafeArea()
+                                    homeSharks
+                                }
                             }
                             .navigationBarTitleDisplayMode(.inline)
                             .toolbar(nativeBar ? .visible : .hidden, for:.navigationBar)
@@ -1040,6 +1051,7 @@ struct RemoteDesktopView: View {
         !sky.enabled && (holding || voice.recording || voice.preparing || !model.draft.isEmpty)
     }
 
+    @State private var inspectNext=false
     @State private var fullscreenMore=false
     @ScaledMetric(relativeTo:.body) private var moreRowHeight:CGFloat=46
 
@@ -1065,11 +1077,20 @@ struct RemoteDesktopView: View {
 
     private func morePanel(size:CGSize,dock:CGRect)->some View {
         let showVoiceMode = model.target?.isDisplay == true && (model.snapshot?.hostPlatform == "macos" || windowsSky)
-        let height=moreRowHeight*(showVoiceMode ? 4:3)+12
+        let height=moreRowHeight*((showVoiceMode ? 5:4)+(useLoupe ? 1:0))+12
         let box=FloatingToolsLayout.panel(in:size,avoiding:dock,size:CGSize(width:260,height:height))
         let shape=RoundedRectangle(cornerRadius:22,style:.continuous)
         return ScrollView {
             VStack(spacing:0) {
+                moreAction(directTouch ? "切换为触摸板":"切换为直接触控",icon:directTouch ? "hand.draw":"hand.tap") {
+                    inspectNext=false
+                    directTouch.toggle()
+                }.disabled(!fullscreenInput)
+                if useLoupe {
+                    moreAction(inspectNext ? "退出局部放大":"局部放大",icon:"plus.magnifyingglass") {
+                        inspectNext.toggle()
+                    }
+                }
                 moreAction("文件传输",icon:"paperclip",action:pickFiles)
                 moreAction("手机输入法",icon:"iphone") {
                     fullscreenKeys=false
@@ -1370,9 +1391,13 @@ struct RemoteDesktopView: View {
                     // Rotation can overlap the keyboard dismissal and preview animation.
                     // Keep the same video view, but size it solely from the live viewport.
                     let height = fullscreen ? geo.size.height : previewHeight
+                    let padOverlay = landscape && !phoneIME && displayed?.supportsPointerPad == true
+                    let direct = directTouch && padOverlay
+                    let rail:CGFloat = direct ? DirectControlLayout.rail(CGSize(width:geo.size.width,height:height)) : 0
+                    let inspect = fullscreen && useLoupe && inspectNext
                     VStack(spacing: 0) {
                         HStack(spacing:0) {
-                        DesktopCanvas(image: image, videoFeed:model.videoFeed, windowTitle: displayed?.frame?.target, precise: displayed?.supportsFluidScroll == true,previewPinch:landscape && displayed?.supportsPointerPad == true ? duoPinch : nil,fitInside:fullscreen || seated || wide || (touchpad && manualFraction == nil),fitEntireScreen:model.target?.isDisplay == true,keyboardFit:fullscreen ? .init() : .init(start:base,end:full,progress:viewport.progress),switchDesktop:{ direction in
+                        DesktopCanvas(image: image, videoFeed:model.videoFeed, windowTitle: displayed?.frame?.target, precise: displayed?.supportsFluidScroll == true,previewPinch:padOverlay ? duoPinch : nil,loupeEnabled:useLoupe && (!padOverlay || inspect),inspectNext:inspect,inspected:{ inspectNext=false },fitInside:fullscreen || seated || wide || (touchpad && manualFraction == nil),fitEntireScreen:model.target?.isDisplay == true,keyboardFit:fullscreen ? .init() : .init(start:base,end:full,progress:viewport.progress),switchDesktop:{ direction in
                             guard canControl,!landscape else {return}
                             let gesture=desktopSwipe(direction,windows:displayed?.hostPlatform=="windows")
                             Task {await model.act(gesture,displayed:displayed)}
@@ -1386,10 +1411,17 @@ struct RemoteDesktopView: View {
                             guard canControl else { return false }
                             return await model.scroll(x: x, y: y, delta: delta, displayed: displayed)
                         }.id(model.target?.id)
+                            .padding(.horizontal,rail)
+                            .background(rail>0 ? Color.black : Color.clear)
                             .frame(width:fullscreen ? geo.size.width : nil,height:max(1,height),alignment:.topLeading)
+                            .onChange(of:fullscreen){_,_ in inspectNext=false}
+                            .onChange(of:model.target?.id){_,_ in inspectNext=false}
+                            .onChange(of:scene){_,s in if s != .active {inspectNext=false}}
                             .overlay {
-                                if landscape && !phoneIME && displayed?.supportsPointerPad == true {
-                                    ManualGlassPad(model:model,acceptsHardwareInput:allowHardware,showKeys:false,previewPinch:duoPinch).id(model.target?.id)
+                                if padOverlay && !inspect {
+                                    ManualGlassPad(model:model,acceptsHardwareInput:allowHardware,showKeys:false,previewPinch:duoPinch,direct:direct,rail:rail).id(model.target?.id).id(direct)
+                                } else if inspect {
+                                    Text("按住画面查看细节").font(.caption.bold()).padding(9).background(.regularMaterial,in:Capsule()).frame(maxHeight:.infinity,alignment:.top).allowsHitTesting(false)
                                 }
                             }
                             .allowsHitTesting(!model.switchingPreview && (!fullscreen || fullscreenInput))

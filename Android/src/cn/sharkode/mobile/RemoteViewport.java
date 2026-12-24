@@ -84,7 +84,7 @@ final class RemoteViewport extends FrameLayout {
     void fit(){
         int w=getWidth(),h=getHeight();
         if(w<=0||h<=0||app.w<=0||app.h<=0||video.getWidth()==0)return;
-        int reserved=full&&app.fullscreen.direct()&&w>h&&w>=app.dp(360)?app.dp(66):0;
+        int reserved=full?app.fullscreen.sideRail(w,h):0;
         float scale=(manual?h/(float)app.h:Math.min((w-2*reserved)/(float)app.w,h/(float)app.h))*zoom;
         float iw=app.w*scale,ih=app.h*scale;
         float x=position(iw,w,cx),y=position(ih,h,cy);

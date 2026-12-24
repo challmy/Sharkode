@@ -64,7 +64,7 @@ func newHost(d desktop) *host {
 }
 func reject(s string) object { return object{"rejected": object{"_0": s}} }
 func (h *host) state(frame object) object {
-	s := object{"supportsAttachments": true, "hostPlatform": "windows", "supportsWindowsKeys": true, "instance": h.instance, "computer": h.name, "inputEnabled": true, "supportsPeer": true, "trickleV1": true, "supportsPointerPad": true, "supportsManualInput": true, "supportsLiveDrag": true, "supportsRelativePad": true, "relayRelativePad": true, "supportsFluidScroll": true}
+	s := object{"supportsAttachments": true, "hostPlatform": "windows", "supportsWindowsKeys": true, "instance": h.instance, "computer": h.name, "inputEnabled": true, "supportsPeer": true, "trickleV1": true, "supportsPointerPad": true, "supportsManualInput": true, "supportsRightDrag": true, "supportsLiveDrag": true, "supportsRelativePad": true, "relayRelativePad": true, "supportsFluidScroll": true}
 	if n, e := strconv.Atoi(releaseBuild); e == nil {
 		s["desktopBuild"] = n
 	}

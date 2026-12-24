@@ -2,11 +2,15 @@
 
 ## 未发布
 
+- Android Canvas 连接支持此功能的 Mac 时，可从输入框选区菜单「发送到其他会话」。确认后只发送预览文字，保留原草稿和附件。
+
+- Core 在 iPhone、iPad 和 Duo 上支持全屏直接触控与局部放大。进入全屏后在「更多」切换触控方式，在「用户偏好」启用放大镜。
+- iOS 和 Android 横屏直接触控采用通高侧栏。左侧触摸板，右侧左右键各占一半，悬浮工具栏避开两侧。iPhone 横屏保留灵动岛安全区。
+- Mac 和 Windows 上报右键拖动能力，旧被控端保留普通右击。补充触控坐标、侧栏布局和设置页边缘手势测试。
+
 - Windows Canvas 可单独授权共享 Claude Code 和 Antigravity 本地对话正文，默认关闭。支持只读分页、增量读取与常见凭据脱敏。感谢 [@Ysev7n](https://github.com/challmy/Sharkode/pull/70)。
 
 - 修复 iPhone 设置详情页从左边缘右滑超过返回距离、松手后仍停在当前页的问题（[#67](https://github.com/challmy/Sharkode/issues/67)）。
-
-- Mac 可按配对设备开启笔记共享。Android Canvas 支持编辑、归档和恢复笔记，可选取文字或使用全文，确认后发给指定 Agent 的新对话或已有会话。派发记录与笔记正文分开保存，回执不明时可查询，不自动重发。
 
 ## 2026-12-23 · Android 直接触控和局部放大、Canvas 会话过滤
 

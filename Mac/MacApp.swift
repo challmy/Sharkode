@@ -119,7 +119,6 @@ struct HostView: View {
         case general = "通用", connection = "连接与隐私", account = "账号与更新"
     }
     @State private var settingsTab = SettingsTab.general
-    @State private var showingNotes = false
     @State private var page = Page.home
     @State private var confirmUnlink = false
     @State private var unlinkError: String?
@@ -155,11 +154,6 @@ struct HostView: View {
                         }.foregroundStyle(.secondary)
                     }.lineLimit(1).truncationMode(.middle)
                     .help(host.cloudNote.isEmpty ? locale.interfaceText(statusLabel) : locale.interfaceText(host.cloudNote))
-                    if host.savedPairing?.device != nil {
-                        Button { showingNotes = true } label: {
-                            Image(systemName: "book.closed").frame(width: 32, height: 32)
-                        }.buttonStyle(HostButtonStyle(role: .icon)).accessibilityLabel("笔记本").help("笔记本")
-                    }
                     Button { navigate(.settings) } label: {
                         Image(systemName:"gearshape").frame(width:32,height:32)
                     }.buttonStyle(HostButtonStyle(role:.icon)).accessibilityLabel(locale.interfaceText("设置")).help(locale.interfaceText("设置"))
@@ -278,10 +272,6 @@ struct HostView: View {
         .alert(locale.interfaceText("解绑未完成"), isPresented: Binding(get: { unlinkError != nil }, set: { if !$0 { unlinkError = nil } })) {
             Button(locale.interfaceText("好")) { unlinkError = nil }
         } message: { Text(unlinkError ?? "") }
-        .sheet(isPresented: $showingNotes) {
-            if let device = host.savedPairing?.device { CanvasNotebookView(host: host, device: device).id(device) }
-        }
-        .onChange(of: host.savedPairing?.device) { _, _ in showingNotes = false }
         #if PILOT_HOST
         .sheet(isPresented:$showingPilot) { HostPilot(account: host.account) }
         .onChange(of:host.account?.username){_,_ in showingPilot=false}

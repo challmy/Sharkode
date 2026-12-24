@@ -17,7 +17,7 @@ import android.util.Base64;
 public class Main extends Activity {
     final DesktopSpeaker speaker=new DesktopSpeaker(this);
     final Fullscreen fullscreen=new Fullscreen(this);
-    boolean pointerPad,restoreFullscreen;
+    boolean pointerPad,rightDrag,restoreFullscreen;
     boolean alertsAvailable;
     Runnable refreshAlertCheck;
     private final ReleaseReminder releases=new ReleaseReminder(this);
@@ -938,7 +938,7 @@ public class Main extends Activity {
                 boolean changeLayout=windowsHost!=isWindowsHost || windowsKeys!=extra;
                 windowsHost=isWindowsHost;windowsKeys=extra;
                 if(changeLayout && keyboard) dock();
-                if(!instance.equals(s.optString("instance"))){controls.clear();pendingTextEpoch=-1;}instance=s.optString("instance");boolean first=frame.isEmpty();
+                if(!instance.equals(s.optString("instance"))){controls.clear();pendingTextEpoch=-1;rightDrag=false;}instance=s.optString("instance");boolean first=frame.isEmpty();
                 if(display!=null&&(moving||bmp!=null))display.receivePointer(pointer,first);
                 String name=s.optString("computer");
                 if(first&&!name.isEmpty()&&!name.equals(computer)){
@@ -948,6 +948,7 @@ public class Main extends Activity {
                 commandCapable=s.optBoolean("supportsCommandHold",commandCapable);
                 fluidScroll=s.optBoolean("supportsFluidScroll",fluidScroll);frame=frameId;privacyScreen.frame();inputEnabled=s.optBoolean("inputEnabled");if(first)note("");
                 pointerPad=s.optBoolean("supportsPointerPad",pointerPad);
+                rightDrag=s.optBoolean("supportsRightDrag",rightDrag);
                 sky.observe(s.optString("hostPlatform"),s.optBoolean("remoteMicrophone"));fullscreen.updateControls();
                 if(restoreFullscreen&&!frame.isEmpty()){restoreFullscreen=false;if(fullscreen.available())fullscreen.request();}
                 if(sourceW>0&&sourceH>0&&(w!=sourceW||h!=sourceH)){

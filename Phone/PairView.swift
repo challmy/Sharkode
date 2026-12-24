@@ -322,6 +322,8 @@ struct PhoneSettings: View {
     @State private var legacyLink = false
     @State private var signOutError: String?
     @State private var renew = false
+    @AppStorage("fullscreen.direct") private var directTouch=false
+    @AppStorage("preview.loupe") private var useLoupe=false
     @AppStorage("fullscreenLandscape") private var fullscreenLandscape = true
     @AppStorage("watchIsland") private var watchIsland = true
     @AppStorage("deliveryActivity") private var island = true
@@ -421,6 +423,8 @@ struct PhoneSettings: View {
                          }
                     }
                     Section(locale.interfaceText("全屏")) {
+                        Toggle(isOn:$directTouch) { Label(locale.interfaceText("全屏直接触控"),systemImage:"hand.tap") }.accessibilityIdentifier("fullscreen-direct")
+                        Toggle(isOn:$useLoupe) { Label(locale.interfaceText("长按局部放大"),systemImage:"plus.magnifyingglass") }.accessibilityIdentifier("preview-loupe")
                         Toggle(isOn:$fullscreenLandscape) { Label(locale.interfaceText("全屏自动横屏"),systemImage:"rectangle.landscape.rotate") }.accessibilityIdentifier("fullscreen-landscape")
                     }
                     Section(locale.interfaceText("动效与反馈")) {

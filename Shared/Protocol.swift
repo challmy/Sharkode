@@ -63,6 +63,10 @@ struct LocalPointer {
             p.x = min(1,max(0,p.x+dx)); p.y = min(1,max(0,p.y+dy))
             point = p; movedAt = now; awaiting = nil
             return kind == "move" ? .pointerMove(p.x,p.y) : .padRelative("dragMoveTo",p.x,p.y)
+        case "dragDownTo","dragMoveTo","rightDownTo":
+            point=CGPoint(x:dx,y:dy); movedAt=now; awaiting=nil
+            return gesture
+        case "rightDown": return .padRelative("rightDownTo",p.x,p.y)
         case "dragDown": return .padRelative("dragDownTo",p.x,p.y)
         case "click": return .click(p.x,p.y)
         case "secondary": return .secondaryClick(p.x,p.y)
@@ -190,6 +194,7 @@ struct Snapshot: Codable {
     var supportsManualInput: Bool? = nil
     var supportsCommandHold:Bool? = nil
     var supportsWindowsKeys:Bool? = nil
+    var supportsRightDrag: Bool? = nil
     var supportsLiveDrag: Bool? = nil
     var supportsRelativePad: Bool? = nil
     var relayRelativePad: Bool? = nil
@@ -512,12 +517,9 @@ enum PilotReplyPages {
 
 struct ChatCall: Codable {
   enum Operation: String, Codable {
-    case list, create, read, send, interrupt, answer, receipt, follow, notebook
+    case list, create, read, send, interrupt, answer, receipt, follow, dispatch
   }
   let op: Operation
-  var noteChange: CanvasNoteChange?
-  var noteDispatch: NoteDispatch?
-  var noteHistory: UUID?
   var thread = ""
   var session: UUID?
   var id = UUID()
@@ -605,11 +607,7 @@ struct ChatFileChoice: Codable, Identifiable {
   var bytes: Int?
 }
 struct ChatPage: Codable {
-  var supportsNotes: Bool?
   var supportsDispatch: Bool?
-  var noteJobs: [NoteJob]?
-  var dispatchTurn: String?
-  var notes: [CanvasNote]?
   var waitingForDesktop: Bool?
   var liveWindows:[ChatThread]?
   var models: [ChatModelChoice]?

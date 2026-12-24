@@ -314,13 +314,6 @@ final class Host: ObservableObject {
         return ChatPage(lines:lines,revision:revision,note:text.isEmpty ? "没有可读取的窗口文字，请使用 Core。":nil)
     }
     private var savingFiles = Set<UUID>()
-    func sharesNotes(_ device: UUID) -> Bool {
-        UserDefaults.standard.bool(forKey: "canvas.notes." + device.uuidString)
-    }
-    func shareNotes(_ enabled: Bool, device: UUID) {
-        UserDefaults.standard.set(enabled, forKey: "canvas.notes." + device.uuidString)
-    }
-    private let noteDispatcher = NoteDispatcher()
     private let agentHost=AgentHost()
     private var agentKey:String? { savedPairing?.device.map{"agent.chat."+($0.uuidString)} }
     var agentFolder:String {agentKey.flatMap{UserDefaults.standard.string(forKey:$0)} ?? ""}
@@ -665,7 +658,7 @@ final class Host: ObservableObject {
     private let displayWake = DisplayWakeOnView()
     private let attachments = AttachmentInbox()
     private func state(_ frame: DesktopFrame? = nil) -> Reply {
-        .state(Snapshot(instance: generation, computer: ProcessInfo.processInfo.hostName, inputEnabled: desktop.inputEnabled, frame: frame, supportsLivePreview: true, displayVideo:true, mediaPush:true, switchesVideoWindow:true, supportsAttachments:true, hostPlatform:"macos", supportsPeer: true, trickleV1:true, desktopBuild:Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""), supportsVideo: true, supportsMotionFrames: true, supportsMacGestures:true, supportsPointerPad: true, supportsManualInput: true, supportsCommandHold:desktop is MacDesktop, supportsLiveDrag:true, supportsRelativePad:true, supportsFluidScroll: true))
+        .state(Snapshot(instance: generation, computer: ProcessInfo.processInfo.hostName, inputEnabled: desktop.inputEnabled, frame: frame, supportsLivePreview: true, displayVideo:true, mediaPush:true, switchesVideoWindow:true, supportsAttachments:true, hostPlatform:"macos", supportsPeer: true, trickleV1:true, desktopBuild:Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""), supportsVideo: true, supportsMotionFrames: true, supportsMacGestures:true, supportsPointerPad: true, supportsManualInput: true, supportsCommandHold:desktop is MacDesktop, supportsRightDrag:true, supportsLiveDrag:true, supportsRelativePad:true, supportsFluidScroll: true))
     }
     func handle(_ request: Request) async -> Reply {
         guard authorized() else { if online { stop() }; return .rejected(HostAccess.explanation) }
@@ -681,43 +674,23 @@ final class Host: ObservableObject {
             guard desktop.inputEnabled,account != nil else{return .rejected("请先在 Mac 上允许远程输入。")}
             if call.op != .list && call.session != epoch {return .rejected("共享已变化，请重新打开 AI 对话。")}
             do {
-                if call.op == .notebook {
-                    guard let device = savedPairing?.device, sharesNotes(device), let owner = account?.username else {
-                        return .rejected("请先在 Mac 笔记本中允许手机读写。")
+                if call.op == .dispatch {
+                    guard let device = savedPairing?.device, let owner = account?.username else {
+                        return .rejected("请重新连接电脑。")
                     }
-                    let permitted: @MainActor @Sendable () -> Bool = { [weak self] in
+                    let allowed: SelectionDispatch.Access = { [weak self] in
                         guard let self else { return false }
                         return self.online && self.generation == epoch && self.authorized() &&
                             self.account?.username == owner && self.desktop.inputEnabled &&
-                            self.savedPairing?.device == device && self.sharesNotes(device)
+                            self.savedPairing?.device == device
                     }
-                    let run: NoteDispatcher.Call = { [weak self] request in
-                        guard let self, permitted() else { throw CancellationError() }
-                        return try await AgentHost.$noteAccess.withValue(permitted) {
-                            try await self.agentHost.perform(request, folder: self.agentPaths("folders").first ?? "",
-                                auto: self.agentAuto, manual: self.agentPaths("folders"),
-                                hidden: self.agentPaths("excluded"), adapters: self.agentPaths("adapters"),
-                                imports: self.agentPaths("imports"))
-                        }
+                    let page = await agentHost.dispatchSelection(call, allowed: allowed) { request in
+                        try await self.agentHost.perform(request, folder: self.agentPaths("folders").first ?? "",
+                            auto: self.agentAuto, manual: self.agentPaths("folders"),
+                            hidden: self.agentPaths("excluded"), adapters: self.agentPaths("adapters"),
+                            imports: self.agentPaths("imports"))
                     }
-                    let page: ChatPage
-                    do {
-                        if let request = call.noteDispatch {
-                            guard call.noteChange == nil, call.noteHistory == nil else { return .rejected("请求无效。") }
-                            let job = try await noteDispatcher.submit(device: device, request: request,
-                                authorized: permitted, validate: { self.agentHost.validNoteTarget(request) }, call: run)
-                            page = ChatPage(noteJobs: [job])
-                        } else if let note = call.noteHistory {
-                            guard call.noteChange == nil, let offset = Int(call.cursor ?? "0"),
-                                  (0...100000).contains(offset) else { return .rejected("请求无效。") }
-                            page = try await noteDispatcher.history(device: device, note: note, offset: offset,
-                                authorized: permitted, observe: { await self.agentHost.notePhase($0, $1) }, call: run)
-                        } else {
-                            page = ChatPage(notes: try await CanvasNotebook.shared.access(device, change: call.noteChange))
-                        }
-                    } catch let problem as CanvasNotebook.Problem { return .rejected(problem.localizedDescription) }
-                    catch { return .rejected("无法核实笔记操作，请检查共享和派发记录。") }
-                    guard permitted() else { return .rejected("共享已结束。") }
+                    guard allowed() else { return .rejected("共享已结束。") }
                     return .state(Snapshot(instance: epoch, computer: ProcessInfo.processInfo.hostName,
                                            inputEnabled: true, agentPage: page))
                 }
@@ -731,10 +704,7 @@ final class Host: ObservableObject {
                           self.desktop.inputEnabled,let mac=self.desktop as? MacDesktop else {throw CancellationError()}
                     return try mac.deliverCanvas(provider,id,text)
                 })
-                if call.op == .list, let device = savedPairing?.device, sharesNotes(device) {
-                    page.supportsNotes = true
-                    page.supportsDispatch = true
-                }
+                if call.op == .list { page.supportsDispatch = true }
                 if call.op == .list && call.cursor == nil && call.chatOptions == "includeWindows" {page.liveWindows = await canvasWindowList()}
                 guard online,generation==epoch,desktop.inputEnabled else{return .rejected("共享已结束。")}
                 return .state(Snapshot(instance:epoch,computer:ProcessInfo.processInfo.hostName,inputEnabled:true,agentPage:page))

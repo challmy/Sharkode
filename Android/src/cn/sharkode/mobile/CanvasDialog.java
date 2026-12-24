@@ -17,8 +17,8 @@ final class CanvasDialog extends Dialog {
     final HostClient host;
     final WebView web;
     final String target;
-    final String owner;
-    final String pairedDevice;
+    final String owner, pairedDevice;
+    volatile boolean supportsDispatch;
     static final java.util.concurrent.ExecutorService draftIO=java.util.concurrent.Executors.newSingleThreadExecutor();
     String draftKey(String thread)throws Exception{return "canvas.draft."+handle(owner+"/"+host.deviceId()+"/"+thread);}
 
@@ -157,36 +157,44 @@ final class CanvasDialog extends Dialog {
         app.main.post(()->{if(!active())return;TaskAlerts.setSymbol(app,device,window,on);if(on)TaskAlerts.track(app,device,true);TaskAlerts.resume(app);});
         return result;
     }
-    // Store only an opaque request ID. A lost response must survive WebView
-    // recreation, but must never cause a second send or expose note contents.
-    String pendingKey(String note)throws Exception{
-        return "canvas.dispatch."+handle(owner+"/"+pairedDevice+"/"+UUID.fromString(note));
+    @Override public void onActionModeStarted(ActionMode mode){
+        super.onActionModeStarted(mode);
+        if(!supportsDispatch||!web.hasFocus()||mode.getType()!=ActionMode.TYPE_FLOATING)return;
+        web.evaluateJavascript("!!composerSelection()",selected->{
+            if(!active()||!"true".equals(selected))return;
+            mode.getMenu().add(Menu.NONE,View.generateViewId(),Menu.NONE,"发送到其他会话")
+                .setOnMenuItemClickListener(item->{
+                    web.evaluateJavascript("sendSelection()",ignored->mode.finish());
+                    return true;
+                }).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);
+            mode.invalidate();
+        });
     }
+
+    // Keep one unconfirmed ID per account/device, without persisting any text.
+    String pendingKey()throws Exception{return "canvas.selection."+handle(owner+"/"+pairedDevice);}
     JSONObject request(JSONObject q)throws Exception{
         String op=q.getString("op");
         if(op.equals("watch"))return watch(q);
-        if(!Arrays.asList("list","read","create","send","answer","interrupt","follow","receipt","notebook").contains(op))throw new IOException();
+        if(!Arrays.asList("list","read","create","send","answer","interrupt","follow","receipt","dispatch").contains(op))throw new IOException();
         if(!q.has("thread"))q.put("thread","");
         if(!q.has("text"))q.put("text","");
         if(!q.has("id"))q.put("id",UUID.randomUUID().toString().toUpperCase(Locale.ROOT));
         if(!op.equals("list"))q.put("session",session);
         if(op.equals("send"))files.upload(q);
-        boolean selecting=op.equals("list")&&q.optBoolean("noteTargets");
-        q.remove("noteTargets");
-        if((op.equals("notebook")||selecting)&&(!active()||!Objects.equals(owner,app.email)||
-                pairedDevice==null||!pairedDevice.equals(host.deviceId())))
-            throw new HostClient.Rejected("账号或电脑已变化，请重新打开 AI 对话。");
-        if(op.equals("notebook")&&q.has("noteDispatch")){
-            JSONObject job=q.getJSONObject("noteDispatch");
-            String key=pendingKey(job.getString("note"));
-            String id=UUID.fromString(job.getString("id")).toString();
+        boolean selecting=op.equals("list")&&q.optBoolean("selectionTargets");
+        q.remove("selectionTargets");
+        if(selecting||op.equals("dispatch")){
+            if(!supportsDispatch||!active()||!Objects.equals(owner,app.email)||pairedDevice==null||
+                    !pairedDevice.equals(host.deviceId())||session.isEmpty())
+                throw new HostClient.Rejected("连接已变化，请重新打开 AI 对话。");
+        }
+        if(op.equals("dispatch")){
+            String id=UUID.fromString(q.getString("id")).toString();
             synchronized(CanvasDialog.class){
                 android.content.SharedPreferences prefs=TaskAlerts.prefs(app);
-                String previous=prefs.getString(key,"");
-                if(!previous.isEmpty()&&!previous.equals(id))
-                    throw new HostClient.Rejected("上次派发尚未确认，请先核对派发记录。");
-                if(!active()||!prefs.edit().putString(key,id).commit())
-                    throw new HostClient.Rejected("无法保存派发标识，已暂停发送。");
+                if(prefs.contains(pendingKey())||!prefs.edit().putString(pendingKey(),id).commit())
+                    throw new HostClient.Rejected("请先核对上次发送记录。");
             }
         }
         JSONObject r=host.handle("remote",Main.obj("chat",Main.obj("_0",q)));
@@ -194,7 +202,10 @@ final class CanvasDialog extends Dialog {
         if(op.equals("list")){
             if(selecting&&!session.equals(r.getString("instance")))
                 throw new HostClient.Rejected("共享已变化，请重新打开 AI 对话。");
-            if(!selecting)session=r.getString("instance");
+            if(!selecting){
+                session=r.getString("instance");
+                supportsDispatch=r.getJSONObject("agentPage").optBoolean("supportsDispatch");
+            }
             r.getJSONObject("agentPage").put("computer",r.optString("computer",""));
             r.getJSONObject("agentPage").put("windowsHost","windows".equals(r.optString("hostPlatform")));
         }
@@ -246,15 +257,15 @@ final class CanvasDialog extends Dialog {
         @JavascriptInterface public void cancelUpload(){files.cancelled=true;}
         @JavascriptInterface public void clearFiles(){files.reset("");}
         @JavascriptInterface public String target(){return target;}
-        @JavascriptInterface public String pendingNote(String note){
-            try{return TaskAlerts.prefs(app).getString(pendingKey(note),"");}
+        @JavascriptInterface public String pendingSelection(){
+            try{return TaskAlerts.prefs(app).getString(pendingKey(),"");}
             catch(Exception e){return "";}
         }
-        @JavascriptInterface public boolean resolveNote(String note,String id){
+        @JavascriptInterface public boolean resolveSelection(String id){
             synchronized(CanvasDialog.class){
                 try{
-                    if(!active()||!id.equalsIgnoreCase(pendingNote(note)))return false;
-                    return TaskAlerts.prefs(app).edit().remove(pendingKey(note)).commit();
+                    if(!active()||id.isEmpty()||!id.equalsIgnoreCase(pendingSelection()))return false;
+                    return TaskAlerts.prefs(app).edit().remove(pendingKey()).commit();
                 }catch(Exception e){return false;}
             }
         }

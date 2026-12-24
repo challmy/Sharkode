@@ -76,6 +76,18 @@ public final class LandscapePointerTest {
         check(LandscapePointer.width(110,96,2.75f)==0,"narrow");
         check(LandscapePointer.width(500,120,2.75f)==330,"pad cap");
         check(LandscapePointer.width(500,96,2.75f)==264,"key cap");
+        // Full-height rails and equal keys must fit at both extremes of toolbar travel.
+        for (int h:new int[]{240,320,393,520,834}) {
+            for (float x:new float[]{0,.5f,1}) {
+                int w=2*h,side=Math.min(118,Math.max(76,Math.round(w*.115f)));
+                FloatingPlacement dock=FloatingPlacement.dock(x,.5f,w,h,196,58,10,side);
+                int l=Math.round(dock.x),t=Math.round(dock.y);
+                check(LandscapePointer.top(5,side-10,h-8,h,4,l,t,l+196,t+58)==4,"pad did not fill height");
+                int keys=2*((h-16)/2)+8;
+                int y=LandscapePointer.top(w-side+5,side-10,keys,h,4,l,t,l+196,t+58);
+                check(y>=4 && y<=5 && y+keys<=h-4,"mouse keys overlap");
+            }
+        }
         int cases=0;
         for(int height=160;height<=520;height+=8){
             for(int dockY=0;dockY<=height-50;dockY+=5){
