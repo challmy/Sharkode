@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- Windows Canvas 的 ACP 支持在保持「启动本机 ACP 工具并共享会话」「允许手机向 ACP 会话发送消息并批准单次工具操作」默认关闭与逐轮确认的前提下，对齐 macOS 已验证支持 Windows 的适配器目录，新增 Cursor（cursor-agent）、GitHub Copilot、CodeBuddy Code、Kimi、Cline、Auggie、Kilo Code、Goose 与 Qoder 共 9 类命令行智能体接入，并补全 OpenCode 默认安装目录及 npm 原生二进制路径、Antigravity CLI 别名识别；仅运行经校验的本机 .exe 或 node 入口文件，不执行 .cmd 等脚本包装器。
 - Windows Canvas 在开启本机「共享其他 AI 窗口与摘要」和「共享 Antigravity 与 CLI 对话正文（只读）」后，补充显示 Codex 本机落盘会话（含已归档会话）的只读历史：在线会话自动去重，离线或服务未启动时也可查看，支持分页、增量读取、时间线搜索与常见凭据脱敏，不共享子代理和内部上下文，续聊仍需使用在线 Codex 会话。
 - 将 `CloudAccount.client` 的每主机最大 HTTP 连接数从默认值提升至 24，避免并发 `/pull` 槽位在 HTTP/1.1 环境下阻塞 `/reply` 与状态请求，并为 `SignalGate.accept` 补充非有限时间戳校验。
 - 修复 Mac `ReadingStream` 停流时 `VTCompressionSession` 与编码回调、码率属性更新的并发销毁竞态，并在取消打开中的流时补全 `stop()` 清理。

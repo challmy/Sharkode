@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -59,34 +58,7 @@ func (c *canvasClient) historyFor(id string) *acpCache {
 
 // Resolve only known local entry points. Do not execute shell shims, npm install
 // commands, or command strings obtained from the phone.
-func acpPrograms() []acpProgram {
-	var out []acpProgram
-	base := os.Getenv("APPDATA")
-	node, nodeErr := exec.LookPath("node.exe")
-	for _, spec := range []struct {
-		name, exe, entry string
-		args             []string
-	}{
-		{"DeepSeek Harness", "dsh.exe", "@deepseek-ai/dsh/lib/bin.js", []string{"--profile", "acp"}},
-		{"Antigravity ACP", "agy.exe", "", []string{"acp", "--process-per-session"}},
-		{"OpenCode", "opencode.exe", "", []string{"acp"}},
-		{"Gemini CLI", "gemini.exe", "@google/gemini-cli/bundle/gemini.js", []string{"--acp"}},
-		{"Qwen Code", "qwen.exe", "@qwen-code/qwen-code/cli-entry.js", []string{"--acp"}},
-	} {
-		if path, err := exec.LookPath(spec.exe); err == nil && localClaudePath(path) {
-			out = append(out, acpProgram{spec.name, path, spec.args})
-			continue
-		}
-		if spec.entry == "" || !localClaudePath(base) || nodeErr != nil || !localClaudePath(node) {
-			continue
-		}
-		entry := filepath.Join(base, "npm", "node_modules", filepath.FromSlash(spec.entry))
-		if st, err := os.Lstat(entry); err == nil && st.Mode().IsRegular() {
-			out = append(out, acpProgram{spec.name, node, append([]string{entry}, spec.args...)})
-		}
-	}
-	return out
-}
+func acpPrograms() []acpProgram { return acpCatalogPrograms() }
 
 type acpReadPipe struct {
 	in         *json.Encoder
@@ -234,7 +206,7 @@ func (c *canvasClient) discoverACP(ctx context.Context, page object) []object {
 	programs := acpPrograms()
 	hints, _ := page["detected"].([]string)
 	if len(programs) == 0 {
-		hints = append(hints, "ACP · 未找到 dsh、agy、opencode、gemini 或 qwen 命令")
+		hints = append(hints, "ACP · 未发现已支持的 ACP 命令行工具（支持 dsh、agy、opencode、gemini、qwen、cursor-agent、kimi、copilot、codebuddy、goose 等）")
 	}
 	type result struct {
 		name  string

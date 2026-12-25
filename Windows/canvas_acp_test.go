@@ -459,6 +459,12 @@ func TestACPNpmAdapters(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "local tools")
 	t.Setenv("PATH", dir)
 	t.Setenv("APPDATA", dir)
+	home := filepath.Join(t.TempDir(), "home")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "Local"))
+	t.Setenv("KIMI_INSTALL_DIR", "")
+	t.Setenv("GOOSE_BIN_DIR", "")
 	install := func(path string) {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)
