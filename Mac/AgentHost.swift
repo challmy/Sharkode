@@ -347,6 +347,35 @@ private final class DesktopFollower: @unchecked Sendable {
   }
 }
 
+// Stdio is newline-delimited JSON. Keep the incomplete line, but search only
+// newly read bytes: rescanning the accumulated prefix on every read makes a
+// long reply quadratic and can stall subsequent RPC replies behind it.
+private struct AgentStdioFramer {
+  private var pending = Data()
+  private static let limit = 64 * 1024 * 1024
+
+  // Preserve the old buffered size check (including delimiters) before
+  // yielding any lines from a read. EOF and an oversized read both end the
+  // pipe; an incomplete final line is never sent to the JSON decoder.
+  mutating func consume(_ part: Data, emit: (Data) -> Void) -> Bool {
+    guard !part.isEmpty, part.count <= Self.limit - pending.count else { return false }
+    var start = part.startIndex
+    while let end = part[start...].firstIndex(of: 10) {
+      let fragment = part[start..<end]
+      if pending.isEmpty {
+        emit(fragment)
+      } else {
+        pending.append(fragment)
+        emit(pending)
+        pending = Data()
+      }
+      start = end + 1
+    }
+    pending.append(part[start...])
+    return true
+  }
+}
+
 // Only Mac-configured executables and directories are used. No shell or phone-provided paths.
 @MainActor private final class AgentPipe {
   private var local:CodexLocalSocket?
@@ -399,20 +428,13 @@ private final class DesktopFollower: @unchecked Sendable {
     try process.run()
     let handle = output.fileHandleForReading
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      var data = Data()
+      var framer = AgentStdioFramer()
       while true {
-        let part = handle.availableData
-        if part.isEmpty { break }
-        data.append(part)
-        if data.count > 64 * 1024 * 1024 { break }
-        while let end = data.firstIndex(of: 10) {
-          let line = data.prefix(upTo: end)
-          data.removeSubrange(...end)
-          guard let obj = try? JSONDecoder().decode(AppServerMessage.self, from: line) else {
-            continue
-          }
+        let accepted = framer.consume(handle.availableData) { line in
+          guard let obj = try? JSONDecoder().decode(AppServerMessage.self, from: line) else { return }
           DispatchQueue.main.async { [weak self] in self?.handle(obj) }
         }
+        if !accepted { break }
       }
       DispatchQueue.main.async { [weak self] in self?.close() }
     }
