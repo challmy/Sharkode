@@ -646,6 +646,16 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 		if len(q.ID) != 36 || strings.TrimSpace(q.Text) == "" || len(q.Text) > 64000 {
 			return reject("请检查消息内容或长度。")
 		}
+		// A late steer must never become a new turn or a desktop queue entry.
+		// Duplicate submissions have already returned their original receipt.
+		var currentTurn string
+		if d != nil {
+			currentTurn = d.turn
+		}
+		if q.Prompt != currentTurn {
+			c.rememberCanvasReceipt(key, "rejected")
+			return reject("任务已结束或切换，草稿已保留，请刷新后再发送。")
+		}
 		h.Lock()
 		valid := !h.paused && h.instance == epoch
 		h.Unlock()
@@ -671,9 +681,6 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 			input := object{"threadId": q.Thread, "clientUserMessageId": q.ID, "input": []object{{"type": "text", "text": q.Text, "text_elements": []string{}}}}
 			method := "turn/start"
 			if d.turn != "" {
-				if q.Prompt != d.turn {
-					return reject("任务已更新，请刷新后再补充。")
-				}
 				method = "turn/steer"
 				input["expectedTurnId"] = d.turn
 			} else if q.ModelID != "" {
