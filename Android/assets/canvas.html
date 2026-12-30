@@ -188,14 +188,23 @@ function node(parent,tag,text='',cls=''){let n=document.createElement(tag);n.tex
 function btn(parent,label,fn,icon,cls=''){let n=node(parent,'button',label,cls);n.setAttribute('aria-label',label);if(icon)n.innerHTML='<svg viewBox="0 0 24 24"><path d="'+icons[icon]+'"/></svg>';n.onclick=()=>Promise.resolve(fn(n)).catch(warn);return n}
 let windowsHost=false,serial=0,callbacks=new Map(),timer,banner,epoch=0,room=null,rooms=[],projects=[],providers=[],filter='',query='',cursor,loading=false,sleeping=false,sending=false,lines=[],more=false,model,effort,question,revision,voice=false,prior='',draft='',target=Shark.target(),watched=new Set(JSON.parse(Shark.watched())),selectedFiles=[];
 const drafts=new Map();
-let saveTimer,dirty=false;
-function saveDraft(){
- clearTimeout(saveTimer);if(!room)return;
- drafts.set(room.id,draft);Shark.saveDraft?.(room.id,draft)
+let saveTimer,dirty=false,restoring=false,requestID='',checking=false;
+function saveDraft(ticket=0){
+ clearTimeout(saveTimer);if(!room||restoring)return;
+ drafts.set(room.id,{text:draft,request:requestID});
+ Shark.saveDraft(room.id,draft,requestID,ticket)
 }
-function restoreDraft(stamp,text){
- if(epoch!==stamp||dirty||!room||draft||voice||sending)return;
- draft=text;compose(true)
+function persistSubmission(){
+ // Wait for the encrypted draft and request ID to reach disk before sending.
+ return new Promise((ok,fail)=>{
+  const ticket=++serial;callbacks.set(ticket,{ok,fail,stamp:epoch});saveDraft(ticket)
+ })
+}
+function restoreDraft(stamp,text,request=''){
+ if(epoch!==stamp||!room||!restoring)return;
+ restoring=text===null?'failed':false;
+ draft=text||'';requestID=request;compose(!!draft);
+ if(requestID)checkReceipt()
 }
 function changeDraft(){dirty=true;clearTimeout(saveTimer);saveTimer=setTimeout(saveDraft,320)}
 
@@ -352,7 +361,7 @@ function sleepCanvas(){
 }
 function wakeCanvas(){
  sleeping=false;
- if(room){if(!sending)read()}
+ if(room){if(!sending){read();checkReceipt()}}
  else if(!el('welcome')&&!head.querySelector('input'))list()
  else schedule()
 }
@@ -364,10 +373,14 @@ feed.addEventListener('touchstart',e=>{edge=room&&e.touches[0].clientX<28?e.touc
 feed.addEventListener('touchend',e=>{let t=e.changedTouches[0];if(edge&&t.clientX-edge.clientX>85&&Math.abs(t.clientY-edge.clientY)<45)backCanvas();edge=null},{passive:true});
 function enter(r){
  eventCursor=null;
- closeSheet();if(!room)homeY=feed.scrollTop;epoch++;room=r;dirty=false;draft=drafts.get(r.id)||'';if(!drafts.has(r.id))Shark.readDraft?.(r.id,epoch);lines=[];model=effort=question=revision=null;more=false;selectedFiles=[];loading=false;fan.hidden=true;choices.hidden=true;
+ closeSheet();if(!room)homeY=feed.scrollTop;epoch++;room=r;dirty=checking=false;
+ const saved=drafts.get(r.id);
+ draft=saved?.text||'';requestID=saved?.request||'';restoring=!saved&&!!Shark.readDraft;
+ lines=[];model=effort=question=revision=null;more=false;selectedFiles=[];loading=false;fan.hidden=true;choices.hidden=true;
  document.body.classList.add('detail');feed.replaceChildren();
  for(let i=0;i<4;i++)node(feed,'div','','mist '+(i%2?'right':''));
  drawThreads();paintTray();header();compose(!!draft);progress();fade();read();
+ if(restoring)Shark.readDraft(r.id,epoch);else checkReceipt();
  if(r.provider!==independent&&!r.liveID&&!r.access&&!(windowsHost&&r.desktopTextOnly))rpc('watch',{key:r.key}).then(flags=>{
   if(room?.id!==r.id)return;
   if(Object.values(flags).some(Boolean))watched.add('chat/'+r.key);else watched.delete('chat/'+r.key);
@@ -502,26 +515,41 @@ const tray=el('tray');
 function paintTray(){
  tray.replaceChildren();
  for(let f of selectedFiles){
-  let b=btn(tray,f.name+'  ×',()=>{if(sending)return;if(f.local)Shark.forget(f.id);selectedFiles=selectedFiles.filter(x=>x!==f);paintTray()},null,'glass');
+  let b=btn(tray,f.name+'  ×',()=>{if(sending||requestID)return;if(f.local)Shark.forget(f.id);selectedFiles=selectedFiles.filter(x=>x!==f);paintTray()},null,'glass');
+  b.disabled=!!requestID;
   b.setAttribute('aria-label','移除 '+f.name)
  }
  tray.hidden=!room||!selectedFiles.length;syncSend()
 }
 function pickedFile(thread,f){
- if(!room||room.id!==thread||selectedFiles.length>=8){Shark.forget(f.id);return}
+ if(!room||room.id!==thread||sending||restoring||requestID||selectedFiles.length>=8){Shark.forget(f.id);return}
  selectedFiles.push(f);paintTray()
 }
 function uploadProgress(i,count,percent){
  if(!sending)return;
  tray.replaceChildren();btn(tray,'正在上传 '+i+'/'+count+' · '+percent+'%   停止',()=>Shark.cancelUpload(),null,'glass')
 }
-function canSend(){return !!room&&!room.access&&!sending&&!voice&&!question&&(room.phase!=='running'||(room.provider||'Codex')==='Codex')&&!!(draft.trim()||selectedFiles.length)&&new TextEncoder().encode(draft).length<=12000}
-function syncSend(){let b=el('send');if(b)b.disabled=!canSend()}
+function canSend(){return !!room&&!room.access&&!restoring&&!requestID&&!sending&&!voice&&!question&&(room.phase!=='running'||(room.provider||'Codex')==='Codex')&&!!(draft.trim()||selectedFiles.length)&&new TextEncoder().encode(draft).length<=12000}
+function syncSend(){
+ let b=el('send');if(b)b.disabled=!canSend();
+ let entry=el('entry');if(entry)entry.readOnly=!!requestID
+}
 function compose(edit){
- if(room?.access){
-  dock.className='glass';dock.replaceChildren();node(dock,'small',room.access);btn(dock,'在 Core 中选择电脑窗口',()=>Shark.remoteWindow());return
- }
  dock.replaceChildren();dock.className='glass';
+ if(restoring){
+  if(restoring==='failed')btn(dock,'草稿读取失败，点击重试',()=>{restoring=true;compose();Shark.readDraft(room.id,epoch)});
+  else node(dock,'small','正在读取草稿…');
+  return
+ }
+ if(requestID){
+  node(dock,'small',checking?'正在查询…':'送达待确认');
+  btn(dock,'查询回执',checkReceipt).disabled=checking;
+  btn(dock,'手动核对',reviewDelivery).disabled=checking;
+  return
+ }
+ if(room?.access){
+  node(dock,'small',room.access);btn(dock,'在 Core 中选择电脑窗口',()=>Shark.remoteWindow());return
+ }
  if(room?.provider!==independent)btn(dock,'＋',extras).setAttribute('aria-label','附件与操作');
  btn(dock,edit?'语音':'键盘',()=>{if(voice||sending)return;compose(!edit);if(!edit)el('entry').focus({preventScroll:true})},edit?'wave':'keys');
  if(edit){
@@ -571,30 +599,63 @@ function armClock(){
 }
 function stopMic(){el('note').classList.remove('red');clearInterval(voiceClock);if(voice){Shark.record(-1);voice=false;draft=prior;warn('');compose(!!draft)}}
 function dictate(text,done,error){if(!voice)return;if(error){stopMic();warn(text);return}if(text)draft=prior+text;warn(draft);if(done){el('note').classList.remove('red');voice=false;changeDraft();warn('');compose(true)}}
+function finishDelivery(accepted){
+ if(el('deliveryReview'))closeSheet();
+ requestID='';
+ if(accepted){draft='';selectedFiles=[];Shark.clearFiles?.();feed.scrollTop=feed.scrollHeight}
+ saveDraft();compose(!!draft);paintTray()
+}
+async function checkReceipt(){
+ if(!room||!requestID||checking||sending||sleeping)return;
+ const id=requestID,stamp=epoch;
+ checking=true;compose();
+ const r=await rpc('receipt',{id}).catch(()=>null);
+ if(stamp!==epoch||id!==requestID)return;
+ checking=false;
+ if(r?.receipt==='accepted'){finishDelivery(true);warn('电脑已接收');return}
+ if(r?.receipt==='rejected'){finishDelivery(false);warn('电脑已拒绝发送，草稿已保留');return}
+ compose();warn('暂未确认送达，请稍后查询或在电脑上核对。')
+}
+function reviewDelivery(){
+ const id=requestID,stamp=epoch;
+ sheet('核对上次发送');
+ const message=node(panel,'p',draft||'请查看附件。');message.id='deliveryReview';message.style.whiteSpace='pre-wrap';
+ node(panel,'p','请先在电脑上核对消息和队列。重复发送可能会再次执行任务。');
+ function resolve(accepted){
+  if(stamp===epoch&&id===requestID&&!checking)finishDelivery(accepted)
+ }
+ btn(panel,'已送达，清除草稿',()=>resolve(true));
+ btn(panel,'确认未送达，恢复编辑',()=>resolve(false));
+ btn(panel,'稍后核对',closeSheet)
+}
 async function send(){
  let waiting=false;
  if(!canSend())return;
- saveDraft();let text=draft,stamp=++epoch,id=Shark.messageID();loading=false;sending=true;syncSend();progress();el('flight').hidden=false;
+ let text=draft,stamp=++epoch,id=Shark.messageID();requestID=id;loading=false;sending=true;syncSend();progress();el('flight').hidden=false;
  try{
-  let r;
+  try{await persistSubmission();if(sleeping)throw '已暂停，未发送'}
+  catch(e){if(stamp===epoch)finishDelivery(false);throw e}
+  if(stamp!==epoch)return;
+  let r,reason;
   try{r=await rpc('send',{id,revision:room.liveID||(windowsHost&&room.desktopTextOnly)?revision:undefined,text:text||'请查看附件。',prompt:room.turn,modelID:model||undefined,effort:effort||undefined,fileIDs:selectedFiles.some(f=>f.local)?selectedFiles.filter(f=>f.local).map(f=>f.id):undefined,macIDs:selectedFiles.some(f=>!f.local)?selectedFiles.filter(f=>!f.local).map(f=>f.id):undefined})}
   catch(err){
-   let receipt=await rpc('receipt',{id}).catch(()=>null);
-   if(receipt?.receipt!=='accepted')throw err;r=receipt
+   reason=err;
+   r=await rpc('receipt',{id}).catch(()=>null);
+   if(!r||r.receipt==='unknown')throw err
   }
   for(let i=0;r.receipt==='pending'&&i<5;i++){await new Promise(ok=>setTimeout(ok,700));r=await rpc('receipt',{id})}
   if(stamp!==epoch)return;
+  if(r.receipt==='rejected'){finishDelivery(false);throw r.reason||reason||'电脑已拒绝发送，草稿已保留'}
   if(r.receipt!=='accepted')throw '请核对电脑上的消息，草稿已保留';
   waiting=!!r.waitingForDesktop;
+  finishDelivery(true);
   if(text.trim()&&!window.matchMedia('(prefers-reduced-motion: reduce)').matches){
    let ghost=node(document.body,'div',text,'line user');
    ghost.style.cssText='position:fixed;right:20px;bottom:calc(30px + var(--safe));pointer-events:none;max-height:116px;overflow:hidden;background:#343333;z-index:3';
    ghost.animate([{transform:'translate(-34px,18px) scale(.88)',opacity:.3},{transform:'translateY(-66px)',opacity:1,offset:.72},{transform:'translateY(-80px)',opacity:0}],{duration:420,easing:'ease-out'}).onfinish=()=>ghost.remove();
   }
-  if(draft===text){draft='';saveDraft();drafts.delete(room.id);compose(false)}
-  selectedFiles=[];Shark.clearFiles?.();feed.scrollTop=feed.scrollHeight
- }catch(e){warn(e)}
- finally{sending=false;paintTray();el('flight').hidden=!waiting;progress();read()}
+ }catch(e){if(stamp===epoch)warn(e)}
+ finally{sending=false;if(requestID)compose();paintTray();el('flight').hidden=!waiting;progress();read()}
 }
 async function models(){
  let r=await rpc('read',{chatOptions:'models'});if(!r.models?.length)throw '此会话使用电脑当前模型';

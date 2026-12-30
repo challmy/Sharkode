@@ -10,6 +10,15 @@ if(q.op==='send'){sent++;post=q;if(q.thread!=='x'||sent===1&&q.text!=='测试')t
 if(q.op==='watch')data={completed:true};
 queueMicrotask(()=>reply(id,data,null))
 }};
+const storage=new Map();
+Shark.saveDraft=(thread,text,request,ticket)=>{
+ storage.set(thread,{text,request});
+ if(ticket)queueMicrotask(()=>reply(ticket,true,null))
+};
+Shark.readDraft=(thread,stamp)=>{
+ const {text='',request=''}=storage.get(thread)||{};
+ queueMicrotask(()=>restoreDraft(stamp,text,request))
+};
 </script>"""
 test="""<script>
 setTimeout(async()=>{
@@ -115,6 +124,60 @@ rich(richFixture,['## **标题**','1. 一','   - ~~内容~~','','|列|值|','|:-
 ok(richFixture.querySelector('h2 b')&&richFixture.querySelector('ol ul s')&&richFixture.querySelector('td').textContent==='a|b'&&richFixture.querySelector('td em')&&!richFixture.querySelector('img,iframe')&&richFixture.querySelector('pre').textContent==='**原文**');
 compose(true);el('entry').value='软键盘' ;el('entry').oninput();
 el('entry').dispatchEvent(new InputEvent('beforeinput',{inputType:'insertParagraph',cancelable:true}));await new Promise(r=>setTimeout(r,10));ok(sent===3&&post.text==='软键盘');
+{
+ const saved=rpc,save=Shark.saveDraft,messageID=Shark.messageID,ids=[],queries=[];
+ let sequence=0,status='lost',release;
+ Shark.messageID=()=>'request-'+(++sequence);
+ rpc=async(op,q)=>{
+  if(op==='send'){
+   ids.push(q.id);
+   if(status==='upload')return {receipt:'rejected',reason:'已停止上传'};
+   throw '发送回复丢失'
+  }
+  if(op==='receipt'){
+   queries.push(q.id);
+   if(status==='lost')throw '回执丢失';
+   if(status==='delayed')return new Promise(done=>release=done);
+   return {receipt:status}
+  }
+  if(op==='read'&&room.id==='other')return {thread:room,lines:[]};
+  return saved(op,q)
+ };
+ const tick=()=>new Promise(done=>setTimeout(done,10));
+ draft='只发送一次';compose(true);
+ await send();await send();
+ ok(ids.length===1&&queries.length===1&&queries[0]===ids[0]&&!canSend()&&draft==='只发送一次');
+ ok(storage.get('x').request===ids[0]&&storage.get('x').text===draft);
+ status='unknown';sleepCanvas();wakeCanvas();await tick();
+ ok(!canSend()&&queries.length===2&&queries[1]===ids[0]);
+ // Simulate a fresh WebView with only the saved draft available.
+ backCanvas();drafts.clear();status='pending';enter(stub);
+ ok(!canSend()&&!el('entry'));await tick();await send();
+ ok(draft==='只发送一次'&&!canSend()&&ids.length===1&&queries[2]===ids[0]);
+ status='accepted';dock.querySelector('[aria-label="查询回执"]').click();await tick();
+ ok(queries[3]===ids[0]&&ids.length===1&&!draft&&!storage.get('x').request);
+ // A definite rejection keeps the original attachments and lets the user retry.
+ pickedFile('x',{id:'img',local:true,name:'图.png'});status='lost';await send();
+ ok(storage.get('x').request===ids[1]&&!canSend()&&selectedFiles.length===1);
+ status='rejected';await checkReceipt();
+ ok(canSend()&&selectedFiles.length===1&&!storage.get('x').request);
+ // A failed durable save must never reach the host. Upload rejection can be retried.
+ Shark.saveDraft=(t,text,id,ticket)=>ticket?reply(ticket,null,'保存失败'):save(t,text,id,ticket);
+ await send();ok(ids.length===2&&canSend());Shark.saveDraft=save;
+ status='upload';await send();ok(ids.length===3&&canSend()&&el('note').textContent==='已停止上传');
+ status='accepted';await send();ok(ids.length===4&&!selectedFiles.length&&!canSend());
+ // A late receipt must not clear another thread. Resolving by hand is never a send.
+ status='lost';draft='核对队列';await send();status='delayed';const delayed=checkReceipt();
+ backCanvas();enter({...stub,id:'other'});await tick();draft='另一个会话';
+ release({receipt:'accepted'});await delayed;
+ ok(draft==='另一个会话'&&canSend()&&storage.get('x').request===ids[4]);
+ backCanvas();status='unknown';enter(stub);await tick();
+ ok(!canSend()&&draft==='核对队列');
+ dock.querySelector('[aria-label="手动核对"]').click();
+ panel.querySelector('[aria-label="确认未送达，恢复编辑"]').click();
+ ok(canSend()&&draft==='核对队列'&&ids.length===5&&!storage.get('x').request);
+ rpc=saved;Shark.messageID=messageID
+}
 await reminders(room);ok(panel.textContent.includes('等待审批'));closeSheet();backCanvas();ok(!room&&feed.querySelector('.card'));
 rooms=[{...stub,provider:undefined},{...stub,id:'live',liveID:'desktop',provider:'ChatGPT'},{...stub,id:'claude',provider:'Claude Code'}];
 fan.click();ok(choices.children.length===3);
@@ -132,7 +195,7 @@ ok(el('threads').children.length===3);
 ok(matchMedia('(min-width:740px)').matches===(el('rail').offsetWidth>0));
 if(el('rail').offsetWidth)ok(head.getBoundingClientRect().left>=el('rail').offsetWidth);
 draft='切换前';selectedFiles=[{}];el('threads').children[1].click();ok(room.id==='x');
-selectedFiles=[];el('threads').children[1].click();ok(room.id==='a'&&drafts.get('x')==='切换前');
+selectedFiles=[];el('threads').children[1].click();ok(room.id==='a'&&drafts.get('x').text==='切换前');
 question={id:'qa',title:'请求',detail:'测试'};decision();ok(panel.classList.contains('decision'));
 closeSheet();backCanvas();providers=['Antigravity 桌面'];projects=[];create();
 ok(panel.querySelector('button').textContent.includes('独立文字'));
@@ -152,4 +215,4 @@ with tempfile.TemporaryDirectory() as tmp:
     for width in (360,740,1100):
         out=subprocess.check_output([chrome,'--window-size='+str(width)+',830','--headless','--no-first-run','--disable-background-networking','--user-data-dir='+tmp+'/profile','--virtual-time-budget=3000','--dump-dom',path.as_uri()],stderr=subprocess.DEVNULL,timeout=30).decode()
         assert '<title>PASS</title>' in out,out[out.find('<title>'):out.find('<title>')+350]
-    print('PASS Canvas list, safe rich text, send once, reminders, back and filters, attachments, groups and 432 fan layouts')
+    print('PASS Canvas list, safe rich text, send once, receipt recovery, reminders, back and filters, attachments, groups and 432 fan layouts')

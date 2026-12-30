@@ -164,7 +164,14 @@ final class CanvasDialog extends Dialog {
         if(!q.has("text"))q.put("text","");
         if(!q.has("id"))q.put("id",UUID.randomUUID().toString().toUpperCase(Locale.ROOT));
         if(!op.equals("list"))q.put("session",session);
-        if(op.equals("send"))files.upload(q);
+        if(op.equals("send")){
+            // Upload errors happen before the message is submitted to the host.
+            try{files.upload(q);}
+            catch(Exception e){
+                String reason=files.cancelled?"已停止上传，附件已保留":e instanceof HostClient.Rejected?e.getMessage():"附件上传失败，未发送";
+                return Main.obj("receipt","rejected","reason",reason);
+            }
+        }
         JSONObject r=host.handle("remote",Main.obj("chat",Main.obj("_0",q)));
         if(!r.has("agentPage"))throw new HostClient.Rejected("请更新电脑端并开启 Canvas。");
         if(op.equals("list")){
@@ -196,19 +203,24 @@ final class CanvasDialog extends Dialog {
             });
         });}
         @JavascriptInterface public boolean arrival(){return arrival&&android.animation.ValueAnimator.areAnimatorsEnabled();}
-        @JavascriptInterface public void saveDraft(String thread,String text){
-            if(thread.isEmpty()||text.length()>64000)return;
+        @JavascriptInterface public void saveDraft(String thread,String text,String request,int ticket){
             draftIO.execute(()->{try{
+                if(thread.isEmpty()||text.length()>64000||request.length()>64)throw new IOException();
                 String key=draftKey(thread);
-                if(text.isEmpty())TaskAlerts.prefs(app).edit().remove(key).apply();
-                else Session.save(app,key,Main.obj("text",text));
-            }catch(Exception e){js("warn('草稿暂时无法保存')");}});
+                if(text.isEmpty()&&request.isEmpty())TaskAlerts.prefs(app).edit().remove(key).apply();
+                else Session.save(app,key,Main.obj("text",text,"request",request),ticket!=0);
+                if(ticket!=0)js("reply("+ticket+",true,null)");
+            }catch(Exception e){
+                if(ticket!=0)js("reply("+ticket+",null,'草稿暂时无法保存，未发送')");
+                else js("warn('草稿暂时无法保存')");
+            }});
         }
         @JavascriptInterface public void readDraft(String thread,int stamp){
             draftIO.execute(()->{try{
                 JSONObject state=Session.read(app,draftKey(thread));
-                if(state!=null)js("restoreDraft("+stamp+","+JSONObject.quote(state.optString("text"))+")");
-            }catch(Exception ignored){}});
+                if(state==null)state=new JSONObject();
+                js("restoreDraft("+stamp+","+JSONObject.quote(state.optString("text"))+","+JSONObject.quote(state.optString("request"))+")");
+            }catch(Exception e){js("restoreDraft("+stamp+",null)");}});
         }
         @JavascriptInterface public void remoteWindow(){app.main.post(()->{
             if(!active())return;

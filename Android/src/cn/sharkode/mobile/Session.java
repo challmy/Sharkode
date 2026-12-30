@@ -22,9 +22,14 @@ final class Session {
         save(ctx,"session",state);
     }
     static void save(Context ctx,String slot,JSONObject state)throws Exception{
+        save(ctx,slot,state,false);
+    }
+    static void save(Context ctx,String slot,JSONObject state,boolean durable)throws Exception{
         Cipher c=Cipher.getInstance("AES/GCM/NoPadding");c.init(Cipher.ENCRYPT_MODE,key());
         String sealed=Base64.encodeToString(c.getIV(),2)+"."+Base64.encodeToString(c.doFinal(state.toString().getBytes(StandardCharsets.UTF_8)),2);
-        ctx.getSharedPreferences("sharkode",0).edit().putString(slot,sealed).apply();
+        android.content.SharedPreferences.Editor edit=ctx.getSharedPreferences("sharkode",0).edit().putString(slot,sealed);
+        if(!durable)edit.apply();
+        else if(!edit.commit())throw new java.io.IOException("写入失败");
     }
     static JSONObject read(Context ctx)throws Exception{
         return read(ctx,"session");
