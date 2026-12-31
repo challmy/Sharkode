@@ -55,6 +55,7 @@ private enum DesktopTranscript {
     var rows = [ChatLine]()
     var start: UInt64 = 0
     var end: UInt64 = 0
+    var snapshotEnd: UInt64?
     var activeID:String?
     var phase: String?
   }
@@ -79,10 +80,19 @@ private enum DesktopTranscript {
       batch.end = size
       return batch
     }
-    var start = end - min(end, maxBytes)
-    if let since, since <= end { start = max(since, start) }
+    let cursor = since.flatMap { $0 <= end ? $0 : nil }
+    let start = cursor ?? (end - min(end, maxBytes))
+    let count = min(end - start, maxBytes)
+    if cursor != nil && count < end - start { batch.snapshotEnd = end }
+    var continuingRecord = false
+    if cursor != nil && start > 0 {
+      // A cursor can be inside an oversized record skipped in an earlier window.
+      try f.seek(toOffset: start - 1)
+      continuingRecord = try f.read(upToCount: 1)?.first != 10
+    }
     try f.seek(toOffset: start)
-    let data = try f.read(upToCount: Int(end - start)) ?? Data()
+    let data = try f.read(upToCount: Int(count)) ?? Data()
+    let recordLimit = 1_000_000
     var i = data.startIndex
     // Scan multi-GB logs in bounded blocks, skipping oversized records without decoding them.
     func newline(_ offset: Int) -> Int? {
@@ -92,12 +102,12 @@ private enum DesktopTranscript {
         return base.distance(to: UnsafeRawPointer(match))
       }
     }
-    if start > 0 && start != since {
-      if let boundary = newline(i), boundary + 1 < data.endIndex {
+    if start > 0 && (cursor == nil || continuingRecord) {
+      if let boundary = newline(i), cursor != nil || boundary + 1 < data.endIndex {
         i = boundary + 1
       } else {
         batch.start = start
-        batch.end = end
+        batch.end = start + UInt64(data.count)
         return batch
       }
     }
@@ -107,7 +117,7 @@ private enum DesktopTranscript {
       let fragment = data[i..<j]
       i = j + 1
       batch.end = start + UInt64(i)
-      guard fragment.count < 1_000_000,
+      guard fragment.count < recordLimit,
         fragment.prefix(170).range(of: Data("event_msg".utf8)) != nil,
         let envelope = (try? JSONSerialization.jsonObject(with: fragment)) as? Object,
         envelope.str("type") == "event_msg"
@@ -131,6 +141,11 @@ private enum DesktopTranscript {
             id: "log-\(batch.end)", role: type == "UserMessage" ? "user" : "assistant", text: text))
       default: break
       }
+    }
+    // Retry a partial valid record on the next read. A record already over the
+    // size limit can be skipped without holding the cursor at its start.
+    if cursor != nil && data.endIndex - i >= recordLimit {
+      batch.end = start + UInt64(data.count)
     }
     return batch
   }
@@ -1001,6 +1016,7 @@ private enum CanvasNames {
   }
 
   private func acquire(_ r:Room, settings:Object) async throws -> AgentPipe {
+    if !r.path.isEmpty { try await history(r) }
     if let shared=try await joinShared(r,reading:false) {
       guard r.turn.isEmpty else {throw LinkError("电脑刚开始执行，请在当前任务中补充。")}
       return shared
@@ -1013,7 +1029,6 @@ private enum CanvasNames {
     params["threadId"] = id
     guard rooms[id] === r, r.turnPipe == nil else { throw CancellationError() }
     try Task.checkCancellation()
-    if !r.path.isEmpty { try await history(r) }
     guard r.info.phase != "running" else {throw WriterOccupied()}
     let response = try await channel.call("thread/resume",params)
     let thread = response.obj("thread")
@@ -1152,13 +1167,35 @@ private enum CanvasNames {
     let until = older ? r.start : nil
     let since = older || r.end == 0 ? nil : r.end
     let skip = older ? nil : r.lastLocalTurn
-    let batch = try await Task.detached(priority: .utility) {
+    let reading = Task.detached(priority: .utility) {
       do {
-        return try DesktopTranscript.read(path:path,id:id,until:until,since:since,skipTurn:skip)
+        var batch = try DesktopTranscript.read(path:path,id:id,until:until,since:since,skipTurn:skip)
+        // Finish this snapshot before publishing its phase or checkpointing a writer.
+        while let end = batch.snapshotEnd {
+          try Task.checkCancellation()
+          let next = try DesktopTranscript.read(path:path,id:id,until:end,since:batch.end,skipTurn:skip)
+          guard next.end > batch.end else { break }
+          batch.rows.append(contentsOf: next.rows)
+          batch.end = next.end
+          batch.snapshotEnd = next.snapshotEnd
+          if let phase = next.phase {
+            batch.phase = phase
+            batch.activeID = next.activeID
+          }
+        }
+        return batch
+      } catch is CancellationError {
+        throw CancellationError()
       } catch {
         throw LinkError("电脑上的会话记录暂时不可用，请刷新列表。")
       }
-    }.value
+    }
+    let batch = try await withTaskCancellationHandler {
+      try await reading.value
+    } onCancel: {
+      reading.cancel()
+    }
+    try Task.checkCancellation()
     guard rooms[id] === r else { throw CancellationError() }
     if older {
       r.start = batch.start

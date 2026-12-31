@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- 修复 Mac Canvas 同步 Codex 会话时，两次刷新间新增大量日志可能漏掉聊天消息的问题。后续刷新会从上次读取的位置分批补齐历史。
 - Windows Canvas 在开启本机「共享其他 AI 窗口与摘要」和「共享 Antigravity 与 CLI 对话正文（只读）」后，补充显示 Codex 本机落盘会话（含已归档会话）的只读历史：在线会话自动去重，离线或服务未启动时也可查看，支持分页、增量读取、时间线搜索与常见凭据脱敏，不共享子代理和内部上下文，续聊仍需使用在线 Codex 会话。
 - 将 `CloudAccount.client` 的每主机最大 HTTP 连接数从默认值提升至 24，避免并发 `/pull` 槽位在 HTTP/1.1 环境下阻塞 `/reply` 与状态请求，并为 `SignalGate.accept` 补充非有限时间戳校验。
 - 修复 Mac `ReadingStream` 停流时 `VTCompressionSession` 与编码回调、码率属性更新的并发销毁竞态，并在取消打开中的流时补全 `stop()` 清理。
