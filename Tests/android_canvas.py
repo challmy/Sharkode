@@ -125,6 +125,24 @@ ok(richFixture.querySelector('h2 b')&&richFixture.querySelector('ol ul s')&&rich
 compose(true);el('entry').value='软键盘' ;el('entry').oninput();
 el('entry').dispatchEvent(new InputEvent('beforeinput',{inputType:'insertParagraph',cancelable:true}));await new Promise(r=>setTimeout(r,10));ok(sent===3&&post.text==='软键盘');
 {
+ // Windows rejects before dispatch, then confirms the rejection for the original ID.
+ const bridge=Shark.rpc,calls=[],quota='Core 和 Canvas 共用的发送次数已用完，请在设置中查看会员与次数。';
+ Shark.rpc=(ticket,raw)=>{
+  const q=JSON.parse(raw);
+  if(q.op!=='send'&&q.op!=='receipt')return bridge(ticket,raw);
+  calls.push(q);
+  queueMicrotask(()=>q.op==='send'?reply(ticket,null,quota):reply(ticket,{receipt:'rejected'},null))
+ };
+ compose(true);el('entry').value='稍后发送';el('entry').oninput();await send();
+ const [post,lookup]=calls,entry=el('entry'),saved=storage.get(stub.id);
+ ok(calls.length===2&&post.op==='send'&&post.thread===stub.id&&post.text==='稍后发送');
+ ok(lookup.op==='receipt'&&post.id&&lookup.id===post.id&&lookup.thread===post.thread);
+ ok(el('note').textContent===quota&&saved.text==='稍后发送'&&!saved.request);
+ ok(entry?.value===saved.text&&!entry.readOnly&&!entry.disabled&&!el('send').disabled);
+ entry.value+='。';entry.oninput();ok(draft==='稍后发送。'&&calls.length===2);
+ Shark.rpc=bridge
+}
+{
  const saved=rpc,save=Shark.saveDraft,messageID=Shark.messageID,ids=[],queries=[];
  let sequence=0,status='lost',release;
  Shark.messageID=()=>'request-'+(++sequence);

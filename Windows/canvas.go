@@ -892,6 +892,8 @@ func canvasWatchPhase(thread object, d *canvasDraft) string {
 func (c *canvasClient) reserveCanvas(key string, measure func(string, string) error) (func(), string) {
 	action := uuid()
 	if e := measure(action, "reserve"); e != nil {
+		// Even if metering timed out, the message has not been dispatched.
+		c.rememberCanvasReceipt(key, "rejected")
 		if e == accountStatusError(402) {
 			return nil, "Core 和 Canvas 共用的发送次数已用完，请在设置中查看会员与次数。"
 		}
