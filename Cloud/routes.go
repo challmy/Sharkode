@@ -9,12 +9,13 @@ import (
 )
 
 type routeSample struct {
-	until           time.Time
-	confirmed       bool
-	day             string
-	viewer, failure string
+	until                  time.Time
+	confirmed, privateNode bool
+	day                    string
+	viewer, failure        string
 }
 type routeMeter struct {
+	watch         map[string]watchPoint
 	relaySpans    map[string][]deliverySpan
 	usageDay      string
 	recentRelay   map[string]time.Time
@@ -156,7 +157,7 @@ func (g *gateway) routeEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	failed := phase == "gather" || phase == "signal" || phase == "ice" || phase == "media"
-	if !deviceOK.MatchString(id) || (phase != "attempt" && phase != "direct" && !failed) {
+	if !deviceOK.MatchString(id) || (phase != "attempt" && phase != "direct" && phase != "private" && !failed) {
 		w.WriteHeader(400)
 		return
 	}
@@ -187,6 +188,29 @@ func (g *gateway) routeEvent(w http.ResponseWriter, r *http.Request) {
 		m.sessions[k] = s
 		add = true
 	}
+	if phase == "private" {
+		if !ok {
+			m.Unlock()
+			w.WriteHeader(410)
+			return
+		}
+		fresh := !s.confirmed
+		if fresh {
+			s.confirmed = true
+			s.privateNode = true
+			m.sessions[k] = s
+			if s.failure != "" {
+				g.countLocked(s.day+"/"+s.failure, -1)
+			}
+			g.countLocked(s.day+"/private", 1)
+		}
+		m.Unlock()
+		if fresh {
+			m.live.record(u, r.PathValue("device"), "private")
+		}
+		w.WriteHeader(204)
+		return
+	}
 	if failed {
 		if !ok {
 			m.Unlock()
@@ -195,6 +219,14 @@ func (g *gateway) routeEvent(w http.ResponseWriter, r *http.Request) {
 		}
 		if !s.confirmed && s.failure == "" {
 			s.failure = phase
+			if m.usage == nil {
+				m.usage = map[string]relayTotals{}
+			}
+			wk := g.watchKey(s.day, u)
+			v := m.usage[wk]
+			v.FailureAt = now.Unix()
+			v.Failure = phase
+			m.usage[wk] = v
 			g.countLocked(s.day+"/"+phase, 1)
 			m.sessions[k] = s
 		}
@@ -239,7 +271,9 @@ func (g *gateway) routeEvent(w http.ResponseWriter, r *http.Request) {
 		if (s.failure != "" || s.confirmed) && !at.Before(previous.resultAt) {
 			previous.resultAt = at
 			previous.result = s.failure
-			if s.confirmed {
+			if s.privateNode {
+				previous.result = "private"
+			} else if s.confirmed {
 				previous.result = "direct"
 			}
 			if at.Equal(previous.latest) {
@@ -255,7 +289,9 @@ func (g *gateway) routeEvent(w http.ResponseWriter, r *http.Request) {
 	m.Unlock()
 	if add && phase == "direct" {
 		// Older viewers report the first decoded frame but do not tag lease renewals.
-		m.live.record(u, r.PathValue("device"), "direct")
+		g.watchSample(u, r.PathValue("device"), true, false, time.Now())
+		m.live.directPicture(u, r.PathValue("device"), now)
+		m.live.record(u, r.PathValue("device"), "confirmedDirect")
 
 	}
 	w.WriteHeader(204)

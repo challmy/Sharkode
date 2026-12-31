@@ -94,6 +94,9 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: Mac/HostBridge.h
         CODE_SIGN_ENTITLEMENTS: Mac/Host.entitlements
         INFOPLIST_KEY_NSMicrophoneUsageDescription: Pilot 使用麦克风接收指令。选择阿里云时由 Sharkode 转交识别，启用 Live 时语音直接发送到你配置的实时模型。
+        INFOPLIST_KEY_NSDesktopFolderUsageDescription: 允许在配对手机上通过 Sharkode Canvas 浏览和选择“桌面”中的文件。
+        INFOPLIST_KEY_NSDocumentsFolderUsageDescription: 允许在配对手机上通过 Sharkode Canvas 浏览和选择“文稿”中的文件。
+        INFOPLIST_KEY_NSDownloadsFolderUsageDescription: 允许在配对手机上通过 Sharkode Canvas 浏览和选择“下载”中的文件。
         INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: 使用本机听写时，在 Mac 上识别 Pilot 语音指令。
         INFOPLIST_KEY_NSAppleEventsUsageDescription: 确认写作内容后，在备忘录中新建草稿并核对结果。
       configs:

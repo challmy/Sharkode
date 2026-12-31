@@ -13,9 +13,11 @@ func agentName(app string) string {
 	switch strings.ToLower(app) {
 	case "opencode", "opencode-desktop", "opencode desktop":
 		return "OpenCode"
+	case "muse", "muse from meta", "metamuse", "meta muse":
+		return "Muse"
 	case "cursor":
 		return "Cursor"
-	case "antigravity", "antigravity ide", "google antigravity":
+	case "antigravity", "anti gravity", "antigravity ide", "google antigravity":
 		return "Antigravity"
 	case "deepseek harness", "deepseek-harness", "deepseekharness":
 		return "DeepSeek Harness"
@@ -45,6 +47,8 @@ func watchKey(id, app, title string) string {
 	} else if strings.EqualFold(app, "ChatGPT") {
 		// A first reply renames the chat without changing its PID/HWND.
 		title = "ChatGPT"
+	} else if agentName(app) == "Muse" {
+		title = "Muse"
 	} else if agentName(app) == "Antigravity" {
 		title = "Antigravity"
 	}
@@ -78,8 +82,12 @@ func (w *watchProgress) observe(s string) string {
 		return ""
 	}
 	if s == "failed" {
+		wasRunning := w.running
 		w.running = false
 		w.last = s
+		if wasRunning {
+			return "turn_failed"
+		}
 		return ""
 	}
 	w.running = true

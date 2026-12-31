@@ -34,6 +34,7 @@ var sendInput = user.NewProc("SendInput")
 type winDesktop struct {
 	dragMu         sync.Mutex
 	dragTimer      *time.Timer
+	rightDrag      bool
 	dragGeneration uint64
 	field          uintptr
 	title          string
@@ -137,9 +138,13 @@ var enumerate = syscall.NewCallback(func(hwnd, param uintptr) uintptr {
 	if path != "" {
 		base := filepath.Base(path)
 		name = strings.TrimSuffix(base, filepath.Ext(base))
-		if _, ok := list.icons[path]; !ok {
+		if _, ok := list.icons[path]; list.icons != nil && !ok {
 			list.icons[path] = executableIcon(path)
 		}
+	}
+	if list.icons == nil {
+		list.entries = append(list.entries, windowTarget{ID: id, App: name, Title: w.title, Minimized: w.minimized})
+		return 1
 	}
 	title := strings.TrimSpace(w.title)
 	watch := ""
@@ -429,7 +434,7 @@ func capturePixelsSized(ctx screenContext, rawW, rawH int, cursor bool) ([]byte,
 
 // Draw only the visible system cursor. Window mode must not show a cursor
 // belonging to an overlapping application.
-func drawCapturedCursor(dc uintptr, ctx screenContext, w, h int) {
+func targetCursor(ctx screenContext) (uintptr, int, int) {
 	var c struct {
 		Size, Flags uint32
 		Handle      uintptr
@@ -438,24 +443,54 @@ func drawCapturedCursor(dc uintptr, ctx screenContext, w, h int) {
 	c.Size = uint32(unsafe.Sizeof(c))
 	ok, _, _ := user.NewProc("GetCursorInfo").Call(uintptr(unsafe.Pointer(&c)))
 	if ok == 0 || c.Flags != 1 || c.Handle == 0 {
-		return
+		return 0, 0, 0
 	}
 	x, y := int(c.X)-ctx.left, int(c.Y)-ctx.top
 	if x < 0 || y < 0 || x >= ctx.width || y >= ctx.height {
-		return
+		return 0, 0, 0
 	}
 	if ctx.pinned != "" {
 		hit, _, _ := user.NewProc("WindowFromPoint").Call(uintptr(uint32(c.X)) | uintptr(uint32(c.Y))<<32)
 		root, _, _ := user.NewProc("GetAncestor").Call(hit, 2)
 		if root != ctx.window {
-			return
+			return 0, 0, 0
 		}
+	}
+	return c.Handle, x, y
+}
+
+var systemPointers = sync.OnceValue(func() map[uintptr]string {
+	shapes := map[uintptr]string{}
+	for id, name := range map[uintptr]string{32513: "text", 32649: "hand", 32644: "horizontal", 32645: "vertical", 32515: "cross", 32646: "grab", 32514: "wait", 32642: "nwse", 32643: "nesw"} {
+		if handle, _, _ := user.NewProc("LoadCursorW").Call(0, id); handle != 0 {
+			shapes[handle] = name
+		}
+	}
+	return shapes
+})
+
+func (*winDesktop) pointerSample(ctx screenContext) object {
+	handle, x, y := targetCursor(ctx)
+	if handle == 0 {
+		return object{"shape": "hidden"}
+	}
+	shape := systemPointers()[handle]
+	if shape == "" {
+		shape = "arrow"
+	}
+	return object{"shape": shape, "x": float64(x) / float64(max(1, ctx.width-1)), "y": float64(y) / float64(max(1, ctx.height-1))}
+}
+
+func drawCapturedCursor(dc uintptr, ctx screenContext, w, h int) {
+	handle, x, y := targetCursor(ctx)
+	if handle == 0 {
+		return
 	}
 	var i struct {
 		Icon, HotX, HotY uint32
 		Mask, Color      uintptr
 	}
-	ok, _, _ = user.NewProc("GetIconInfo").Call(c.Handle, uintptr(unsafe.Pointer(&i)))
+	ok, _, _ := user.NewProc("GetIconInfo").Call(handle, uintptr(unsafe.Pointer(&i)))
 	if ok == 0 {
 		return
 	}
@@ -484,7 +519,7 @@ func drawCapturedCursor(dc uintptr, ctx screenContext, w, h int) {
 	if b.Width <= 0 || b.Height <= 0 {
 		return
 	}
-	user.NewProc("DrawIconEx").Call(dc, uintptr((x-int(i.HotX))*w/ctx.width), uintptr((y-int(i.HotY))*h/ctx.height), c.Handle, uintptr(max(1, int(b.Width)*w/ctx.width)), uintptr(max(1, int(b.Height)*h/ctx.height)), 0, 0, 3)
+	user.NewProc("DrawIconEx").Call(dc, uintptr((x-int(i.HotX))*w/ctx.width), uintptr((y-int(i.HotY))*h/ctx.height), handle, uintptr(max(1, int(b.Width)*w/ctx.width)), uintptr(max(1, int(b.Height)*h/ctx.height)), 0, 0, 3)
 }
 
 // Native INPUT is 40 bytes on both supported Windows architectures (amd64, arm64).
@@ -554,6 +589,12 @@ func focusEditable(hwnd uintptr, mode voiceFocus) error {
 		}
 		return nil
 	}
+	if mode == focusMuse {
+		if err := runAutomation(hwnd, focusScript, "PULSELINK_MUSE=1"); err != nil {
+			return errors.New("请打开 Muse 对话并点选消息框后重试。")
+		}
+		return nil
+	}
 	if err := runAutomation(hwnd, focusScript); err != nil {
 		return errors.New("Windows 没有识别到唯一的可编辑位置，请点选一次目标输入框。")
 	}
@@ -584,7 +625,11 @@ func (d *winDesktop) releaseDragLocked() {
 		d.dragTimer.Stop()
 		d.dragTimer = nil
 		d.dragGeneration++
-		send([]inputRecord{mouseRecord(4, 0)})
+		up := uint32(4)
+		if d.rightDrag {
+			up = 16
+		}
+		send([]inputRecord{mouseRecord(up, 0)})
 	}
 }
 
@@ -622,7 +667,14 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 		if json.Unmarshal(raw, &v) != nil || v.X == nil || v.Y == nil || math.Abs(*v.X) > 2048 || math.Abs(*v.Y) > 2048 {
 			return errors.New("无效触摸板输入。")
 		}
-		if v.Kind == "dragUp" || v.Kind == "dragDown" || v.Kind == "dragMove" {
+		absolute := v.Kind == "rightDownTo" || v.Kind == "dragDownTo" || v.Kind == "dragMoveTo"
+		if absolute {
+			if *v.X < 0 || *v.X > 1 || *v.Y < 0 || *v.Y > 1 {
+				return errors.New("拖动位置无效。")
+			}
+			v.Kind = strings.TrimSuffix(v.Kind, "To")
+		}
+		if v.Kind == "rightDown" || v.Kind == "dragUp" || v.Kind == "dragDown" || v.Kind == "dragMove" {
 			d.dragMu.Lock()
 			defer d.dragMu.Unlock()
 			if v.Kind == "dragUp" {
@@ -645,10 +697,16 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 		x := float64(int(point.X)-bounds.left) / float64(max(1, bounds.width-1))
 		y := float64(int(point.Y)-bounds.top) / float64(max(1, bounds.height-1))
 		endX, endY := max(0., min(1., x+*v.X)), max(0., min(1., y+*v.Y))
+		if absolute {
+			endX, endY = *v.X, *v.Y
+			px, py := relativePoint(bounds, endX, endY)
+			point.X, point.Y = int32(px), int32(py)
+			x, y = endX, endY
+		}
 		if v.Kind != "move" && (x < 0 || x > 1 || y < 0 || y > 1) {
 			return errors.New("请先将指针移入目标窗口。")
 		}
-		if v.Kind == "dragDown" {
+		if v.Kind == "rightDown" || v.Kind == "dragDown" {
 			if ctx.pinned != "" {
 				hit, _, _ := user.NewProc("WindowFromPoint").Call(uintptr(uint64(uint32(point.X)) | uint64(uint32(point.Y))<<32))
 				root, _, _ := user.NewProc("GetAncestor").Call(hit, 2)
@@ -657,7 +715,17 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 				}
 			}
 			d.releaseDragLocked()
-			if err := send([]inputRecord{mouseRecord(2, 0)}); err != nil {
+			if absolute {
+				if ok, _, _ := user.NewProc("SetCursorPos").Call(uintptr(point.X), uintptr(point.Y)); ok == 0 {
+					return errors.New("无法移动指针。")
+				}
+			}
+			d.rightDrag = v.Kind == "rightDown"
+			down := uint32(2)
+			if d.rightDrag {
+				down = 8
+			}
+			if err := send([]inputRecord{mouseRecord(down, 0)}); err != nil {
 				return err
 			}
 			d.renewDragLocked()
@@ -667,7 +735,7 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 			if d.dragTimer == nil {
 				return nil
 			}
-			if *v.X != 0 || *v.Y != 0 {
+			if absolute || *v.X != 0 || *v.Y != 0 {
 				xx := bounds.left + int(math.Round(endX*float64(bounds.width-1)))
 				yy := bounds.top + int(math.Round(endY*float64(bounds.height-1)))
 				if ok, _, _ := user.NewProc("SetCursorPos").Call(uintptr(xx), uintptr(yy)); ok == 0 {

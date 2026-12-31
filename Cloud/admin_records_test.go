@@ -363,6 +363,9 @@ func TestTransactionCalendarAndSalesTrend(t *testing.T) {
 	if res.Total != 4 || res.Rows[0].ID != "3" || res.Rows[3].ID != "1" || res.Rows[3].FirstPaid || res.Summary.Revoked != 1 || len(res.Summary.Trend) != 1 {
 		t.Fatalf("day filtering %+v", res)
 	}
+	if cal := read(window+"&calendar=1", 200); cal.Total != res.Total || cal.Summary.Positive != res.Summary.Positive || len(cal.Summary.Trend) != 3 {
+		t.Fatal("calendar must retain surrounding days without changing selected orders", cal)
+	}
 	point := res.Summary.Trend[0]
 	if point.Date != day || point.PaidOrders != 3 || point.CNYCents == nil || *point.CNYCents != 900 {
 		t.Fatalf("currency basket %+v", point)

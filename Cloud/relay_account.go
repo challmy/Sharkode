@@ -7,12 +7,32 @@ import (
 
 // Same daily, short-lived pseudonymous keys and cleanup as route probes.
 type relayTotals struct {
-	Bytes     int64
-	Micros    int64
-	LastInput int64
+	Opens, FirstHits, Wifi, WifiFirst, Cell, CellFirst, RelayFirst, Promoted, Retries int
+	FailureAt                                                                         int64
+	Failure                                                                           string
+	DirectUs, RelayUs, Switches                                                       int64
+	Bytes                                                                             int64
+	Micros                                                                            int64
+	LastInput                                                                         int64
 }
 
 func (t *relayTotals) merge(v relayTotals) {
+	t.Opens += v.Opens
+	t.FirstHits += v.FirstHits
+	t.Wifi += v.Wifi
+	t.WifiFirst += v.WifiFirst
+	t.Cell += v.Cell
+	t.CellFirst += v.CellFirst
+	t.RelayFirst += v.RelayFirst
+	t.Promoted += v.Promoted
+	t.Retries += v.Retries
+	if v.FailureAt > t.FailureAt {
+		t.FailureAt = v.FailureAt
+		t.Failure = v.Failure
+	}
+	t.DirectUs += v.DirectUs
+	t.RelayUs += v.RelayUs
+	t.Switches += v.Switches
 	t.Bytes += v.Bytes
 	t.Micros += v.Micros
 	t.LastInput = max(t.LastInput, v.LastInput)

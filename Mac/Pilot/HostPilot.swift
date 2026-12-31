@@ -36,25 +36,17 @@
     var id: String { rawValue }
     var granted: Bool {
       switch self {
-      case .accessibility: return AXIsProcessTrusted()
-      case .screen: return CGPreflightScreenCaptureAccess()
+      case .accessibility: return HostPermission.accessibility.granted
+      case .screen: return HostPermission.screen.granted
       case .microphone: return AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
       case .speech: return SFSpeechRecognizer.authorizationStatus() == .authorized
-      }
-    }
-    var pane: String {
-      switch self {
-      case .accessibility: return "Accessibility"
-      case .screen: return "ScreenCapture"
-      case .microphone: return "Microphone"
-      case .speech: return "SpeechRecognition"
       }
     }
     @MainActor func request() async {
       guard !granted else { return }
       switch self {
-      case .accessibility: PilotAX.prompt()
-      case .screen: _ = CGRequestScreenCaptureAccess()
+      case .accessibility: HostPermission.accessibility.request(openPane: false)
+      case .screen: HostPermission.screen.request(openPane: false)
       case .microphone: _ = await AVCaptureDevice.requestAccess(for: .audio)
       case .speech:
         _ = await withCheckedContinuation { c in
@@ -62,11 +54,15 @@
         }
       }
     }
-    func settings() {
-      if let url = URL(
-        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_" + pane)
-      {
-        NSWorkspace.shared.open(url)
+    @MainActor func settings() {
+      switch self {
+      case .accessibility: HostPermission.accessibility.openSettings()
+      case .screen: HostPermission.screen.openSettings()
+      case .microphone, .speech:
+        let pane = self == .microphone ? "Microphone" : "SpeechRecognition"
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_" + pane) {
+          NSWorkspace.shared.open(url)
+        }
       }
     }
   }
@@ -101,6 +97,7 @@
             Button("Gemini Live（可选）") { liveSettings = true }
             Divider()
             Toggle("切到其他应用时显示状态", isOn: $showBadge)
+            PilotProbeSwitch()
           } label: {
             Label("设置", systemImage: "slider.horizontal.3")
           }.fixedSize()
@@ -124,19 +121,6 @@
                 Text(item.rawValue)
                 Spacer()
                 if needs { Button("去授权") { item.settings() } }
-              }
-            }
-            if !missing.isEmpty {
-              let app = Bundle.main.bundleURL
-              HStack {
-                Text(
-                  "请允许「\(app.deletingPathExtension().lastPathComponent)」。若列表里只有同名旧版，可用「＋」添加当前应用，再按提示重新打开。"
-                )
-                .font(.callout).foregroundStyle(.secondary).fixedSize(
-                  horizontal: false, vertical: true)
-                Button("定位当前应用") {
-                  NSWorkspace.shared.activateFileViewerSelecting([app])
-                }.help(app.path)
               }
             }
             Divider()
@@ -857,11 +841,12 @@
   // to one connection, each press has its own ID and numbered PCM frames.
   struct PilotPress {
     let id: Data
+    var continuous=false
     private(set) var frames = 0
     private(set) var last = ContinuousClock.now
     mutating func append(_ packet: Data) -> Data? {
       guard packet.count == 661, packet.first == 28, Data(packet[1..<17]) == id,
-        frames < 3000, Self.index(packet) == frames
+        frames < (continuous ? Int(UInt32.max):80 * 50), Self.index(packet) == frames
       else { return nil }
       frames += 1
       last = .now
@@ -895,6 +880,32 @@
   @MainActor final class RemotePilot: ObservableObject {
     static let shared = RemotePilot()
     private static let key = "host.pilot.remote.v1"
+    private static let warmKey = "host.pilot.prelaunch.v1"
+    @Published private(set) var prelaunch = false
+    func setPrelaunch(_ enabled: Bool) {
+      prelaunch = enabled
+      defaults.set(enabled, forKey: Self.warmKey)
+    }
+    private var stableLead = ""
+    private var warmed = false
+    private func prepareApplication(_ text: String) {
+      guard prelaunch, !warmed, !finalizing, allowed, live?.targetMode == .automatic,
+        let app = VoicePreparation.launchClause(committed: stableLead, current: text),
+        let path = app.path, let bundle = Bundle(path: path), let id = bundle.bundleIdentifier,
+        WindowRef.supported(id), NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty,
+        validator?() == true, systemAccess(), !PilotClickProbe.shared.enabled else { return }
+      let url = bundle.bundleURL.resolvingSymlinksInPath()
+      guard Launch.roots.contains(where: {
+        url.path.hasPrefix(URL(fileURLWithPath: $0).resolvingSymlinksInPath().path + "/")
+      }) else { return }
+      warmed = true
+      let config = NSWorkspace.OpenConfiguration()
+      config.activates = false
+      config.addsToRecentItems = false
+      config.createsNewApplicationInstance = false
+      config.promptsUserIfNeeded = false
+      NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
+    }
     private let defaults: UserDefaults
     private let modelKey: String
     private let endpoint: URL
@@ -907,10 +918,11 @@
         AXIsProcessTrusted() && CGPreflightScreenCaptureAccess()
       },
       dispatch: @escaping @MainActor (LiveControl, String) -> Void = { control, text in
-        control.receive(text, final: true)
+        control.commitRemoteSpeech(text)
       }
     ) {
       self.defaults = defaults
+      prelaunch = defaults.bool(forKey: Self.warmKey)
       self.modelKey = modelKey
       self.endpoint = endpoint
       self.dispatch = dispatch
@@ -932,6 +944,16 @@
     private var failureAt = ContinuousClock.now
     private var badge = PilotBadgePanel()
     private var lastBadge: PilotBadge?
+    private var realtime:BailianProfile?
+    private var turn:BailianTurn?
+    var notifyLive:((Data)->Void)?
+    private func endTurn(){
+      turn?.stop();turn=nil
+    }
+    private func accept(_ bytes:Data)->Bool {
+      if realtime != nil {return turn?.push(bytes) == true}
+      return speech.pushPacket(bytes)
+    }
     private let speech = CloudSpeech()
     private var token: String?
     private var validator: (() -> Bool)?
@@ -942,7 +964,10 @@
     }
     func close(_ channel: UUID? = nil) {
       guard owner != nil, channel == nil || owner == channel else { return }
+      endTurn();realtime=nil;notifyLive=nil
       owner = nil
+      stableLead = ""
+      warmed = false
       validator = nil
       speech.stop()
       live?.remoteStop = nil
@@ -960,6 +985,10 @@
       lastBadge = nil
     }
     private func abort(_ message: String?) {
+      endTurn()
+      live?.discardRemoteSpeech()
+      stableLead = ""
+      warmed = false
       speech.stop()
       press = nil
       finalizing = false
@@ -973,7 +1002,7 @@
         return
       }
       if let press,
-        press.last.duration(to: .now) > (finalizing ? .seconds(12) : .seconds(2))
+        press.last.duration(to: .now) > (finalizing ? .seconds(12) : (press.continuous ? .seconds(5):.seconds(2)))
       {
         abort("声音中断，请重说")
       }
@@ -1005,10 +1034,16 @@
       guard permission() else { return 4 }
       if let owner { return owner == channel && id == mode ? 21 : 27 }
       let control = LiveControl()
+      let useLive=defaults.bool(forKey:BailianProfile.mode)
+      let profile=useLive ? BailianProfile.saved():nil
+      if useLive {
+        guard let profile,(try? profile.request()) != nil else{return 26}
+      } else {
       do { try PilotStore.restore(control, modelKey: modelKey, defaults: defaults) } catch {
         return 26
       }
       guard control.continuous, control.vision, control.interpret else { return 26 }
+      }
       control.setup()
       guard control.hotkey else {
         control.teardown()
@@ -1017,6 +1052,7 @@
       control.remoteStop = { [weak self] in self?.close(channel) }
       shortcut = control.hotkeyText
       validator = permission
+      realtime=profile
       token = credential
       live = control
       owner = channel
@@ -1035,25 +1071,69 @@
           commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false)
       else { return 29 }
       seen.insert(id)
-      // Pressing again interrupts work; a partial transcript never executes.
+      // A new press cancels the old executor. Only a separately opted-in
+      // background launch may precede release, never input or model dispatch.
       live.pauseForRemoteSpeech()
       abort(nil)
-      press = PilotPress(id: id)
+      press = PilotPress(id: id,continuous:realtime != nil)
+      if let realtime {
+        do {
+          let current=try BailianTurn(realtime,tools:live.remoteLiveTools())
+          turn=current
+          current.permitted={ [weak self] in
+            guard let self,self.press?.id==id,self.allowed,self.validator?()==true,
+                  self.lastContact.duration(to:.now) < .seconds(8) else{return false}
+            return self.systemAccess()
+          }
+          current.onTranscript={ [weak self] text in
+            guard let self,self.press?.id==id,let live=self.live else{return nil}
+            live.captions.transcript(text)
+            guard let change=CaptionChange.conversation(text,enabled:live.captionsOn) else{return nil}
+            live.changeCaption(change,request:text)
+            return live.status
+          }
+          current.notice={ [weak self] text in
+            guard let self,self.press?.id==id else{return}
+            self.notifyLive?(Data([46])+id+Data(text.utf8))
+          }
+          current.complete={ [weak self] message,ok in
+            guard let self,self.press?.id==id else{return}
+            self.live?.captions.answer(message)
+            var bytes=Data()
+            for character in message {
+              let next=Data(String(character).utf8)
+              if bytes.count+next.count>675 {bytes.append(Data("…".utf8));break}
+              bytes.append(next)
+            }
+            self.notifyLive?(Data([ok ? 44:45])+id+bytes)
+            if !ok {self.abort(message)}
+          }
+          current.start()
+          tick()
+          return 2
+        }catch{abort(BailianLink.message(error));return 29}
+      }
       do {
         _ = try speech.start(
           format: format, pushToTalk: true, deviceToken: token, server: endpoint,
+          committed: { [weak self] text in
+            guard let self, self.press?.id == id, self.prelaunch, self.stableLead.isEmpty else { return }
+            self.stableLead = text
+          },
           words: { [weak self] text, final in
             guard let self, self.press?.id == id else { return }
             self.tick()
             guard self.press?.id == id, let control = self.live else { return }
             if !final {
-              if !text.isEmpty { control.captions.transcript(text) }
+              self.prepareApplication(text)
+              control.previewRemoteSpeech(text)
               return
             }
             guard self.finalizing else { return }
             PilotTiming.record("speechFinal", since: self.releasedAt)
             self.finalizing = false
             self.press = nil
+            self.stableLead = ""
             guard !Command.trim(text).isEmpty else {
               self.abort("没听清，请重说")
               return
@@ -1066,7 +1146,11 @@
               self.close()
               return
             }
-            self.dispatch(control, text)
+            defer { control.discardRemoteSpeech() }
+            let delay = self.releasedAt.duration(to: .now).components
+            PilotJournal.$speechLatency.withValue(delay.seconds * 1000 + delay.attoseconds / 1_000_000_000_000_000) {
+              self.dispatch(control, text)
+            }
           },
           failed: { [weak self] reason in
             if self?.press?.id == id { self?.abort(reason) }
@@ -1087,7 +1171,7 @@
       func reply(_ kind: UInt8) -> Data { Data([kind]) + id }
       if code == 20 && packet.count == 17 {
         let result = start(channel, id, credential: credential(), permission: permission)
-        if result == 21 { live?.remoteDisplay(display) }
+        if result == 21 { live?.remoteDisplay(display);if realtime != nil {return reply(42)} }
         return reply(result)
       }
       guard owner == channel else { return code == 31 || code == 22 ? reply(30) : nil }
@@ -1099,20 +1183,25 @@
         close(channel)
         return reply(4)
       }
-      if code == 31, id == mode, packet.count == 17 {
+      if code == 31, id == mode, packet.count == 17 || packet.count == 18 {
+        func result(_ kind: UInt8, _ text: String) -> Data {
+          let part = PilotReplyPages.encode(text,kind:kind,page:packet.count == 18 ? packet.last : nil)
+          return reply(part.first!) + part.dropFirst()
+        }
         if live?.captions.display != display { live?.remoteDisplay(display) }
         lastContact = .now
         tick()
         guard let live else { return reply(30) }
-        if let failure { return reply(35) + Data(failure.prefix(100).utf8) }
+        if let failure { return result(35,failure) }
         if press != nil || live.active { return reply(33) }
-        if live.signal == .needsInput { return reply(36) + Data(live.status.prefix(100).utf8) }
+        if live.signal == .needsInput { return result(36,live.status) }
         if live.hasResult {
-          return live.error ? reply(35) + Data(live.status.prefix(100).utf8) : reply(34)
+          return live.error ? result(35,live.status) : result(34,live.localAnswer ?? live.status)
         }
         return reply(32)
       }
-      if code == 22, packet.count == 33, Data(packet.suffix(16)) == mode {
+      if code == 22 || code == 43, packet.count == 33, Data(packet.suffix(16)) == mode {
+        guard (code==43)==(realtime != nil) else{return reply(29)}
         lastContact = .now
         return reply(begin(id))
       }
@@ -1128,14 +1217,14 @@
       }
       guard !finalizing else { return nil }
       if code == 23 {
-        guard press?.complete(packet) == true, speech.pushPacket(Data()) else {
+        guard realtime==nil,press?.complete(packet) == true, accept(Data()) else {
           abort("语音不完整，请重说")
           return reply(29)
         }
         releasedAt = .now
         finalizing = true
       } else if code == 28 {
-        guard let audio = press?.append(packet), speech.pushPacket(audio) else {
+        guard let audio = press?.append(packet), accept(audio) else {
           abort("语音不完整，请重说")
           return reply(29)
         }

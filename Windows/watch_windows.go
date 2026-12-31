@@ -90,6 +90,7 @@ $antigravity = $%t
 $debugInfo = $false
 $retry = $false
 $cursor = $%t
+$muse = $%t
 $openAI = $%t
 $cursorButtons = @{}
 if ($antigravity) {
@@ -109,6 +110,11 @@ $running = $false
 $idle = $false
 foreach ($button in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $filter)) {
     $label = $button.Current.Name.Trim().ToLowerInvariant()
+    if ($muse) {
+        if ($label -in @('stop','stop task','stop answering','停止','停止回答','停止响应','停止执行')) { $running = $true }
+        if ($label -in @('allow once','approve once','allow this time','允许一次','仅允许一次','仅本次允许')) { 'approval'; exit }
+        if ($label -in @('submit response','提交回复')) { $answer = $true }
+    }
     if ($openAI) {
         if ($label -in @('stop','stop response','stop streaming','stop generation','停止','停止回答','停止响应')) { $running = $true }
         if ($label -in @('send','发送','send prompt','发送提示','start voice mode','启动语音模式','开始语音模式','听写','dictate')) { $idle = $true }
@@ -117,8 +123,8 @@ foreach ($button in $root.FindAll([System.Windows.Automation.TreeScope]::Descend
     }
     if ($antigravity) {
         if ($label.StartsWith('agent permissions preset selector, current:')) { $idle = $true }
-        if ($label -eq 'copy debug info') { $debugInfo = $true }
-        if ($label -eq 'retry') { $retry = $true }
+        if ($label -in @('copy debug info','复制调试信息')) { $debugInfo = $true }
+        if ($label -in @('retry','重试')) { $retry = $true }
         if ($label -in @('cancel (ctrl+c)','cancel (⌃c)')) { $running = $true }
     }
     if ($cursor -and $label -in @('skip','collapse questionnaire','expand questionnaire','fork chat','copy message','start voice input')) { $cursorButtons[$label] = $true }
@@ -126,9 +132,9 @@ foreach ($button in $root.FindAll([System.Windows.Automation.TreeScope]::Descend
     if ($opencode -and $label -in @('stop','停止')) { $running = $true }
     if ($qwen -and $label -in @('让ai推荐','跳过','提交')) { $qbuttons[$label] = $true }
     if ($agent) {
+        if ($label -in @('提问 等待回答','submit answer','submit answers','submit response','提交答案','提交回答','提交回复')) { $answer = $true }
         if ($label -in @('approve','allow','accept','run','批准','允许','运行')) { $decision = $true }
         if ($label -in @('reject','deny','skip command','拒绝','跳过命令')) { $reject = $true }
-        if ($label -in @('submit answer','submit answers','提交答案','提交回答')) { $answer = $true }
         if ($label -in @('stop agent','stop response','stop streaming','stop generation','停止任务')) { $running = $true }
         if ($label -in @('send','send prompt','发送','发送提示')) { $idle = $true }
     }
@@ -136,7 +142,7 @@ foreach ($button in $root.FindAll([System.Windows.Automation.TreeScope]::Descend
         if ($label -in @('上一题','下一题','全部跳过')) { $navigation[$label] = $true }
         if ($label -in @('停止','发送中…')) { $running = $true }
     }
-    if ($label -in @('allow once','允许一次') -or ($office -and $label -in @('仅本次允许','允许本次操作','批准执行'))) {
+    if ($label -in @('allow once','approve once','allow this time','允许一次','仅允许一次','仅本次允许') -or ($office -and $label -in @('仅本次允许','允许本次操作','批准执行'))) {
         'approval'
         exit
     }
@@ -144,7 +150,7 @@ foreach ($button in $root.FindAll([System.Windows.Automation.TreeScope]::Descend
     if ($label -in @('stop generating','停止生成','停止回复') -or ($office -and $label -in @('停止执行','停止任务','停止回答'))) { $running = $true }
     if ($label -in @('send message','发送消息') -or ($office -and $label -in @('发送','发送提示','send prompt'))) { $idle = $true }
 }
-if ($debugInfo -and $retry) { 'failed' } elseif ($cursorButtons['skip'] -and ($cursorButtons['collapse questionnaire'] -or $cursorButtons['expand questionnaire'])) { 'input_required' } elseif ($decision -and $reject) { 'approval' } elseif ($answer -or $navigation.Count -eq 3 -or $qbuttons.Count -eq 3) { 'input_required' } elseif ($running) { 'running' } elseif ($idle -or ($cursorButtons['fork chat'] -and $cursorButtons['copy message'] -and $cursorButtons['start voice input'])) { 'idle' }`, n, office, workBuddy, agent, isQwen(strings.TrimSuffix(name, filepath.Ext(name))), agentName(strings.TrimSuffix(name, filepath.Ext(name))) == "OpenCode", agentName(strings.TrimSuffix(name, filepath.Ext(name))) == "Antigravity", strings.EqualFold(name, "Cursor.exe"), strings.EqualFold(name, "ChatGPT.exe") || strings.EqualFold(name, "Codex.exe"))
+if ($debugInfo -and $retry) { 'failed' } elseif ($cursorButtons['skip'] -and ($cursorButtons['collapse questionnaire'] -or $cursorButtons['expand questionnaire'])) { 'input_required' } elseif ($decision -and $reject) { 'approval' } elseif ($answer -or $navigation.Count -eq 3 -or $qbuttons.Count -eq 3) { 'input_required' } elseif ($running) { 'running' } elseif ($idle -or ($cursorButtons['fork chat'] -and $cursorButtons['copy message'] -and $cursorButtons['start voice input'])) { 'idle' }`, n, office, workBuddy, agent, isQwen(strings.TrimSuffix(name, filepath.Ext(name))), agentName(strings.TrimSuffix(name, filepath.Ext(name))) == "OpenCode", agentName(strings.TrimSuffix(name, filepath.Ext(name))) == "Antigravity", strings.EqualFold(name, "Cursor.exe"), agentName(strings.TrimSuffix(name, filepath.Ext(name))) == "Muse", strings.EqualFold(name, "ChatGPT.exe") || strings.EqualFold(name, "Codex.exe"))
 	cmd := exec.CommandContext(ctx, filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, e := cmd.Output()

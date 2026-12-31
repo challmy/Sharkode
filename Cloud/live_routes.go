@@ -36,7 +36,11 @@ func (m *liveRoutes) observeReply(user, device, route string, n int64, kind stri
 	if kind == "open" && route == "relay" {
 		return
 	}
-	if route != "direct" && route != "relay" {
+	confirmed := route == "confirmedDirect"
+	if confirmed {
+		route = "direct"
+	}
+	if route != "direct" && route != "relay" && route != "private" {
 		return
 	}
 	m.Lock()
@@ -47,8 +51,12 @@ func (m *liveRoutes) observeReply(user, device, route string, n int64, kind stri
 	k := user + "/" + device
 	if _, ok := m.viewers[k]; ok || len(m.viewers) < 10000 {
 		v := m.viewers[k]
+		// Generic peer lease renewals carry no ICE candidate type.
+		if !confirmed && route == "direct" && v.route == "private" && time.Since(v.at) < 16*time.Second {
+			route = "private"
+		}
 		// A canceled snapshot can finish writing after direct takeover.
-		if route == "relay" && v.route == "direct" && !started.IsZero() && started.Before(v.since) {
+		if route == "relay" && (v.route == "direct" || v.route == "private") && !started.IsZero() && started.Before(v.since) {
 			return
 		}
 		now := time.Now()
@@ -70,20 +78,22 @@ func (m *liveRoutes) observeReply(user, device, route string, n int64, kind stri
 }
 
 type relayRow struct {
+	Week    *relayTotals `json:"week,omitempty"`
 	Today   *relayTotals `json:"today,omitempty"`
 	Encoder string       `json:"encoder,omitempty"`
 	Still   int64        `json:"stillBytes,omitempty"`
 	Pull    int64        `json:"pullBytes,omitempty"`
 
-	user       string
-	Account    string `json:"account,omitempty"`
-	Tier       string `json:"tier,omitempty"`
-	Payment    string `json:"payment,omitempty"`
-	Phone      string `json:"phone,omitempty"`
-	Computer   string `json:"computer,omitempty"`
-	Capability string `json:"capability,omitempty"`
-	LastSeen   int64  `json:"lastSeen,omitempty"`
-	AttemptAt  int64  `json:"attemptAt,omitempty"`
+	user        string
+	Account     string `json:"account,omitempty"`
+	Tier        string `json:"tier,omitempty"`
+	Payment     string `json:"payment,omitempty"`
+	Phone       string `json:"phone,omitempty"`
+	Computer    string `json:"computer,omitempty"`
+	Capability  string `json:"capability,omitempty"`
+	LastSeen    int64  `json:"lastSeen,omitempty"`
+	RecoveredAt int64  `json:"recoveredAt,omitempty"`
+	AttemptAt   int64  `json:"attemptAt,omitempty"`
 
 	Number     int64  `json:"number"`
 	Seconds    int64  `json:"seconds"`
@@ -123,7 +133,9 @@ func (m *routeMeter) dashboard(details bool) map[string]any {
 		if at := s.until.Add(-time.Minute); at.After(p.latest) {
 			p.latest = at
 			p.stage = s.failure
-			if s.confirmed {
+			if s.privateNode {
+				p.stage = "private"
+			} else if s.confirmed {
 				p.stage = "direct"
 			} else if p.stage == "" {
 				p.stage = "unknown"
@@ -139,7 +151,7 @@ func (m *liveRoutes) withProbes(probes map[string]probeSummary, details bool) ma
 	m.Lock()
 	defer m.Unlock()
 	now := time.Now()
-	by := map[string]map[string]bool{"direct": {}, "relay": {}}
+	by := map[string]map[string]bool{"direct": {}, "relay": {}, "private": {}}
 	rows := []relayRow{}
 	direct := []relayRow{}
 	for k, c := range m.clients {
@@ -153,7 +165,7 @@ func (m *liveRoutes) withProbes(probes map[string]probeSummary, details bool) ma
 			continue
 		}
 		by[v.route][v.user] = true
-		if v.route == "relay" || details {
+		if v.route == "relay" || (details && v.route == "direct") {
 			p := probes[k]
 			c := m.clients[k]
 			row := relayRow{Still: v.still, Pull: v.pull, Encoder: c.encoder, user: v.user, Number: v.number, Seconds: int64(now.Sub(v.since).Seconds()), Bytes: v.bytes, Attempts: p.count, Stage: p.stage, Phone: c.phone, Computer: c.computer, Capability: c.capability}
@@ -172,7 +184,7 @@ func (m *liveRoutes) withProbes(probes map[string]probeSummary, details bool) ma
 			}
 		}
 	}
-	result := map[string]any{"direct": len(by["direct"]), "relay": len(by["relay"])}
+	result := map[string]any{"private": len(by["private"]), "direct": len(by["direct"]), "relay": len(by["relay"])}
 	if details {
 		result["failures"], result["failure"] = issueRows(&m.failed, now)
 		result["errors"], result["error"] = issueRows(&m.blocked, now)

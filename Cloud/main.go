@@ -54,33 +54,113 @@ type lane struct {
 	inflight    map[string]*job
 }
 type gateway struct {
-	androidPay     *androidMerchant
-	now            *nowGateway
-	fx             atomic.Pointer[referenceRates]
-	fxBackup       atomic.Pointer[referenceRates]
-	androidSignals androidWaiters
-	deliverNotice  func(phoneAnnouncement, noticeSub, string) int
-	eraseMu        sync.Mutex
-	media          *mediaBudget
-	routes         routeMeter
-	mailer         func(letter) error
-	directory      accountDirectory
-	challenges     map[string]time.Time
-	biz            *business
-	sandboxBiz     *business
-	public         map[string][]time.Time
-	sponsorTraffic sponsorBudget
-	reportTraffic  sponsorBudget
-	grants         map[[32]byte]*invitation
-	dir            string
-	signing        []byte
-	mu             sync.Mutex
-	lanes          map[string]*lane
-	streams        map[string]*liveRoom
-	polls          chan struct{}
-	requests       chan struct{}
-	auth           chan struct{}
-	attempts       map[string][]time.Time
+	private         privateRegistry
+	androidPay      *androidMerchant
+	now             *nowGateway
+	fx              atomic.Pointer[referenceRates]
+	fxBackup        atomic.Pointer[referenceRates]
+	androidSignals  androidWaiters
+	deliverNotice   func(phoneAnnouncement, noticeSub, string) int
+	eraseMu         sync.Mutex
+	media           *mediaBudget
+	routes          routeMeter
+	mailer          func(letter) error
+	directory       accountDirectory
+	challenges      map[string]time.Time
+	biz             *business
+	sandboxBiz      *business
+	public          map[string][]time.Time
+	sponsorTraffic  sponsorBudget
+	reportTraffic   sponsorBudget
+	grants          map[[32]byte]*invitation
+	dir             string
+	signing         []byte
+	mu              sync.Mutex
+	lanes           map[string]*lane
+	hostLastPullAt  map[string]time.Time
+	hostNextPrune   time.Time
+	hostActivePulls map[string]int
+	clock           func() time.Time
+	streams         map[string]*liveRoom
+	polls           chan struct{}
+	requests        chan struct{}
+	auth            chan struct{}
+	attempts        map[string][]time.Time
+}
+
+const (
+	hostOfflineFastFailAfter = 18 * time.Second
+	hostPullHistoryTTL       = 24 * time.Hour
+	hostPullHistoryPruneAt   = 4096
+)
+
+func (g *gateway) nowTime() time.Time {
+	if g.clock != nil {
+		return g.clock()
+	}
+	return time.Now()
+}
+
+func (g *gateway) pruneHostPullHistoryLocked(now time.Time) {
+	if len(g.hostLastPullAt) < hostPullHistoryPruneAt || now.Before(g.hostNextPrune) {
+		return
+	}
+	g.hostNextPrune = now.Add(time.Minute)
+	for k, last := range g.hostLastPullAt {
+		if g.hostActivePulls[k] == 0 && now.Sub(last) > hostPullHistoryTTL {
+			delete(g.hostLastPullAt, k)
+		}
+	}
+}
+
+func (g *gateway) beginHostPull(key string) {
+	g.mu.Lock()
+	if g.hostActivePulls == nil {
+		g.hostActivePulls = map[string]int{}
+	}
+	if g.hostLastPullAt == nil {
+		g.hostLastPullAt = map[string]time.Time{}
+	}
+	now := g.nowTime()
+	g.hostActivePulls[key]++
+	g.hostLastPullAt[key] = now
+	g.pruneHostPullHistoryLocked(now)
+	g.mu.Unlock()
+}
+
+func (g *gateway) endHostPull(key string) {
+	g.mu.Lock()
+	if g.hostActivePulls != nil {
+		g.hostActivePulls[key]--
+		if g.hostActivePulls[key] <= 0 {
+			delete(g.hostActivePulls, key)
+		}
+	}
+	if g.hostLastPullAt == nil {
+		g.hostLastPullAt = map[string]time.Time{}
+	}
+	now := g.nowTime()
+	g.hostLastPullAt[key] = now
+	g.pruneHostPullHistoryLocked(now)
+	g.mu.Unlock()
+}
+
+func (g *gateway) isHostConfirmedOffline(key string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.hostActivePulls[key] > 0 {
+		return false
+	}
+	last, seen := g.hostLastPullAt[key]
+	if !seen {
+		return false
+	}
+	age := g.nowTime().Sub(last)
+	if age > hostPullHistoryTTL {
+		delete(g.hostLastPullAt, key)
+		return false
+	}
+	return age > hostOfflineFastFailAfter
 }
 
 func random(n int) []byte { b := make([]byte, n); rand.Read(b); return b }
@@ -279,6 +359,8 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 	if op == "pull" {
+		g.beginHostPull(key)
+		defer g.endHostPull(key)
 		// Service waiting interactive calls before taking the next file chunk.
 		select {
 		case j := <-l.queues:
@@ -325,6 +407,18 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		day := routeDay() + "/"
+		interactive := r.Header.Get("X-Sharkode-Traffic") != "attachment"
+		if g.isHostConfirmedOffline(key) {
+			if interactive {
+				g.addRoute(day+"pickupTimeout", 1)
+				if r.Header.Get("X-Sharkode-Video") == "relay" {
+					g.routes.live.relayIssue(user, id, "pickupTimeout")
+				}
+			}
+			w.WriteHeader(504)
+			return
+		}
 		j := &job{access, packet, make(chan envelope, 1), ctx}
 		g.mu.Lock()
 		if l.inflight[requestID] != nil {
@@ -339,8 +433,6 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Sharkode-Traffic") == "attachment" {
 			queue = l.attachments
 		}
-		day := routeDay() + "/"
-		interactive := r.Header.Get("X-Sharkode-Traffic") != "attachment"
 		start := time.Now()
 		select {
 		case queue <- j:
@@ -386,10 +478,14 @@ func (g *gateway) route(w http.ResponseWriter, r *http.Request) {
 						kind = "pull"
 					}
 					if kind != "open" {
+						g.watchRelay(user, id, start, time.Now())
 						g.tallyRelay(user, id, int64(n), false, time.Now())
 					}
 					g.routes.live.observeReply(user, id, tag, int64(n), kind, start)
 				} else {
+					if tag == "direct" {
+						g.watchSample(user, id, true, true, time.Now())
+					}
 					g.routes.live.record(user, id, tag)
 				}
 			}
@@ -436,6 +532,8 @@ func (g *gateway) handler() http.Handler {
 	mux.HandleFunc("POST /v1/enroll/start", g.begin)
 	mux.HandleFunc("POST /v1/enroll/claim", g.complete)
 	mux.HandleFunc("POST /v1/enroll/poll", g.complete)
+	mux.HandleFunc("POST /v1/private-relay/enroll", g.enrollRelay)
+	mux.HandleFunc("POST /v1/private-relay/{device}/{op}", g.privateRelay)
 	mux.HandleFunc("POST /v1/devices/{device}/{op}", g.route)
 	mux.HandleFunc("POST /v1/routes/{device}/{session}/{phase}", g.routeEvent)
 	mux.HandleFunc("GET /v1/preview/{device}/{session}/{role}", g.livePreview)
@@ -445,6 +543,7 @@ func (g *gateway) handler() http.Handler {
 	mux.HandleFunc("POST /v1/watch/{device}/{task}/{op}", g.taskWatch)
 	mux.HandleFunc("POST /v1/system-notices/subscription", g.noticeSubscription)
 	mux.HandleFunc("POST /v1/watch/{device}/windows", g.watchedWindows)
+	mux.HandleFunc("POST /v1/voice-usage", g.voiceUsage)
 	mux.HandleFunc("POST /v1/feedback", g.feedback)
 	mux.HandleFunc("POST /v1/feedback/history", g.feedback)
 	mux.HandleFunc("POST /v1/support", g.submitSupport)

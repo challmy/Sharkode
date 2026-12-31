@@ -185,7 +185,15 @@ func (g *gateway) records(w http.ResponseWriter, r *http.Request) {
 		from = end.AddDate(0, 0, 1-span).Add(-8 * time.Hour)
 		to = end.Add(16 * time.Hour)
 	}
+	calendar := numbered && owner == "" && params.Get("calendar") == "1"
 	byDay := map[string]*transactionSummary{}
+	addDay := func(row consoleRecord) {
+		date := bizDate(*row.At).Format(time.DateOnly)
+		if byDay[date] == nil {
+			byDay[date] = &transactionSummary{Amounts: map[string]int64{}, Plans: map[string]int{}}
+		}
+		byDay[date].add(row)
+	}
 	rows := make([]consoleRecord, 0, size)
 	next := ""
 	err := g.biz.db.View(func(tx *bolt.Tx) error {
@@ -206,7 +214,12 @@ func (g *gateway) records(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if (source == "all" || source == "orders" && row.Source != "gift" || row.Source == source) && (plan == "" || row.Description == plan) {
-				if !from.IsZero() && (row.At == nil || row.At.Before(from) || !row.At.Before(to)) {
+				outside := !from.IsZero() && (row.At == nil || row.At.Before(from) || !row.At.Before(to))
+				// Keep unselected dates visible without including them in the selected totals.
+				if outside && calendar && row.At != nil && row.State != "revoked" && row.Price != nil && *row.Price > 0 && (state == "" || state == row.State || state == "positive") {
+					addDay(row)
+				}
+				if outside {
 					return
 				}
 				category := summary.add(row)
@@ -217,11 +230,7 @@ func (g *gateway) records(w http.ResponseWriter, r *http.Request) {
 					if row.At == nil {
 						summary.Undated++
 					} else {
-						date := bizDate(*row.At).Format(time.DateOnly)
-						if byDay[date] == nil {
-							byDay[date] = &transactionSummary{Amounts: map[string]int64{}, Plans: map[string]int{}}
-						}
-						byDay[date].add(row)
+						addDay(row)
 					}
 				}
 				rows = append(rows, row)

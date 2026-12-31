@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/transport/v5"
@@ -49,11 +50,23 @@ type routeNet struct {
 	*pathPlanner
 	interfaces []*transport.Interface
 	overlay    map[netip.Addr]bool
-	embedded   map[netip.Addr]bool
+	tunnels    map[netip.Addr]bool
+	embedded   tailnetOverlay
+	owned      map[netip.Addr]bool
 	preference string
 	primary    string
+	directHost *directHostLease
 
-	lookups sync.Map
+	directLoopbackReady atomic.Bool
+	peerLoopbackReady   atomic.Bool
+	installingDirect    atomic.Pointer[pendingDirectRoutes]
+	directSetup         sync.Mutex
+	addSystemUDP        func(net.PacketConn) bool
+	systemAttempts      map[netip.Addr]int
+	lookups             sync.Map
+	directEndpoints     sync.Map // netip.AddrPort -> whether a system-routed socket is available
+	hasDirect           atomic.Bool
+	directPending       atomic.Bool
 }
 
 // Gathering runs once per interface. Share each family lookup within this
@@ -105,7 +118,7 @@ func (r *routeNet) resolveDiscovery(network, address string) (*net.UDPAddr, erro
 			if got.err == nil {
 				// Some proxy DNS resolvers hand out benchmarking addresses for
 				// domains. Keep OS routing, but use our known UDP endpoint.
-				if network == "udp4" && address == primaryDNS && got.addr != nil && (synthetic4.Contains(got.addr.AddrPort().Addr().Unmap()) || r.fullHost && !publicMapping(got.addr.AddrPort().Addr())) {
+				if network == "udp4" && address == primaryDNS && got.addr != nil && (synthetic4.Contains(got.addr.AddrPort().Addr().Unmap()) || (r.fullHost || r.cellular) && !publicMapping(got.addr.AddrPort().Addr())) {
 					return base.ResolveUDPAddr(network, primaryIPv4)
 				}
 				return got.addr, nil
@@ -206,25 +219,33 @@ func networkForLink(base transport.Net, prefix string, policy *pathPlanner) (*ro
 	if err != nil {
 		return nil, err
 	}
-	// Normalize system adapters first. linkInterfaces copies each adapter,
-	// so append the synthetic one afterwards to preserve its identity.
-	all = linkInterfaces(all, prefix)
-	extra := tailnetInterface()
-	var systemIPs map[netip.Addr]bool
-	if extra != nil && matchesInterface(extra.Name, prefix) {
-		// The bind callback only receives an IP. Never claim an address
-		// already owned by a system VPN or a carrier interface.
-		systemIPs = make(map[netip.Addr]bool)
+	r := &routeNet{Net: base, pathPlanner: policy, overlay: make(map[netip.Addr]bool)}
+	// A cellular retry narrows ICE gathering, but the system UDP route may
+	// still use a tunnel outside that scope. Keep its addresses private.
+	if r.supportsSystemDirect() {
+		r.tunnels = make(map[netip.Addr]bool)
 		for _, iface := range all {
+			if iface.Flags&net.FlagUp == 0 || !strings.HasPrefix(iface.Name, "utun") {
+				continue
+			}
 			addrs, _ := iface.Addrs()
 			for _, addr := range addrs {
-				systemIPs[interfaceIP(addr)] = true
+				r.tunnels[interfaceIP(addr)] = true
 			}
 		}
-		all = append(all, extra)
 	}
-	r := &routeNet{Net: base, pathPlanner: policy, overlay: make(map[netip.Addr]bool), embedded: make(map[netip.Addr]bool)}
-	for _, iface := range all {
+	// Normalize system adapters before adding the synthetic node. The bind
+	// callback only receives an IP, so a system VPN or carrier adapter must
+	// keep ownership when its address overlaps the embedded node.
+	system := linkInterfaces(all, prefix)
+	systemIPs := make(map[netip.Addr]bool)
+	for _, iface := range system {
+		addrs, _ := iface.Addrs()
+		for _, addr := range addrs {
+			systemIPs[interfaceIP(addr)] = true
+		}
+	}
+	for _, iface := range system {
 		name := strings.ToLower(iface.Name)
 		if strings.HasPrefix(name, "awdl") || strings.HasPrefix(name, "llw") {
 			continue
@@ -253,13 +274,8 @@ func networkForLink(base transport.Net, prefix string, policy *pathPlanner) (*ro
 		filtered := transport.NewInterface(iface.Interface)
 		for _, addr := range addrs {
 			ip := interfaceIP(addr)
-			if overlayAddress(ip) && !(iface == extra && systemIPs[ip]) {
+			if overlayAddress(ip) {
 				filtered.AddAddress(addr)
-				if iface == extra {
-					// Only these addresses belong to the in-process tsnet node.
-					// A system Tailscale interface keeps its own OS socket.
-					r.embedded[ip] = true
-				}
 				r.overlay[ip] = true
 			}
 		}
@@ -267,13 +283,33 @@ func networkForLink(base transport.Net, prefix string, policy *pathPlanner) (*ro
 			r.interfaces = append(r.interfaces, filtered)
 		}
 	}
+	if prefix == "" {
+		node := currentOverlay()
+		if iface := tailnetInterface(node); iface != nil {
+			r.embedded, r.owned = node, make(map[netip.Addr]bool)
+			filtered := transport.NewInterface(iface.Interface)
+			addrs, _ := iface.Addrs()
+			for _, addr := range addrs {
+				ip := interfaceIP(addr)
+				if systemIPs[ip] {
+					continue
+				}
+				filtered.AddAddress(addr)
+				r.owned[ip], r.overlay[ip] = true, true
+			}
+			if addresses, _ := filtered.Addrs(); len(addresses) > 0 {
+				r.interfaces = append(r.interfaces, filtered)
+			}
+		}
+	}
 	return r, nil
 }
 
 func (r *routeNet) Interfaces() ([]*transport.Interface, error) { return r.interfaces, nil }
 
-// Do not send public STUN discovery or ordinary LAN probes from a mesh address,
-// unless the embedded node has an accepted subnet route or an exit node for it.
+// Do not send public STUN discovery or ordinary LAN probes from a mesh address.
+// Android's embedded node may additionally allow accepted subnet routes or an
+// exit node; system Tailscale sockets remain limited to overlay destinations.
 type meshSocket struct {
 	transport.UDPConn
 	node *tailnetNode
@@ -292,26 +328,17 @@ func (c meshSocket) WriteTo(b []byte, dst net.Addr) (int, error) {
 }
 
 func (r *routeNet) ListenUDP(network string, addr *net.UDPAddr) (transport.UDPConn, error) {
-	var embedded bool
-	if addr != nil {
-		if ip, ok := netip.AddrFromSlice(addr.IP); ok {
-			embedded = r.embedded[ip.Unmap()]
-		}
-	}
-	if embedded {
-		// Never fall back to an OS socket for a synthetic overlay address.
-		node := currentTailnet()
-		if node == nil {
+	if addr != nil && r.owned[addr.AddrPort().Addr().Unmap()] {
+		if r.embedded == nil {
 			return nil, errTailnetUnavailable
 		}
-		c, e := node.listenUDP(network, addr)
-		if e != nil {
-			return nil, e
+		c, err := r.embedded.listenUDP(network, addr)
+		if err != nil {
+			return nil, err
 		}
-		embeddedNode, _ := node.(*tailnetNode)
-		return meshSocket{UDPConn: c, node: embeddedNode}, nil
+		node, _ := r.embedded.(*tailnetNode)
+		return meshSocket{UDPConn: c, node: node}, nil
 	}
-	// Keep the system overlay on its OS socket with the original mesh-only guard.
 	c, e := r.Net.ListenUDP(network, addr)
 	if e == nil && addr != nil && r.overlay[addr.AddrPort().Addr().Unmap()] {
 		return meshSocket{UDPConn: c}, nil
@@ -339,8 +366,70 @@ func (r *routeNet) PreferredICE(local, remote string) bool {
 	if overlayAddress(dst) {
 		return true
 	}
-	if node, ok := currentTailnet().(*tailnetNode); ok && node != nil && r.embedded[ip.Unmap()] && node.allowsDestination(dst) {
-		return true
+	if r.owned[ip.Unmap()] {
+		if node, ok := r.embedded.(*tailnetNode); ok && node != nil && node.allowsDestination(dst) {
+			return true
+		}
 	}
 	return false
+}
+
+func (r *routeNet) recordDirectEndpoint(end netip.AddrPort) {
+	r.directSetup.Lock()
+	defer r.directSetup.Unlock()
+	if _, loaded := r.directEndpoints.Load(end); loaded {
+		return
+	}
+	r.directEndpoints.Store(end, r.addSystemEndpoint(end))
+	r.hasDirect.Store(true)
+}
+
+func (r *routeNet) HasPreferredICEEndpoint() bool {
+	return r.preference == "auto" && (r.hasDirect.Load() || r.directPending.Load())
+}
+
+func (r *routeNet) setDirectPending(pending bool) {
+	if r.directPending.Swap(pending) && !pending && r.pathPlanner != nil {
+		if wake := r.wake.Load(); wake != nil {
+			(*wake)()
+		}
+	}
+}
+
+func (r *routeNet) PreferredICEEndpoint(local, remote string, port int) bool {
+	if r.preference != "auto" {
+		return r.PreferredICE(local, remote)
+	}
+	return r.directEndpointAllowed(local, remote, port)
+}
+
+func (r *routeNet) AllowICEEndpoint(local, remote string, port int, foundation string) bool {
+	if r.directHost != nil {
+		src, _ := netip.ParseAddr(local)
+		dst, _ := netip.ParseAddr(remote)
+		// Only an authenticated inbound check may form a loopback pair.
+		if src.IsLoopback() || dst.IsLoopback() {
+			return false
+		}
+	}
+	if foundation == directFoundation {
+		return r.directEndpointAllowed(local, remote, port)
+	}
+	return r.AllowICEPair(local, foundation)
+}
+
+func (r *routeNet) directEndpointAllowed(local, remote string, port int) bool {
+	if !r.hasDirect.Load() || port < 1 || port > 65535 {
+		return false
+	}
+	src, err := netip.ParseAddr(local)
+	if err != nil {
+		return false
+	}
+	dst, err := netip.ParseAddr(remote)
+	if err != nil || src.Unmap().Is4() != dst.Unmap().Is4() || !r.directSourceAllowed(src.Unmap(), dst.Unmap()) {
+		return false
+	}
+	_, ok := r.directEndpoints.Load(netip.AddrPortFrom(dst.Unmap(), uint16(port)))
+	return ok
 }

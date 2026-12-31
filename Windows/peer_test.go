@@ -81,6 +81,10 @@ type switchTestDesktop struct {
 }
 
 func (*switchTestDesktop) videoReady() bool { return true }
+func (*switchTestDesktop) pointerSample(screenContext) object {
+	return object{"x": 0.25, "y": 0.75, "shape": "text"}
+}
+
 func (d *switchTestDesktop) runVideo(ctx context.Context, target string, push func(screenContext, []byte, [][]byte) error) error {
 	for ctx.Err() == nil {
 		err := decodeFLV(bytes.NewReader(d.video), func(b []byte, sets [][]byte) error {
@@ -130,7 +134,7 @@ func TestSwitchVideoWithoutSecondOffer(t *testing.T) {
 	last := ""
 	for _, target := range []string{"A", "B", "A"} {
 		token := uuid()
-		selectWindow, _ := json.Marshal(mediaRequest{MediaWindow: target, Selection: token})
+		selectWindow, _ := json.Marshal(mediaRequest{MediaWindow: target, Selection: token, LocalPointer: target == "B"})
 		if err = viewer.Send(selectWindow); err != nil {
 			t.Fatal(err)
 		}
@@ -154,6 +158,7 @@ func TestSwitchVideoWithoutSecondOffer(t *testing.T) {
 				VideoSelection string
 				Frame          struct {
 					ID, Target       string
+					Pointer          object
 					AVCParameterSets [][]byte
 				}
 			}
@@ -162,6 +167,9 @@ func TestSwitchVideoWithoutSecondOffer(t *testing.T) {
 			}
 			if snap.VideoSelection != token {
 				continue
+			}
+			if (target == "B") != (snap.Frame.Pointer != nil) || (target == "B" && snap.Frame.Pointer["x"] != 0.25) {
+				t.Fatal("cursor negotiation leaked across selections")
 			}
 			if snap.Frame.Target != target || len(snap.Frame.AVCParameterSets) == 0 {
 				t.Fatal("wrong window or missing keyframe")

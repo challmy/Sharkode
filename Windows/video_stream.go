@@ -171,11 +171,22 @@ func (h *host) streamVideo(ctx context.Context, target string, valid func() bool
 			frame["avcParameterSets"] = sets
 		}
 		snap := h.state(frame)["state"].(object)["_0"].(object)
+		applied := h.lastPointerInput
 		h.Unlock()
+		if ctx.Value(localPointerKey{}) == true {
+			if source, ok := d.(interface{ pointerSample(screenContext) object }); ok {
+				sample := source.pointerSample(sc)
+				if applied != "" {
+					sample["applied"] = applied
+				}
+				frame["pointer"] = sample
+			}
+		}
 		return send(snap, b, sets, stamp)
 	})
 }
 
+type localPointerKey struct{}
 type qualityKey struct{}
 
 func videoProfile(ctx context.Context) (int, string) {

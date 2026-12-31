@@ -37,13 +37,18 @@ func (m monitor) source() string { return fmt.Sprintf("hmonitor=%d", m.handle) }
 // lid transition. A named monitor or a window must never expand to desktop.
 var errDisplayTransition = errors.New("主显示器正在切换")
 
-func followPrimary(ctx context.Context, target string, capture func() error) error {
+var errWindowResize = errors.New("窗口发生变化，请等待下一帧。")
+
+// Reopen the same validated target after resize, never substitute a display.
+func followCapture(ctx context.Context, target string, capture func() error) error {
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		err := capture()
-		if target != mainDisplay || !errors.Is(err, errDisplayTransition) || attempt >= 8 {
+		resize := target != "" && !isDisplay(target) && errors.Is(err, errWindowResize) && attempt < 2
+		primary := target == mainDisplay && errors.Is(err, errDisplayTransition) && attempt < 8
+		if !resize && !primary {
 			return err
 		}
 		select {

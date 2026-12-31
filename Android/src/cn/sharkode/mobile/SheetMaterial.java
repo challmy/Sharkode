@@ -60,7 +60,35 @@ final class SheetMaterial extends Drawable {
             }
         }
     }
+    private boolean voice;
+    private Shader voiceMask;
+    private int maskWidth,maskHeight;
+    void useVoiceMask(){voice=true;}
+    private void drawVoiceMask(Canvas canvas){
+        int w=getBounds().width(),h=getBounds().height();
+        if(w<1||h<1)return;
+        if(voiceMask==null||maskWidth!=w||maskHeight!=h){
+            maskWidth=w;maskHeight=h;
+            voiceMask=new RadialGradient(w*.5f,w*.5f,w*.5f,
+                new int[]{0xff000000,0xff000000,0xf0000000,0xb3000000,0x57000000,0x14000000,0},
+                new float[]{0,.40f,.50f,.61f,.73f,.87f,1},Shader.TileMode.CLAMP);
+            Matrix oval=new Matrix();oval.setScale(1,h/(float)w);voiceMask.setLocalMatrix(oval);
+        }
+        paint.setShader(voiceMask);paint.setAlpha(68);
+        canvas.drawRect(getBounds(),paint);
+        if(backdrop!=null){
+            sheet.getLocationOnScreen(position);
+            View source=app.getWindow().getDecorView();
+            transform.setScale(source.getWidth()/(float)sampledWidth,source.getHeight()/(float)sampledHeight);
+            transform.postTranslate(origin[0]-position[0],origin[1]-position[1]);
+            backdrop.setLocalMatrix(transform);
+            paint.setShader(new ComposeShader(voiceMask,backdrop,PorterDuff.Mode.SRC_IN));
+            paint.setAlpha(44);canvas.drawRect(getBounds(),paint);
+        }
+        paint.setShader(null);paint.setAlpha(255);
+    }
     public void draw(Canvas c){
+        if(voice){drawVoiceMask(c);return;}
         shape.set(getBounds());float radius=app.dp(floating?34:30);
         if(!floating)shape.bottom+=radius;
         if(backdrop!=null){

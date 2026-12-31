@@ -18,8 +18,8 @@ struct PreviewGrid: View {
             }
             context.stroke(lines, with: .linearGradient(
                 Gradient(stops:[.init(color:.clear,location:0),
-                                .init(color:.black.opacity(0.014),location:0.25),
-                                .init(color:.black.opacity(0.042),location:1)]),
+                                .init(color:Station.ink.opacity(0.014),location:0.25),
+                                .init(color:Station.ink.opacity(0.042),location:1)]),
                 startPoint:.zero,endPoint:CGPoint(x:0,y:76)),lineWidth:pixel)
         }.allowsHitTesting(false).accessibilityHidden(true)
     }

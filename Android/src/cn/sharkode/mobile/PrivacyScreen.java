@@ -10,7 +10,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONObject;
 
-/** The host owns authorization, local exit and a nine-second expiry. */
+/** Only legacy hosts need periodic renewals. */
 final class PrivacyScreen {
     private final Main app;
     private final ExecutorService lane=Executors.newSingleThreadExecutor();
@@ -45,8 +45,9 @@ final class PrivacyScreen {
     }
 
     void add(StationSheet dialog,android.widget.LinearLayout group,JSONObject snapshot){
-        if(!app.watching()||!snapshot.has("privacyAllowed"))return;
+        if(!snapshot.has("privacyAllowed"))return;
         boolean enabled=snapshot.optBoolean("privacyActive");
+        if(!enabled&&!app.watching())return;
         String instance=snapshot.optString("instance");
         HostClient host=app.host;
         android.widget.TextView row=dialog.action(group,enabled?"关闭隐私屏":"开启隐私屏",0xff181818,()->{
@@ -103,11 +104,12 @@ final class PrivacyScreen {
         busy=!"renew".equals(mode);
         lane.execute(()->{
             if(generation!=epoch)return;
-            boolean transientError=false;
+            boolean transientError=false,manual=false;
             String issue=null,shortcut="Esc";
             try{
                 JSONObject result=host.handle("remote",Main.obj("privacyScreen",Main.obj("_0",instance,"_1",key,"_2",mode)));
                 shortcut=exitKey(result);
+                manual=result.optBoolean("privacyManualOff");
                 if(!instance.equalsIgnoreCase(result.optString("instance")))issue="电脑共享已变化";
                 else if(!off&&!result.optBoolean("privacyActive"))issue="隐私屏已退出。";
             }catch(Exception e){
@@ -115,6 +117,7 @@ final class PrivacyScreen {
                 issue=e.getMessage()==null?"连接中断":e.getMessage();}
             boolean again=transientError&&!retry&&"renew".equals(mode);
             String error=issue,exit=shortcut;
+            boolean persistent=manual;
             app.main.post(()->{
                 if(generation!=epoch)return;
                 if(!"renew".equals(mode))busy=false;
@@ -126,6 +129,7 @@ final class PrivacyScreen {
                 if(error!=null){lease=null;app.temporaryNote("请检查电脑隐私屏状态 · "+error);return;}
                 if(off){app.temporaryNote("隐私屏已关闭");return;}
                 if("on".equals(mode))app.temporaryNote("隐私屏已开启，电脑端可按 "+exit+" 退出");
+                if(persistent){lease=null;owner=null;session=null;return;}
                 app.main.postDelayed(()->renew(epoch,host,instance,key,0,false),3000);
             });
         });

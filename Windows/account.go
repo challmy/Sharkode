@@ -75,6 +75,9 @@ func (p profile) postTimed(ctx context.Context, path string, v any, received *ti
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Sharkode-Meter", "1")
+	if strings.HasPrefix(path, "private-relay/") {
+		req.Header.Set("X-Sharkode-Client", "Windows/"+releaseVersion+"/"+releaseBuild)
+	}
 	if strings.HasSuffix(path, "/pull") {
 		req.Header.Set("X-Sharkode-Upload-Meter", "1")
 		req.Header.Set("X-Sharkode-Client", "Windows/"+releaseVersion+"/"+releaseBuild)
@@ -190,6 +193,7 @@ func (p profile) process(ctx context.Context, h *host, peer *peerSession, raw []
 	return err
 }
 func (p profile) work(ctx context.Context, h *host, peer *peerSession, report func(bool), expired func()) {
+	pullFailures := 0
 	for ctx.Err() == nil {
 		var received time.Time
 		raw, err := p.postTimed(ctx, "devices/"+p.Device+"/pull", nil, &received)
@@ -201,12 +205,30 @@ func (p profile) work(ctx context.Context, h *host, peer *peerSession, report fu
 			return
 		}
 		report(err == nil)
+		delay := 3 * time.Second
+		if err == nil {
+			pullFailures = 0
+		} else {
+			var transport *url.Error
+			if errors.As(err, &transport) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+				if pullFailures == 0 {
+					delay = 250 * time.Millisecond
+				} else if pullFailures == 1 {
+					delay = time.Second
+				}
+				pullFailures++
+			}
+		}
 		if err == nil && len(raw) > 0 {
 			err = p.process(ctx, h, peer, raw, float64(received.UnixMilli())/1000)
 		}
 		if err != nil {
 			fmt.Println("公网连接：", err)
-			time.Sleep(3 * time.Second)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
 		}
 	}
 }
@@ -257,6 +279,14 @@ func deviceInvitation(ctx context.Context, display func(url.URL), bind func(*pro
 
 // The same billing and transfer logic handles authenticated relay and direct requests.
 func (p profile) execute(ctx context.Context, h *host, peer *peerSession, req map[string]json.RawMessage) (object, error) {
+	if raw := req["chat"]; raw != nil && len(req) == 1 {
+		return h.canvasRPC(ctx, raw, func(action, phase string) error {
+			check, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			_, err := p.postContext(check, "commerce/meter", map[string]string{"Device": p.Device, "Action": action, "Phase": phase})
+			return err
+		}), nil
+	}
 	var result object
 	var command struct {
 		Value struct {

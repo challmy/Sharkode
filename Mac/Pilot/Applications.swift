@@ -148,6 +148,43 @@ struct Launch: Equatable, Hashable {
       let k = key(name)
       return names[k] ?? shorthand[k] ?? []
     }
+    // Expose only names with an unambiguous installed match in a spoken
+    // application slot. Quoted material, filenames and UI text are not slots.
+    func mentioned(in speech: String) -> [String] {
+      let words = Spoken.unquoted(speech)
+      var names = [String]()
+      var seen = Set<Launch>()
+      let slots = words.matches(of: #/(?:打开|启动|进入|切换到|转到|切到|换到|回到|返回|移到|放进|放入|粘进|写入|填入|贴进|插入|切换至|转至|发给|去|到|给|用|从|向|在|往|进|至|\b(?i:in|to|open|launch|into|using)\s+)\s*/#)
+      var positions = [words.startIndex] + slots.map({ $0.range.upperBound })
+      // A list is a set of application candidates only when the speaker
+      // explicitly asks for a distributed operation.
+      if ["分别", "各写", "各粘贴", "都写入", "各填", "每个都"].contains(where: words.contains) {
+        positions += words.matches(of: #/(?:和|以及|还有|、)\s*/#).map { $0.range.upperBound }
+      }
+      for start in positions.sorted() {
+        let rest = words[start...].prefix(80).prefix { c in
+          c.isLetter || c.isNumber || c == " " || c == "+" || c == "-" || c == "_"
+        }
+        guard rest.count >= 2 else { continue }
+        for i in rest.indices.dropFirst().reversed() {
+          let c = rest[i]
+          guard !c.isWhitespace else { continue }
+          let next = rest.index(after: i)
+          if next < words.endIndex {
+            let r = words[next]
+            if r == "." || r == "/" || (c.isASCII && r.isASCII && (r.isLetter || r.isNumber)) {
+              continue
+            }
+          }
+          let name = String(rest[...i])
+          guard let candidates = self.names[Launch.key(name)] else { continue }
+          if candidates.count == 1, let app = candidates.first, app.path != nil,
+            seen.insert(app).inserted { names.append(name) }
+          break
+        }
+      }
+      return names
+    }
     func openingMatches(_ name: String, allowPrefix: Bool = true) -> Set<Launch> {
       let full = matches(name)
       if !full.isEmpty { return full }
@@ -298,6 +335,32 @@ struct Launch: Equatable, Hashable {
 }
 
 enum Spoken {
+  static func reportsPriorAttempt(_ raw: String) -> Bool {
+    let text = unquoted(raw)
+    guard text.range(of: #"刚才|刚刚|之前|上次|刚让|刚叫"#, options:.regularExpression) != nil,
+      text.range(of: #"一直|反复|不停|没能|没成功|失败|报错|怎么回事|又停了|卡住"#, options:.regularExpression) != nil,
+      text.range(of: #"我让|我刚让|我刚叫|我叫|我说|我发现|你一直|它一直|他一直"#, options:.regularExpression) != nil
+    else { return false }
+    return text.range(of: #"现在请|现在帮我|再试|重新|再来一次|再帮我|接着做|继续执行"#, options:.regularExpression) == nil
+  }
+
+  // Quoted content has no authority. An incomplete quotation extends to EOF.
+  static func unquoted(_ raw: String) -> String {
+    var result = ""
+    var closing: Character?
+    let pairs: [Character: Character] = ["“":"”", "「":"」", "『":"』", "\"":"\"", "'":"'", "‘":"’", "《":"》", "`":"`"]
+    for c in raw {
+      if let terminator = closing {
+        if c == terminator { closing = nil }
+      } else if let match = pairs[c] {
+        closing = match
+        result.append("•")
+      } else {
+        result.append(c)
+      }
+    }
+    return result
+  }
   static func strip(_ text: String, _ prefixes: [String]) -> String {
     var s = Command.trim(text)
     while let p = prefixes.first(where: s.hasPrefix) {

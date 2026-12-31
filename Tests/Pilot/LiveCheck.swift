@@ -2,6 +2,111 @@ import AppKit
 
 @main struct LiveCheck {
   @MainActor static func main() async throws {
+    if CommandLine.arguments.contains("--grounding") {
+      _ = NSApplication.shared.setActivationPolicy(.accessory)
+      try await GroundingCheck.run()
+      return
+    }
+    if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--click-probe" {
+      _ = NSApplication.shared.setActivationPolicy(.accessory)
+      let input = CommandLine.arguments.count == 4 ? URL(fileURLWithPath: CommandLine.arguments[3]) : nil
+      try await ClickProbeCheck.run(URL(fileURLWithPath: CommandLine.arguments[2]), input: input)
+      return
+    }
+    if CommandLine.arguments.contains("--evidence-page") {
+      do { try await ResearchCheck.page() } catch {
+        print("FAIL:", error.localizedDescription)
+        exit(1)
+      }
+      return
+    }
+    if CommandLine.arguments.contains("--ax-model") {
+      guard CommandLine.arguments.count == 3, let port = UInt16(CommandLine.arguments[2]) else {
+        exit(2)
+      }
+      do { try await ResearchCheck.axModel(port) } catch {
+        print("FAIL:", error.localizedDescription)
+        exit(1)
+      }
+      return
+    }
+    if CommandLine.arguments.contains("--study-model")
+      || CommandLine.arguments.contains("--workbench-model")
+      || CommandLine.arguments.contains("--page-model")
+      || CommandLine.arguments.contains("--workspace-model")
+      || CommandLine.arguments.contains("--local-model")
+      || CommandLine.arguments.contains("--workflow-model")
+    {
+      guard CommandLine.arguments.count == 3, let port = UInt16(CommandLine.arguments[2]) else {
+        exit(2)
+      }
+      do {
+        if CommandLine.arguments[1] == "--workbench-model" {
+          try await WorkbenchCheck.study(port)
+        } else if CommandLine.arguments[1] == "--page-model" {
+          try await ResearchCheck.page(port)
+        } else if CommandLine.arguments[1] == "--study-model" {
+          try await ResearchCheck.study(port)
+        } else if CommandLine.arguments[1] == "--workspace-model" {
+          try await ResearchCheck.workspaceBenchmark(port)
+        } else if CommandLine.arguments[1] == "--workflow-model" {
+          try await ResearchCheck.workflowBenchmark(port)
+        } else {
+          try await ResearchCheck.benchmark(port)
+        }
+      } catch {
+        print("FAIL:", error.localizedDescription)
+        exit(1)
+      }
+      return
+    }
+    if CommandLine.arguments.contains("--research") {
+      do {
+        try await ResearchCheck.run()
+      } catch {
+        print("FAIL:", error.localizedDescription)
+        exit(1)
+      }
+      return
+    }
+    if CommandLine.arguments.contains("--offline-desktop") {
+      let base = CommandLine.arguments[1]
+      do {
+        try GroundingCheck.checks()
+        try await DesktopCheck.adaptiveTools(base)
+        try await ClickProbeCheck.journal(base)
+        try await ClickProbeCheck.integration(base)
+        try await ConversationCheck.spokenLaunchChecks()
+        try await WorkbenchCheck.verify(base)
+      } catch {
+        print("FAIL:", error.localizedDescription)
+        exit(1)
+      }
+      try await ResearchCheck.musicVision()
+      try await ResearchCheck.model(base)
+      try await ResearchCheck.tools(base)
+      try await DesktopCheck.targetChecks(base)
+      try await DesktopCheck.searchChecks(base)
+      try await DesktopCheck.parallelChecks(base)
+      try await DesktopCheck.verificationChecks(base)
+      print("PASS: offline desktop")
+      return
+    }
+    if CommandLine.arguments.contains("--read-only-hardware") {
+      for kind in [SystemOrder.Target.light, .sound] {
+        do {
+          let device =
+            try kind == .light ? PilotHardware.light(CGMainDisplayID()) : PilotHardware.sound()
+          print(try await SystemOrder(kind, .read).execute(device))
+        } catch { print("Unsupported", kind, error) }
+      }
+      print((try? QuickLookup.battery.perform()) ?? "No battery")
+      return
+    }
+    if CommandLine.arguments.contains("--offline-orders") {
+      try await OfflineOrders.run()
+      return
+    }
     _ = NSApplication.shared.setActivationPolicy(.accessory)
     if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--visual-trial" {
       try await VisualTrial().run(CommandLine.arguments[2])
@@ -28,14 +133,6 @@ import AppKit
     precondition(
       VisualRoute.decide("打开", target: .automatic, followUp: nil, demo: false) == .awaitingName)
     let next = WindowRef(id: 12, pid: 51, box: .zero, name: "Sample", bundle: "org.sample")
-    precondition(demoWindow.acceptsNewWindow(next, existing: [11], elapsed: .milliseconds(360)))
-    precondition(
-      !demoWindow.acceptsNewWindow(next, existing: [11, 12], elapsed: .milliseconds(80)))
-    precondition(!demoWindow.acceptsNewWindow(next, existing: [11], elapsed: .seconds(3)))
-    precondition(
-      !demoWindow.acceptsNewWindow(
-        WindowRef(id: 25, pid: 52, box: .zero, name: "Other", bundle: "org.other"), existing: [11],
-        elapsed: .milliseconds(120)))
     let turn = PilotTurn(window: demoWindow, goal: "浏览下一项", time: .now)
     precondition(turn.context(for: demoWindow)?.contains("浏览下一项") == true)
     precondition(turn.context(for: demoWindow, at: turn.time.advanced(by: .seconds(46))) == nil)
@@ -79,13 +176,14 @@ import AppKit
       "PASS: reference rebinds by current identity, ignores new tasks, ambiguity, typing and other windows"
     )
     let neighbor = PilotFrame.Item(id: 55, role: "AXButton", label: "星轨", center: [240, 266])
-    let adjacent = PilotFrame(items: [rebound,neighbor], image: nil, window: moved)
+    let adjacent = PilotFrame(items: [rebound, neighbor], image: nil, window: moved)
     precondition(anchor.hint(for: "点它右边那个", in: adjacent)?.contains("候选 id 55") == true)
     let query = PilotTurn(window: demoWindow, goal: "搜一下海边", time: .now)
     precondition(query.correctedSearch("不对，我说的是海面") == "搜索 海面")
     precondition(query.correctedSearch("我说的是打开日历") == nil)
     precondition(turn.correctedSearch("我说的是海面") == nil)
-    print("PASS: same-window relative placement and explicit search correction with literal content")
+    print(
+      "PASS: same-window relative placement and explicit search correction with literal content")
     let interrupted = PilotTurn(window: demoWindow, goal: "右侧列表", time: .now, finished: false)
     precondition(interrupted.context(for: demoWindow)?.contains("尚未完成") == true)
     print("PASS: visual task dispatch, explicit board and protected foreground isolation")

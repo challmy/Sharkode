@@ -73,8 +73,9 @@ private enum PreviewMessage: Codable {
 }
 
 private extension Gesture {
-    var isPreviewInput: Bool {
+    func isPreviewInput(localPointer: Bool) -> Bool {
         switch self {
+        case .padWheel, .padDouble, .secondaryClick: return localPointer
         case .padRelative, .pointerMove, .click, .scrollPixels: return true
         default: return false
         }
@@ -135,14 +136,16 @@ final class PreviewPublisher {
 
     func stop() { task?.cancel(); wire?.close(); wire = nil; task = nil }
 
-    func start(window: String, quality:RemoteQuality = .auto, session: UUID, pairing: Pairing, account: CloudAccount,
+    func start(window: String, localPointer:Bool = false, quality:RemoteQuality = .auto, session: UUID, pairing: Pairing, account: CloudAccount,
                handle: @escaping @MainActor (Request) async -> Reply) throws {
         stop()
         let channel = try PreviewWire(account: account, pairing: pairing, session: session, host: true)
         wire = channel
         task = Task {
             let stream = PublisherSession(channel: channel, window: window, handle: handle)
-            await PeerCapture.$quality.withValue(quality) { await stream.run() }
+            await PeerCapture.$localPointer.withValue(localPointer) {
+                await PeerCapture.$quality.withValue(quality) { await stream.run() }
+            }
         }
     }
 
@@ -175,7 +178,7 @@ final class PreviewPublisher {
                 case .seen(let time):
                     if time.isFinite { lastSeen = max(lastSeen, time) }
                 case .input(let action):
-                    guard action.gesture.isPreviewInput, frameIDs[action.frame] != nil else {
+                    guard action.gesture.isPreviewInput(localPointer:PeerCapture.localPointer), frameIDs[action.frame] != nil else {
                         try await channel.send(.receipt(action.id, "请在新画面上操作。")); continue
                     }
                     let reply = await handle(.control(action))
@@ -339,11 +342,12 @@ final class PreviewViewer {
     private var lastMedia = ContinuousClock.now
     private var mediaExpired = false
     private var relativeInput = false
+    private var localPointer = false
     private var displayedIDs = Set<UUID>()
     private var recentIDs: [UUID] = []
 
     static func input(_ action: DesktopAction, device: UUID?) async throws -> Bool {
-        guard action.gesture.isPreviewInput, let device, let viewer = viewers[device], viewer.displayedIDs.contains(action.frame) else { return false }
+        guard let device, let viewer = viewers[device], action.gesture.isPreviewInput(localPointer:viewer.localPointer), viewer.displayedIDs.contains(action.frame) else { return false }
         if case .padRelative = action.gesture, !viewer.relativeInput { return false }
         if (action.gesture.isPointerMotion || action.gesture.isContinuousDelta), viewer.pendingMoves.count < viewer.motionWindow.limit {
             viewer.pendingMoves[action.id]=ProcessInfo.processInfo.systemUptime
@@ -416,6 +420,7 @@ final class PreviewViewer {
                     if let expectedInstance, state.instance != expectedInstance {
                         throw URLError(.networkConnectionLost)
                     }
+                    localPointer = last.pointer != nil
                     relativeInput = state.hostPlatform != "windows" || state.relayRelativePad == true
                     let frames = (state.motionFrames ?? []) + [last]
                     for frame in frames {

@@ -5,12 +5,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	bolt "go.etcd.io/bbolt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -278,4 +280,165 @@ func TestRegisterAndAuthorizeComputer(t *testing.T) {
 	check(fresh, id, "active", 200)
 	g.grants[sha256.Sum256([]byte(pair["poll"]))].Expires = time.Now().Add(-time.Second)
 	post("enroll/claim", a, body, 410)
+}
+
+func TestOfflineHostFast504(t *testing.T) {
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	g := &gateway{
+		dir:      t.TempDir(),
+		signing:  random(32),
+		lanes:    map[string]*lane{},
+		attempts: map[string][]time.Time{},
+		polls:    make(chan struct{}, 16),
+		requests: make(chan struct{}, 16),
+		auth:     make(chan struct{}, 2),
+		clock:    getNow,
+	}
+	salt := random(16)
+	cred, _ := json.Marshal(credential{Salt: salt, Hash: derive("test password", salt)})
+	if err := os.WriteFile(filepath.Join(g.dir, "user-alpha"), cred, 0600); err != nil {
+		t.Fatal(err)
+	}
+	handler := g.handler()
+	loginBody, _ := json.Marshal(map[string]string{"username": "alpha", "password": "test password"})
+	loginReq := httptest.NewRequest("POST", "/v1/login", bytes.NewReader(loginBody))
+	loginRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != 200 {
+		t.Fatalf("login failed: %d", loginRec.Code)
+	}
+	var loginResp map[string]string
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginResp); err != nil {
+		t.Fatal(err)
+	}
+	token := loginResp["token"]
+	deviceID := "11111111-1111-4111-8111-111111111111"
+
+	callWithTimeout := func(reqID string, wait time.Duration) (int, time.Duration) {
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		raw, _ := json.Marshal(envelope{ID: reqID, Data: "opaque"})
+		req := httptest.NewRequest("POST", "/v1/devices/"+deviceID+"/call", bytes.NewReader(raw)).WithContext(ctx)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		start := time.Now()
+		handler.ServeHTTP(rec, req)
+		return rec.Code, time.Since(start)
+	}
+
+	// 1. Cold start (host never seen): must wait rather than fast-failing.
+	code, elapsed := callWithTimeout("22222222-2222-4222-8222-222222222221", 120*time.Millisecond)
+	if code != 504 {
+		t.Fatalf("cold start expected 504 on caller deadline, got %d", code)
+	}
+	if elapsed < 80*time.Millisecond {
+		t.Fatalf("cold start fast-failed unexpectedly in %v", elapsed)
+	}
+
+	// 2. Host comes online via /pull, then exits cleanly.
+	pullCtx, pullCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	pullReq := httptest.NewRequest("POST", "/v1/devices/"+deviceID+"/pull", nil).WithContext(pullCtx)
+	pullReq.Header.Set("Authorization", "Bearer "+token)
+	pullRec := httptest.NewRecorder()
+	handler.ServeHTTP(pullRec, pullReq)
+	pullCancel()
+	if pullRec.Code != 204 {
+		t.Fatalf("idle pull expected 204, got %d", pullRec.Code)
+	}
+
+	// 3. Within the 18s grace window, /call still waits.
+	advance(10 * time.Second)
+	code, elapsed = callWithTimeout("22222222-2222-4222-8222-222222222222", 100*time.Millisecond)
+	if code != 504 || elapsed < 60*time.Millisecond {
+		t.Fatalf("within grace window expected normal wait 504, got code=%d elapsed=%v", code, elapsed)
+	}
+
+	// 4. Past 18s with 0 active pulls: /call fast-fails immediately with 504.
+	advance(10 * time.Second)
+	code, elapsed = callWithTimeout("22222222-2222-4222-8222-222222222223", 2*time.Second)
+	if code != 504 {
+		t.Fatalf("offline host expected fast 504, got %d", code)
+	}
+	if elapsed >= 250*time.Millisecond {
+		t.Fatalf("offline host did not fast-fail: elapsed=%v", elapsed)
+	}
+
+	// 5. Host reconnects with an active /pull: /call succeeds immediately.
+	activePullCtx, activePullCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer activePullCancel()
+	pullStarted := make(chan struct{})
+	pullDone := make(chan int, 1)
+	go func() {
+		req := httptest.NewRequest("POST", "/v1/devices/"+deviceID+"/pull", nil).WithContext(activePullCtx)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		close(pullStarted)
+		handler.ServeHTTP(rec, req)
+		pullDone <- rec.Code
+	}()
+	<-pullStarted
+	deadline := time.Now().Add(time.Second)
+	for g.isHostConfirmedOffline("alpha/"+deviceID) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if g.isHostConfirmedOffline("alpha/" + deviceID) {
+		t.Fatal("host remained marked offline while /pull is active")
+	}
+
+	reqID := "22222222-2222-4222-8222-222222222224"
+	callDone := make(chan int, 1)
+	go func() {
+		c, _ := callWithTimeout(reqID, 2*time.Second)
+		callDone <- c
+	}()
+	if got := <-pullDone; got != 200 {
+		t.Fatalf("reconnected pull expected 200, got %d", got)
+	}
+	replyRaw, _ := json.Marshal(envelope{ID: reqID, Data: "reply-ok"})
+	replyReq := httptest.NewRequest("POST", "/v1/devices/"+deviceID+"/reply", bytes.NewReader(replyRaw))
+	replyReq.Header.Set("Authorization", "Bearer "+token)
+	replyRec := httptest.NewRecorder()
+	handler.ServeHTTP(replyRec, replyReq)
+	if replyRec.Code != 204 {
+		t.Fatalf("reply expected 204, got %d", replyRec.Code)
+	}
+	if got := <-callDone; got != 200 {
+		t.Fatalf("call after host reconnect expected 200, got %d", got)
+	}
+
+	// 6. Stale offline entries older than hostPullHistoryTTL are pruned once map reaches threshold.
+	g.mu.Lock()
+	staleAt := getNow().Add(-(hostPullHistoryTTL + time.Minute))
+	for i := 0; i < hostPullHistoryPruneAt; i++ {
+		g.hostLastPullAt[fmt.Sprintf("stale/%d", i)] = staleAt
+	}
+	g.mu.Unlock()
+	g.beginHostPull("alpha/prune-trigger")
+	g.endHostPull("alpha/prune-trigger")
+	g.mu.Lock()
+	remaining := len(g.hostLastPullAt)
+	g.mu.Unlock()
+	if remaining >= hostPullHistoryPruneAt {
+		t.Fatalf("expected stale pull history to be pruned, remaining=%d", remaining)
+	}
+}
+
+func TestExpiredPullHistoryDoesNotRejectFirstCall(t *testing.T) {
+	now := time.Now()
+	g := gateway{clock: func() time.Time { return now }, hostLastPullAt: map[string]time.Time{"expired": now.Add(-hostPullHistoryTTL - time.Second)}}
+	if g.isHostConfirmedOffline("expired") || len(g.hostLastPullAt) != 0 {
+		t.Fatal("expired history must be forgotten even below the pruning threshold")
+	}
 }

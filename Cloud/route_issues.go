@@ -4,8 +4,9 @@ import "time"
 
 // One row per computer and reason. Only expose these snapshots in the owner view.
 type routeIssue struct {
-	key string
-	row relayRow
+	key, viewer string
+	occurred    time.Time
+	row         relayRow
 }
 
 func (m *liveRoutes) issue(user, device, reason string, relay bool) {
@@ -45,7 +46,26 @@ func (m *liveRoutes) issue(user, device, reason string, relay bool) {
 	if len(*list) >= 500 {
 		*list = (*list)[1:]
 	}
-	*list = append(*list, routeIssue{key, row})
+	*list = append(*list, routeIssue{key: key, viewer: k, occurred: now, row: row})
+}
+
+// Record the first direct picture following each incident. Lease renewals
+// and ICE state changes do not establish that the viewer received video.
+func (m *liveRoutes) directPicture(user, device string, at time.Time) {
+	if user == "" || device == "" {
+		return
+	}
+	m.Lock()
+	defer m.Unlock()
+	viewer := user + "/" + device
+	for _, list := range [][]routeIssue{m.blocked, m.failed} {
+		for i := len(list) - 1; i >= 0; i-- {
+			item := &list[i]
+			if item.viewer == viewer && item.row.RecoveredAt == 0 && !at.Before(item.occurred) && at.Sub(item.occurred) < time.Hour {
+				item.row.RecoveredAt = at.Unix()
+			}
+		}
+	}
 }
 func issueRows(items *[]routeIssue, now time.Time) ([]relayRow, int) {
 	rows := []relayRow{}

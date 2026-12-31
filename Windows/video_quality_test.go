@@ -7,6 +7,25 @@ import (
 	"testing"
 )
 
+func TestLocalPointerNegotiation(t *testing.T) {
+	for _, raw := range []string{`{"mediaWindow":"desktop"}`, `{"mediaWindow":"desktop","localPointer":true}`} {
+		var m mediaRequest
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			t.Fatal(err)
+		}
+		for _, weak := range []bool{false, true} {
+			ctx := m.captureContext(context.Background(), weak)
+			if (ctx.Value(localPointerKey{}) == true) != strings.Contains(raw, "true") {
+				t.Fatal(raw, weak)
+			}
+		}
+	}
+	sc := screenContext{width: 1921, height: 1081, left: -1920, top: -400}
+	if x, y := relativePoint(sc, 0.5, 0.25); x != -960 || y != -130 {
+		t.Fatal(x, y)
+	}
+}
+
 func TestVideoQualityProfiles(t *testing.T) {
 	for _, tc := range []struct {
 		request string

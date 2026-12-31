@@ -191,7 +191,7 @@ func (t *XORMappedAddrTransaction) Get( //nolint:cyclop
 	initialRTO := getXORMappedAddrInitialRTO
 	fast := t.ShortRetry && timeout <= 2100*time.Millisecond
 	if fast {
-		// First-party only. Send at 0/150/450/1050 ms and 1650 on full retry.
+		// First-party only. Send at 0/150/450/900 ms and 1500 on full retry.
 		initialRTO = 150 * time.Millisecond
 	}
 	for attempt := 0; ; attempt++ {
@@ -214,7 +214,10 @@ func (t *XORMappedAddrTransaction) Get( //nolint:cyclop
 			return nil, err
 		}
 		wait := initialRTO << attempt
-		if fast && wait > 600*time.Millisecond {
+		// Reserve 300ms for the fourth reply within the mobile 1.2s budget.
+		if fast && attempt == 2 {
+			wait = 450 * time.Millisecond
+		} else if fast && wait > 600*time.Millisecond {
 			wait = 600 * time.Millisecond
 		}
 		if attempt == getXORMappedAddrMaxRequests-1 {

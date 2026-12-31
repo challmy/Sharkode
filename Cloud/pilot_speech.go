@@ -29,6 +29,7 @@ func runPilotSpeech() error {
 func (g *gateway) pilotHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/pilot/speech/live", g.pilotSpeech)
+	mux.HandleFunc("GET /internal/voice-summary", g.speechSummary)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	return mux
 }

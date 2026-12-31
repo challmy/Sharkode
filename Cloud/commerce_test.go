@@ -160,3 +160,33 @@ func TestFeaturePolicyIndependentOfQuota(t *testing.T) {
 		}
 	}
 }
+
+// Core and Canvas intentionally share one account-level allowance across computers.
+func TestCoreCanvasSharedSendAllowance(t *testing.T) {
+	b, err := openBusiness(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.db.Close()
+	if err = b.db.Update(func(tx *bolt.Tx) error {
+		return save(tx, "settings", "policy", policy{Enforced: true, Free: limits{1, -1, 3}, Member: unlimitedPro()})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, first := range []string{"Core", "Canvas"} {
+		user := "shared-" + first
+		for _, op := range []string{"reserve", "release"} {
+			if err = b.measure(user, "desktop", "failed", op); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, op := range []string{"reserve", "reserve", "commit", "commit"} {
+			if err = b.measure(user, "desktop", first, op); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = b.measure(user, "other-desktop", "next", "reserve"); !errors.Is(err, errLimit) {
+			t.Fatal(first, err)
+		}
+	}
+}

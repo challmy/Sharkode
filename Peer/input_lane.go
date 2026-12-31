@@ -102,7 +102,7 @@ func (l *inputLane) send(b json.RawMessage) (any, error) {
 		Phase string `json:"_0"`
 	}
 	_ = json.Unmarshal(action.Gesture["padRelative"], &rel)
-	continuous := action.Gesture["scrollPixels"] != nil || action.Gesture["padWheel"] != nil || rel.Phase == "wheel" || rel.Phase == "dragMove"
+	continuous := action.Gesture["scrollPixels"] != nil || action.Gesture["padWheel"] != nil || rel.Phase == "wheel" || rel.Phase == "dragMove" || rel.Phase == "dragMoveTo"
 	for continuous && len(l.pending) >= l.limit() {
 		prior, reason, err := l.confirm()
 		if err != nil {

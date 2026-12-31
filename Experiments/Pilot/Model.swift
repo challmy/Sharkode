@@ -3,7 +3,13 @@ import OSLog
 
 struct LabError: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let outputLimit: Bool
+    let interruptedTransport: Bool
+    init(_ message: String, interruptedTransport: Bool = false, outputLimit: Bool = false) {
+        self.outputLimit = outputLimit
+        self.message = message
+        self.interruptedTransport = interruptedTransport
+    }
     var errorDescription: String? { message }
 }
 
@@ -23,6 +29,12 @@ struct Service {
     // writing and user-specified reasoning presets retain their defaults.
     enum NavigationMode: String { case standard, low, direct }
     private(set) var navigationMode = NavigationMode.standard
+    private var drawing = false
+    func drawingRequest() -> Self {
+        var fast = navigationRequest()
+        fast.drawing = true
+        return fast
+    }
     func navigationRequest() -> Self {
         var request = self
         if wire == .chat, url.host?.lowercased() == "api.siliconflow.cn",
@@ -95,6 +107,9 @@ struct Service {
             return "data:"+mime+";base64," + data.base64EncodedString()
         }
         var body: [String: Any] = ["model":model, "stream":stream]
+        if drawing {
+            body[wire == .chat ? "max_tokens" : "max_output_tokens"] = 2048
+        }
         switch navigationMode {
         case .standard: break
         case .direct: body["enable_thinking"] = false
@@ -136,6 +151,9 @@ enum PilotTiming {
     static func record(_ phase: StaticString, since start: ContinuousClock.Instant) {
         let d = start.duration(to: .now).components
         let ms = d.seconds * 1000 + d.attoseconds / 1_000_000_000_000_000
+        #if PILOT_HOST
+        PilotJournal.current?.event("计时", "\(phase) \(ms) ms")
+        #endif
         log.info("\(String(describing: phase), privacy: .public) ms=\(ms, privacy: .public)")
     }
 }
@@ -159,7 +177,27 @@ enum ModelAPI {
     static func plan(_ service: Service, prompt: String, png: Data? = nil,
                      until limit: ContinuousClock.Instant,
                      delta: @escaping @Sendable (String) throws -> Void = { _ in }) async throws -> String {
-        let timeout = LabError("模型响应太慢，已停止等待。可换用低延迟视觉模型。")
+        #if PILOT_HOST
+        if let journal = PilotJournal.current {
+            return try await PilotJournal.$request.withValue(String(UUID().uuidString.prefix(8))) {
+                journal.event("模型请求", "\(service.model) · \(service.navigationMode) · \(png == nil ? "文本" : "看图")", image: png)
+                do {
+                    let result = try await timedPlan(service, prompt: prompt, png: png, until: limit, delta: delta)
+                    journal.reply(result)
+                    return result
+                } catch {
+                    journal.event("模型请求中止", (error as? LabError)?.message ?? String(describing: type(of: error)))
+                    throw error
+                }
+            }
+        }
+        #endif
+        return try await timedPlan(service, prompt: prompt, png: png, until: limit, delta: delta)
+    }
+    private static func timedPlan(_ service: Service, prompt: String, png: Data?,
+                     until limit: ContinuousClock.Instant,
+                     delta: @escaping @Sendable (String) throws -> Void) async throws -> String {
+        let timeout = LabError("模型响应太慢，已停止等待。可换用低延迟视觉模型。", interruptedTransport: true)
         let started = ContinuousClock.now
         guard started < limit else { throw timeout }
         defer { PilotTiming.record("plan", since: started) }
@@ -204,7 +242,7 @@ enum ModelAPI {
                 var reported = false
                 var emitted = false
                 for try await byte in bytes {
-                    guard data.count < 2_000_000 else { throw LabError("响应过大，已停止。") }
+                    guard data.count < 2_000_000 else { throw LabError("响应过大，已停止。", outputLimit: true) }
                     data.append(byte)
                     guard byte == 10 else { continue }
                     try Task.checkCancellation()
@@ -215,7 +253,7 @@ enum ModelAPI {
                     if String(decoding: body, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "[DONE]" { break }
                     if body.isEmpty || body.elementsEqual([13]) { continue }
                     guard let event = try? JSONSerialization.jsonObject(with: Data(body)) as? Object else {
-                        throw LabError("流式数据不完整，已停止接收。")
+                        throw LabError("流式数据不完整，已停止接收。", interruptedTransport: true)
                     }
                     do {
                         let kind = event["type"] as? String ?? ""
@@ -230,7 +268,7 @@ enum ModelAPI {
                         }
                         let choice = (event["choices"] as? [Object])?.first
                         if let reason = choice?["finish_reason"] as? String, reason != "stop" {
-                            throw LabError("模型输出被截断或要求其他工具，已停止。")
+                            throw LabError("模型输出被截断或要求其他工具，已停止。", outputLimit: reason == "length")
                         }
                         let chunk = kind == "response.output_text.delta" ? event["delta"] as? String
                             : (choice?["delta"] as? Object)?["content"] as? String
@@ -258,9 +296,9 @@ enum ModelAPI {
             let seconds = started.duration(to: .now).components.seconds
             if let e = error as? URLError {
                 switch e.code {
-                case .timedOut: throw LabError("等待模型超时（\(seconds) 秒），请核对当前窗口。")
+                case .timedOut: throw LabError("等待模型超时（\(seconds) 秒），请核对当前窗口。", interruptedTransport: true)
                 case .networkConnectionLost, .badServerResponse, .cannotParseResponse:
-                    throw LabError("模型连接中断（\(seconds) 秒），请核对当前窗口。可在模型配置中测试非流式响应。")
+                    throw LabError("模型连接中断（\(seconds) 秒），请核对当前窗口。可在模型配置中测试非流式响应。", interruptedTransport: true)
                 default: throw LabError("模型连接失败（\(e.errorCode)），请检查接口和网络。")
                 }
             }
@@ -306,7 +344,7 @@ enum ModelAPI {
             let obj = try object(text)
             guard !["failed","incomplete","cancelled"].contains(obj["status"] as? String ?? "") else {throw LabError("模型未完成回答。")}
             if let reason=(obj["choices"] as? [Object])?.first?["finish_reason"] as? String,reason != "stop" {
-                throw LabError("回答未完整结束，请重试。")
+                throw LabError("回答未完整结束，请重试。", outputLimit: true)
             }
             result = output(obj)
         } else {
@@ -336,7 +374,7 @@ enum ModelAPI {
                     result += output(obj)
                 }
             }
-            guard finished else {throw LabError("流式回答未完成，已停止。")}
+            guard finished else {throw LabError("流式回答未完成，已停止。", interruptedTransport: true)}
         }
         let answer=result.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !answer.isEmpty else {throw LabError("接口已响应，但没有返回可用文字。")}

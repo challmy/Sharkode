@@ -1,19 +1,110 @@
 const panel = document.querySelector("main");
+const canvasConsent=document.getElementById("canvas-consent");
+if(canvasConsent){
+ canvasConsent.addEventListener("cancel",event=>{
+  event.preventDefault();
+  canvasConsent.querySelector('button[value="deny"]').click();
+ });
+ canvasConsent.showModal();
+}
 // Preserve the selected group after settings forms redirect or the host refreshes.
 const tabs = document.querySelectorAll('.segments input[name="tab"]');
 for (const tab of tabs) {
   if (tab.value === location.hash.slice(1)) tab.checked = true;
   tab.addEventListener("change", () => {
-    if (tab.checked) history.replaceState(null, "", "#" + tab.value);
+    if (tab.checked) { history.replaceState(null, "", "#" + tab.value); window.scrollTo(0,0); }
   });
 }
+// Update only the active settings group. Keep drafts (especially API keys) in
+// the current DOM, never in history, session storage or a query string.
+let saving=false, generation=0;
+const preferences=document.querySelector(".preferences");
+preferences?.classList.add("enhanced");
+preferences?.addEventListener("change",event=>{
+  const select=event.target;
+  if(select.closest(".pilot-config")){const out=select.form?.querySelector("output");if(out)out.textContent="";}
+  if(select.name==="protocol"){
+    const f=select.form.elements;
+    const preset={qwen:["wss://dashscope.aliyuncs.com/api-ws/v1/realtime","qwen3.8-omni-flash-realtime"],openai:["wss://api.openai.com/v1/realtime","gpt-realtime"],gemini:["wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent","gemini-live-1"]}[select.value];
+    f.apiKey.value="";
+    f.endpoint.value=preset?.[0]||"";f.model.value=preset?.[1]||"";
+    return;
+  }
+  if(!select.matches("select[name=mode],select[name=shortcut],select[name=language]"))return;
+  const submit=select.form.querySelector("button[name=action]");
+  if(!submit.disabled)select.form.requestSubmit(submit);
+});
+preferences?.addEventListener("submit",async e=>{
+  const form=e.target, section=form.closest("section"), button=e.submitter;
+  if(!section || section.classList.contains("account"))return;
+  const data=new URLSearchParams(new FormData(form));
+  if(button?.name)data.set(button.name,button.value);
+  const action=data.get("action");
+  if(action==="language")return;
+  e.preventDefault();
+  if(saving)return;
+  saving=true;generation++;
+  form.querySelector(".setting-error")?.remove();
+  if(button)button.disabled=true;
+  try{
+    const response=await fetch(location.pathname,{method:"POST",body:data,cache:"no-store"});
+    if(!response.ok){
+      const reason=await response.text();
+      throw new Error(reason.trim()||"设置未保存，请重试。");
+    }
+    if(response.status===204){
+      if(button?.value==="testLive")form.querySelector("output").textContent="实时会话已连通，未传音视频，未保存。";
+      return;
+    }
+    const template=document.createElement("template");
+    template.innerHTML=await response.text();
+    const root=template.content.querySelector("main");
+    const fresh=root?.querySelector(".preferences > section."+section.className);
+    if(!fresh||root.dataset.bound!==panel.dataset.bound){location.reload();return;}
+    const oldY=scrollY;
+    const anchor=button?.offsetHeight?button.getBoundingClientRect().top:null;
+    const oldVPN=section.querySelector("#vpn");
+    if(oldVPN && fresh.querySelector("#vpn"))fresh.querySelector("#vpn").replaceWith(oldVPN);
+    const draft=section.querySelector(".pilot-config"), config=fresh.querySelector(".pilot-config");
+    if(draft && config){
+      if(action!=="pilot")config.replaceWith(draft);
+      else config.open=draft.open;
+    }
+    if(action==="animation"){
+      document.querySelector(".sea")?.remove();
+      const sea=template.content.querySelector(".sea");
+      if(sea)document.body.prepend(sea);
+    }
+    section.replaceChildren(...fresh.childNodes);
+    panel.dataset.revision=root.dataset.revision;
+    const target=button && Array.from(section.querySelectorAll("button")).find(b=>b.name===button.name && b.value===button.value);
+    if(section.offsetHeight){
+      target?.focus({preventScroll:true});
+      if(target && anchor!=null)window.scrollBy(0,target.getBoundingClientRect().top-anchor);
+      else window.scrollTo(0,oldY);
+    }
+  }catch(error){
+    const message=document.createElement("div");
+    message.className="setting-error";message.setAttribute("role","alert");
+    message.textContent=error.message||"设置未保存，请重试。";
+    form.append(message);message.scrollIntoView({block:"nearest"});
+  }finally{
+    if(button)button.disabled=false;
+    generation++;saving=false;
+  }
+});
+
 let nextCheck=0;
 async function syncPanel() {
   try {
+    const start=generation;
     const res = await fetch(location.pathname + "/revision", {cache:"no-store"});
     if (!res.ok) return;
     const state = await res.json();
+    if(saving || generation!==start)return;
     if(document.querySelector("#release-notice button:disabled"))return;
+    const outcome=document.getElementById("pilot-last");
+    if(outcome && outcome.textContent!==state.pilotLast)outcome.textContent=state.pilotLast||"";
     const privacy = document.querySelector("#privacy-keys");
     const privacyChanged = privacy && state.privacy && (
       privacy.dataset.active !== String(state.privacy.Active) ||
@@ -93,7 +184,7 @@ function offerUpdate(n,notes="",required=false){
 }
 async function releaseCheck(){
  try{
-  if(document.hidden)return;
+  if(document.hidden||canvasConsent?.open)return;
   const r=await fetch(location.pathname+"/update-notice",{cache:"no-store"});
   if(r.status!==200&&r.status!==204)return;
   const notice=r.status===200?await r.json():null;

@@ -8,10 +8,11 @@ struct SharkWater: View {
     var nativeGrid = false
     var notice = ""
     @Environment(\.accessibilityReduceMotion) private var reduce
+    @Environment(\.colorScheme) private var scheme
     @State private var painted = false
     var body: some View {
         ZStack {
-            Ocean(active: active, motion: !reduce, fishOnly: fishOnly, nativeGrid:nativeGrid, notice:notice, painted: { painted = $0 })
+            Ocean(dark: (nativeGrid || fishOnly) && scheme == .dark, active: active, motion: !reduce, fishOnly: fishOnly, nativeGrid:nativeGrid, notice:notice, painted: { painted = $0 })
                 .mask {
                     if swimIn && !reduce {
                         GeometryReader { geo in
@@ -35,6 +36,7 @@ struct SharkWater: View {
 }
 
 @MainActor private struct Ocean {
+    let dark: Bool
     let active: Bool
     let motion: Bool
     let fishOnly: Bool
@@ -78,9 +80,9 @@ struct SharkWater: View {
             last = nil
             if let html = Self.html { view.loadHTMLString(html, baseURL: nil) }
         }
-        func update(_ view: WKWebView, _ active: Bool, _ motion: Bool, _ notice: String) {
+        func update(_ view: WKWebView, _ active: Bool, _ motion: Bool, _ notice: String, _ dark: Bool) {
             let encoded = (try? JSONEncoder().encode(notice)).flatMap {String(data:$0, encoding:.utf8)} ?? "\"\""
-            desired = "window.oceanState(\(active),\(motion),\(encoded))"
+            desired = "window.oceanState(\(active),\(motion),\(encoded),\(dark))"
             apply(view)
         }
         private func apply(_ view: WKWebView) {
@@ -106,11 +108,11 @@ struct SharkWater: View {
 #if os(iOS)
 extension Ocean: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView { context.coordinator.make(fishOnly:fishOnly,nativeGrid:nativeGrid) }
-    func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.update(view, active, motion, notice) }
+    func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.update(view, active, motion, notice, dark) }
 }
 #else
 extension Ocean: NSViewRepresentable {
     func makeNSView(context: Context) -> WKWebView { context.coordinator.make(fishOnly:fishOnly) }
-    func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.update(view, active, motion, notice) }
+    func updateNSView(_ view: WKWebView, context: Context) { context.coordinator.update(view, active, motion, notice, dark) }
 }
 #endif

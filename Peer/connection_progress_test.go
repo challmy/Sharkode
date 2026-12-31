@@ -34,3 +34,36 @@ func TestConnectionKinds(t *testing.T) {
 		}
 	}
 }
+
+func TestConnectionProgressMarksOnlySelectedManualUDP(t *testing.T) {
+	r := &routeNet{preference: "native"}
+	r.recordDirectEndpoint(netip.MustParseAddrPort("203.0.113.10:52918"))
+	for _, tc := range []struct {
+		name, chosen, protocol string
+		state                  w.StatsICECandidatePairState
+		port                   int32
+		kind                   w.ICECandidateType
+		want                   string
+	}{
+		{"selected", "pair", "udp", w.StatsICECandidatePairStateSucceeded, 52918, w.ICECandidateTypeHost, `{"v4":{"phase":4,"ms":18,"manual":true}}`},
+		{"available", "", "udp", w.StatsICECandidatePairStateSucceeded, 52918, w.ICECandidateTypeHost, `{"v4":{"phase":3,"ms":18}}`},
+		{"probing", "pair", "udp", w.StatsICECandidatePairStateInProgress, 52918, w.ICECandidateTypeHost, `{"v4":{"phase":2,"ms":0}}`},
+		{"different port", "pair", "udp", w.StatsICECandidatePairStateSucceeded, 4000, w.ICECandidateTypeHost, `{"v4":{"phase":4,"ms":18}}`},
+		{"TCP", "pair", "tcp", w.StatsICECandidatePairStateSucceeded, 52918, w.ICECandidateTypeHost, `{"v4":{"phase":4,"ms":18}}`},
+		{"relay", "pair", "udp", w.StatsICECandidatePairStateSucceeded, 52918, w.ICECandidateTypeRelay, `{"private":{"phase":4,"ms":18}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := w.StatsReport{
+				"local":  w.ICECandidateStats{IP: "192.0.2.1", Protocol: tc.protocol, CandidateType: w.ICECandidateTypeHost},
+				"remote": w.ICECandidateStats{IP: "203.0.113.10", Protocol: tc.protocol, Port: tc.port, CandidateType: tc.kind},
+				"pair": w.ICECandidatePairStats{
+					ID: "pair", LocalCandidateID: "local", RemoteCandidateID: "remote", State: tc.state, CurrentRoundTripTime: .018,
+				},
+			}
+			got, err := json.Marshal(r.connectionRows(report, tc.chosen))
+			if err != nil || string(got) != tc.want {
+				t.Fatalf("progress = %s, want %s (%v)", got, tc.want, err)
+			}
+		})
+	}
+}

@@ -27,7 +27,7 @@ struct AccountEntry: View {
                     .offset(y: reduce || arrived ? 0 : 135)
                 LegalLinks(compact:true).frame(maxWidth:.infinity).padding(.bottom,6)
             }.frame(maxWidth:UIDevice.current.userInterfaceIdiom == .pad ? 520:.infinity,maxHeight:.infinity).frame(maxWidth:.infinity)
-        }.preferredColorScheme(.light)
+        }
         .allowsHitTesting(!leaving)
         .task {
             guard !arrived else { return }

@@ -6,8 +6,9 @@ import (
 )
 
 type relayAccess struct {
-	tier   string
-	denied string
+	privateRoute string
+	tier         string
+	denied       string
 }
 
 func (g *gateway) relayAccess(user string) (a relayAccess, err error) {
@@ -27,6 +28,18 @@ func (g *gateway) relayAccess(user string) (a relayAccess, err error) {
 		if _, until := effective(c, p); until > 0 && !c.Disabled {
 			a.tier = "pro"
 		}
+		var nodes privateSettings
+		if e := load(t, "settings", "private-turn/"+user, &nodes); e != nil {
+			return e
+		}
+		if nodes.Selected != "" {
+			a.privateRoute = nodes.Mode
+			if nodes.Official && nodes.Mode != "only" {
+				a.privateRoute += "+official"
+			} else {
+				a.denied = "relay_disabled"
+			}
+		}
 		switch p.RelayMode {
 		case "off":
 			a.denied = "relay_disabled"
@@ -45,6 +58,11 @@ func (g *gateway) checkRelay(w http.ResponseWriter, user string, picture bool) (
 	if err != nil {
 		w.WriteHeader(503)
 		return a, false
+	}
+	if rmode := a.privateRoute; rmode != "" {
+		w.Header().Set("X-Sharkode-Private", rmode)
+	} else {
+		w.Header().Set("X-Sharkode-Private", "off")
 	}
 	if picture && a.denied != "" {
 		http.Error(w, a.denied, http.StatusPaymentRequired)

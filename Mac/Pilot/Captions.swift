@@ -33,6 +33,20 @@ struct CaptionChange: Equatable {
   var delta = 0
   var top: Bool?
   var choices = false
+  // Direct overlay requests are separate from video subtitles or written content.
+  static func conversation(_ raw:String,enabled:Bool)->Self? {
+    let s=Launch.key(Spoken.clean(raw))
+    guard !["视频","电影","影片","播放器","翻译","网页","文件","搜索","输入","写入","点击","发送","创建","新建","打开应用","不要关闭","别关","不要打开"].contains(where:s.contains),
+          !Spoken.negated(s) else{return nil}
+    let explicit=s.contains("字幕") || s.contains("字慕") || s.contains("字母组件")
+    let style=["字号","字体","颜色","字儿","字太","字大","字小","调成","换成","改成","调到","再大","再小","大一点","小一点","调大","调小","放大","缩小"]
+    let contextual=enabled && (style.contains(where:s.contains) || Ink.allCases.contains{s==$0.rawValue+"色"})
+    guard explicit || contextual else{return nil}
+    for part in s.components(separatedBy:"然后").flatMap({$0.components(separatedBy:"并且")}).dropFirst() {
+      if !style.contains(where:part.contains) || ["画","搜索","打开","播放","发给","运行"].contains(where:part.contains){return nil}
+    }
+    return parse(explicit ? raw:"字幕"+raw,enabled:enabled)
+  }
   static func parse(_ raw: String, enabled: Bool) -> Self? {
     let text = Spoken.clean(raw)
     guard !["输入", "记录", "记下", "打字", "写", "键入", "点击", "帮我写"].contains(where: text.hasPrefix) else {
@@ -80,9 +94,9 @@ struct CaptionChange: Equatable {
       change.size = 60
     } else if s.contains("最小") {
       change.size = 14
-    } else if ["调大", "放大", "加大", "变大", "大点", "大些", "大一", "再大"].contains(where: s.contains) {
+    } else if ["太小","调大", "放大", "加大", "变大", "大点", "大些", "大一", "再大"].contains(where: s.contains) {
       change.delta = 4
-    } else if ["调小", "缩小", "减小", "变小", "小点", "小些", "小一", "再小"].contains(where: s.contains) {
+    } else if ["太大","调小", "缩小", "减小", "变小", "小点", "小些", "小一", "再小"].contains(where: s.contains) {
       change.delta = -4
     }
     if s.contains("上面") || s.contains("顶部") { change.top = true }

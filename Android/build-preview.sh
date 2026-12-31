@@ -8,6 +8,19 @@ D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
 mkdir -p "$D"/{classes,dex,assets} build/android-preview
 cp Android/assets/*.agsl "$D/assets/"
+cp ThirdParty/markdown-it/LICENSE "$D/assets/markdown-it-LICENSE"
+{ echo '<script>'; cat ThirdParty/markdown-it/markdown-it.umd.min.js; echo; echo '</script>'; cat Assets.xcassets/ChatDither.dataset/scene.html Android/assets/canvas.html; } >"$D/assets/canvas.html"
+cp Assets.xcassets/AgentIconsLicense.dataset/LICENSE.txt "$D/assets/AgentIcons-LICENSE.txt"
+python3 - "$D/assets/canvas.html" <<'PYICON'
+import base64,json,pathlib,sys
+p=pathlib.Path(sys.argv[1])
+icons={f.parent.name.split('-')[1].split('.')[0]:base64.b64encode(f.read_bytes()).decode() for f in pathlib.Path("Assets.xcassets").glob("Agent-*.imageset/icon.png")}
+icons['all']=base64.b64encode(pathlib.Path('Web/media/fin.png').read_bytes()).decode()
+import xml.etree.ElementTree as ET
+fin=ET.parse("Android/res/drawable/brand_fin.xml").find(".//path").attrib["{http://schemas.android.com/apk/res/android}pathData"]
+p.write_text(p.read_text().replace('/*ICONS*/{}',json.dumps(icons)).replace('__FIN_PATH__',fin))
+PYICON
+
 cp -L Web/media/wordmark.png "$D/assets/"
 cp -RL Android/res "$D/res"
 cp -L Assets.xcassets/Ocean.dataset/scene.html "$D/assets/ocean.html"

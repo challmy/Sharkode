@@ -27,8 +27,66 @@ func desktopSwipe(_ direction:String,windows:Bool)->Gesture {
     return .manualKey("Win|⌃|"+direction)
 }
 
+enum PointerStyle: String, CaseIterable {
+    case black, white, blue
+    var name:String {
+        switch self {case .black:return "经典黑";case .white:return "纯白";case .blue:return "海蓝"}
+    }
+    // Measure the leading edge of the rendered tip once per symbol/size change.
+    // The SF Symbol canvas includes variable optical margins, even before outlining.
+    static func hotSpot(_ shape:String, image:CGImage) -> CGPoint {
+        guard shape == "arrow" || shape == "hand" else {return CGPoint(x:0.5,y:0.5)}
+        let w=image.width,h=image.height
+        guard let mask=CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,
+                                 space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+              let pixels=mask.data?.assumingMemoryBound(to:UInt8.self) else{return .zero}
+        mask.draw(image,in:CGRect(x:0,y:0,width:w,height:h))
+        for y in 0..<h {
+            let row=pixels.advanced(by:y*mask.bytesPerRow)
+            guard let start=(0..<w).first(where:{row[4*$0+3]>=128}) else{continue}
+            var end=start+1
+            while end<w && row[4*end+3]>=128 {end+=1}
+            return CGPoint(x:CGFloat(start+end)/(2*CGFloat(w)),y:(CGFloat(y)+0.5)/CGFloat(h))
+        }
+        return .zero
+    }
+    @MainActor func icon(_ pointerShape:String,scale:CGFloat) -> UIImage {
+        let ink:UIColor = self == .black ? .black : self == .white ? .white : UIColor(red:0.05,green:0.4,blue:0.96,alpha:1)
+        let outline:UIColor = self == .white ? .black : .white
+        let symbol = ["text":"character.cursor.ibeam","hand":"hand.point.up.left.fill",
+                      "horizontal":"arrow.left.and.right","vertical":"arrow.up.and.down",
+                      "grab":"hand.raised.fill","cross":"plus","wait":"hourglass",
+                      "nwse":"arrow.up.left.and.arrow.down.right","nesw":"arrow.up.right.and.arrow.down.left"][pointerShape] ?? "cursorarrow"
+        let config = UIImage.SymbolConfiguration(pointSize:19 * scale, weight:.bold)
+        let image = UIImage(systemName:symbol,withConfiguration:config) ?? UIImage(systemName:"cursorarrow")!
+        let inset:CGFloat = 2
+        let size = CGSize(width:image.size.width+4,height:image.size.height+4)
+        let icon = UIGraphicsImageRenderer(size:size).image { context in
+            let rect = CGRect(origin:CGPoint(x:inset,y:inset),size:image.size)
+            if pointerShape == "text" {
+                let path = UIBezierPath()
+                let x = rect.midX
+                path.move(to:CGPoint(x:x,y:rect.minY)); path.addLine(to:CGPoint(x:x,y:rect.maxY))
+                for y in [rect.minY,rect.maxY] {
+                    path.move(to:CGPoint(x:x-4,y:y)); path.addLine(to:CGPoint(x:x+4,y:y))
+                }
+                path.lineCapStyle = .round
+                outline.setStroke(); path.lineWidth = 3.5; path.stroke()
+                ink.setStroke(); path.lineWidth = 1.5; path.stroke()
+                return
+            }
+            let white = image.withTintColor(outline,renderingMode:.alwaysOriginal)
+            for dx in -1...1 { for dy in -1...1 {white.draw(in:rect.offsetBy(dx:CGFloat(dx),dy:CGFloat(dy)))} }
+            image.withTintColor(ink,renderingMode:.alwaysOriginal).draw(in:rect)
+        }
+        return icon
+    }
+}
+
 /// Keep the last zoom and pan position when a new frame has the same dimensions.
 struct DesktopCanvas: UIViewRepresentable {
+    @AppStorage("localPointerScale") private var pointerScale = 1.0
+    @AppStorage("localPointerStyle") private var pointerStyle = PointerStyle.black
     let image: UIImage
     let videoFeed:CanvasVideoFeed
     let windowTitle: String?
@@ -51,7 +109,15 @@ struct DesktopCanvas: UIViewRepresentable {
                 y:max(-inset.top,min(y,canvas.contentSize.height-canvas.bounds.height+inset.bottom)))
         }
     }
+    static func contact(_ point:CGPoint,from view:UIView,surface:UIView)->CGPoint? {
+        let p=surface.convert(point,from:view)
+        let b=surface.bounds
+        guard !b.isEmpty,b.contains(p) else{return nil}
+        return CGPoint(x:(p.x-b.minX)/b.width,y:(p.y-b.minY)/b.height)
+    }
     var previewPinch:PreviewPinch?
+    var loupeEnabled=false, inspectNext=false
+    var inspected:(()->Void)?
     var fitInside=false
     var fitEntireScreen=false
     struct KeyboardFit: Equatable {
@@ -66,10 +132,53 @@ struct DesktopCanvas: UIViewRepresentable {
     // resetting its contentOffset must never move the backing image.
     final class Viewport: UIView {
         let canvas = CanvasView()
+        private let lens=UIImageView()
+        private static let context=CIContext(options:[.cacheIntermediates:false])
+        lazy var hold=UILongPressGestureRecognizer(target:self,action:#selector(inspect(_:)))
+        var done:(()->Void)?
+        private var sample:CIImage?
+        func hideLens() {lens.removeFromSuperview();lens.image=nil;sample=nil}
+        @objc private func inspect(_ g:UILongPressGestureRecognizer) {
+            if g.state == .ended || g.state == .cancelled || g.state == .failed {
+                hideLens()
+                done?()
+                return
+            }
+            let surface=canvas.surface
+            if g.state == .began {
+                if #available(iOS 17.4,*), !canvas.videoLayer.isHidden,
+                   let pixels=canvas.videoLayer.sampleBufferRenderer.displayedPixelBuffer() {
+                    sample=CIImage(cvPixelBuffer:pixels)
+                } else if let image=surface.image { sample=CIImage(image:image) }
+            }
+            guard let sample, surface.bounds.width>0,surface.bounds.height>0 else{return}
+            let point=g.location(in:surface)
+            let frame=sample.extent
+            let x=frame.minX+frame.width*min(1,max(0,point.x/surface.bounds.width))
+            let y=frame.maxY-frame.height*min(1,max(0,point.y/surface.bounds.height))
+            let side=min(142,bounds.width*0.46,bounds.height*0.55)
+            let span=max(2,side*frame.width/(surface.bounds.width*canvas.zoomScale*2.4))
+            let crop=CGRect(x:x-span/2,y:y-span/2,width:span,height:span)
+            guard let tile=Self.context.createCGImage(sample.clampedToExtent(),from:crop) else{return}
+            let finger=g.location(in:self)
+            lens.image=UIImage(cgImage:tile)
+            lens.bounds=CGRect(x:0,y:0,width:side,height:side)
+            lens.layer.cornerRadius=side/2
+            lens.layer.borderColor=UIColor.white.cgColor
+            lens.layer.borderWidth=2
+            lens.clipsToBounds=true
+            lens.center=CGPoint(x:min(bounds.width-side/2,max(side/2,finger.x)),
+                                y:finger.y>side+20 ? finger.y-side/2-20 : min(bounds.height-side/2,finger.y+side/2+24))
+            if lens.superview==nil {addSubview(lens)}
+        }
         override init(frame:CGRect) {
             super.init(frame:frame)
             clipsToBounds=true
             backgroundColor = .black
+            addGestureRecognizer(hold)
+            for tap in canvas.gestureRecognizers ?? [] where tap is DesktopTap {
+                tap.require(toFail:hold)
+            }
             for view in [canvas.frost as UIView, canvas] {
                 view.frame=bounds
                 view.autoresizingMask=[.flexibleWidth,.flexibleHeight]
@@ -83,6 +192,11 @@ struct DesktopCanvas: UIViewRepresentable {
     func updateUIView(_ viewport: Viewport, context: Context) {
         let view = viewport.canvas
         previewPinch?.canvas=view
+        view.isUserInteractionEnabled = !inspectNext
+        viewport.done = inspectNext ? inspected : nil
+        viewport.hold.minimumPressDuration = inspectNext ? 0 : 0.35
+        viewport.hold.isEnabled = loupeEnabled
+        if !loupeEnabled { viewport.hideLens() }
         view.accessibilityHint = context.environment.locale.interfaceText(previewPinch == nil ? "单指上下滑动阅读电脑内容，双指移动或缩放预览。" : "单指移动指针，轻点或双击操作，长按拖动，双指滚动或缩放预览。")
         view.accessibilityLabel = context.environment.locale.interfaceText("远程桌面画面")
         view.accessibilityValue = windowTitle
@@ -93,6 +207,7 @@ struct DesktopCanvas: UIViewRepresentable {
         view.fitInside=fitInside
         view.fitEntireScreen=fitEntireScreen
         view.keyboardFit=keyboardFit.progress>0 ? keyboardFit : KeyboardFit()
+        view.configurePointer(pointerStyle, scale:pointerScale)
         view.setFrame(image)
         videoFeed.attach(view)
     }
@@ -225,6 +340,47 @@ struct DesktopCanvas: UIViewRepresentable {
         }
         override func didMoveToWindow() {super.didMoveToWindow();updateFrost()}
         let surface = UIImageView()
+        private let pointer = CALayer()
+        private var pointerPoint: CGPoint?
+        private var pointerShape = ""
+        private var style = PointerStyle.black
+        private var pointerScale:CGFloat = 1
+        func configurePointer(_ selection:PointerStyle,scale:CGFloat) {
+            let value = min(2,max(0.65,scale))
+            guard selection != style || value != pointerScale else {return}
+            style = selection; pointerScale = value
+            let shape = pointerShape
+            pointerShape = ""
+            if !shape.isEmpty { renderPointer(shape) }
+        }
+        func showPointer(_ state: LocalPointer) {
+            guard pointerPoint != state.point || pointerShape != state.shape else { return }
+            pointerPoint = state.point
+            if pointerShape != state.shape {renderPointer(state.shape)}
+            else {placePointer()}
+        }
+        private func renderPointer(_ shape:String) {
+                pointerShape = shape
+                let icon = style.icon(pointerShape,scale:pointerScale)
+                let size = icon.size
+                guard let raster=icon.cgImage else{return}
+                CATransaction.begin(); CATransaction.setDisableActions(true)
+                pointer.contents = raster
+                pointer.bounds = CGRect(origin:.zero,size:size)
+                pointer.anchorPoint = PointerStyle.hotSpot(shape,image:raster)
+                CATransaction.commit()
+            placePointer()
+        }
+        private func placePointer() {
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            defer {CATransaction.commit()}
+            pointer.isHidden = pointerPoint == nil || pointerShape == "hidden"
+            guard let p = pointerPoint else {return}
+            let size = surface.bounds.size
+            pointer.position = CGPoint(x:p.x*size.width,y:p.y*size.height)
+            let scale = 1/max(0.001,zoomScale)
+            pointer.setAffineTransform(CGAffineTransform(scaleX:scale,y:scale))
+        }
         let videoLayer=AVSampleBufferDisplayLayer()
         var fitInside=false { didSet { if fitInside != oldValue {lastBounds = .zero;setNeedsLayout()} } }
         var fitEntireScreen=false
@@ -269,6 +425,7 @@ struct DesktopCanvas: UIViewRepresentable {
             frost.isUserInteractionEnabled=false
             feather.colors=[0.16,0.79,1,1,0.79,0.16].map { UIColor(white:1,alpha:$0).cgColor }
             addSubview(surface);videoLayer.videoGravity = .resize;surface.layer.addSublayer(videoLayer)
+            surface.layer.addSublayer(pointer); pointer.isHidden = true
             let once = DesktopTap(target: self, action: #selector(click(_:)))
             once.delaysTouchesBegan = false
             once.delaysTouchesEnded = false
@@ -351,6 +508,7 @@ struct DesktopCanvas: UIViewRepresentable {
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { surface }
         func scrollViewDidZoom(_ scrollView: UIScrollView) { centerSurface() }
         private func centerSurface() {
+            placePointer()
             let y = max(0, (bounds.height - contentSize.height) / 2)
             let x = max(0, (bounds.width - contentSize.width) / 2)
             let inset = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
@@ -456,12 +614,62 @@ struct PhoneInputBar: View {
     }
 }
 
+enum DirectControlLayout {
+    static func rail(_ size:CGSize)->CGFloat {
+        guard size.width > size.height,size.width>=360 else{return 0}
+        return min(118,max(76,size.width*0.115),(size.width-224)/2)
+    }
+}
+
+private struct SideControlFace:View {
+    // nil is the trackpad. Keep contrast independent of wallpaper and system theme.
+    let right:Bool?
+    var body:some View {
+        let shell=RoundedRectangle(cornerRadius:17,style:.continuous)
+        ZStack {
+            shell.fill(LinearGradient(colors:[Color(white:0.195),Color(white:0.105)],startPoint:.top,endPoint:.bottom))
+            if let right {
+                VStack(spacing:6) {
+                    ZStack(alignment:.top) {
+                        RoundedRectangle(cornerRadius:8).stroke(.white,lineWidth:1.5).frame(width:18,height:25)
+                        HStack(spacing:1.5) {
+                            ForEach(0..<2,id: \.self) { index in
+                                Rectangle().fill(.white.opacity(index == (right ? 1:0) ? 1:0.18))
+                            }
+                        }.frame(width:13,height:9).clipShape(UnevenRoundedRectangle(topLeadingRadius:6,topTrailingRadius:6)).padding(.top,2.5)
+                    }
+                    Text(right ? "右键":"左键").font(.system(size:14,weight:.semibold))
+                }
+            } else {
+                VStack(spacing:6) {
+                    Image(systemName:"hand.draw").font(.system(size:23,weight:.medium))
+                    Text("触摸板").font(.system(size:12,weight:.semibold))
+                }
+                VStack {
+                    ForEach(0..<2,id: \.self) { i in
+                        if i==1 {Spacer(minLength:0)}
+                        VStack(spacing:5) {
+                            ForEach(0..<3,id: \.self) { _ in
+                                HStack(spacing:5){ForEach(0..<5,id: \.self){_ in Circle().frame(width:2,height:2)}}
+                            }
+                        }.opacity(0.35)
+                    }
+                }.padding(.vertical,15)
+            }
+        }.foregroundStyle(.white).overlay(shell.strokeBorder(.white.opacity(0.20),lineWidth:1))
+    }
+}
+
 struct ManualGlassPad: View {
     @ObservedObject var model:PhoneModel
     @State private var cursor=CGPoint(x:0.5,y:0.5)
     @State private var origin:CGPoint?
     // Queued deltas have no visual state. Mutating them should not redraw every key.
     private final class InputBuffer {
+        var button:String?
+        var dragging=false
+        var workerID=UUID()
+        var pulse:Task<Void,Never>?
         var command:PhoneModel.CommandSession?
         var queue: [Gesture] = []
         var worker: Task<Void, Never>?
@@ -515,18 +723,59 @@ struct ManualGlassPad: View {
         }
     }
     private func cancelPad(){
-        input.worker?.cancel();input.queue.removeAll()
+        let release=input.dragging
+        input.dragging=false
+        input.workerID=UUID()
+        input.pulse?.cancel();input.button=nil
+        input.worker?.cancel();input.worker=nil;input.queue.removeAll()
+        if release, model.online {enqueue(.padRelative("dragUp",0,0))}
         mods.removeAll(); shift=false; caps=false; heldKey=nil
         stopCommand()
     }
     @Environment(\.verticalSizeClass) private var vertical
     var showKeys = true
+    var availableDeckHeight:CGFloat?
     var keyHeight:CGFloat?
     var previewPinch:DesktopCanvas.PreviewPinch?
+    var direct=false
+    var rail:CGFloat=0
+
+    private func press(_ button:String, _ down:Bool) {
+        if down {
+            guard input.button==nil,!input.dragging,model.online else{return}
+            input.button=button
+            enqueue(.padRelative(button,0,0))
+            input.pulse=Task { @MainActor in
+                while !Task.isCancelled {
+                    do {try await Task.sleep(for:.milliseconds(500))} catch {return}
+                    guard input.button==button else{return}
+                    enqueue(.padRelative("dragMove",0,0))
+                }
+            }
+        } else if input.button==button {
+            input.pulse?.cancel();input.button=nil
+            enqueue(.padRelative("dragUp",0,0))
+        }
+    }
+    @ViewBuilder private func mouseButton(_ right:Bool)->some View {
+        let key=right ? "rightDown":"dragDown"
+        let canHold=right ? model.snapshot?.supportsRightDrag==true : model.snapshot?.supportsLiveDrag==true
+        ZStack {
+            SideControlFace(right:right)
+            SideContact { down,cancelled in
+                if canHold {press(key,down)}
+                else if !down && !cancelled && input.button==nil {enqueue(.padRelative(right ? "secondary":"click",0,0))}
+            }
+        }.accessibilityElement(children:.ignore).accessibilityLabel(right ? "右键":"左键")
+        .accessibilityAddTraits(.isButton).accessibilityAction {enqueue(.padRelative(right ? "secondary":"click",0,0))}
+    }
     private var macGestures:Bool { model.snapshot?.supportsMacGestures == true || model.snapshot?.hostPlatform == "macos" }
     private var relative:Bool { model.snapshot?.supportsRelativePad == true }
-    private func enqueue(_ event:Gesture) {
+    private func enqueue(_ raw:Gesture) {
         guard model.online else{return}
+        let event = model.videoFeed.project(raw)
+        if case .padRelative("dragMoveTo",_,_) = event,
+           case .padRelative("dragMoveTo",_,_)? = input.queue.last {input.queue.removeLast()}
         if case let .padRelative(kind,dx,dy)=event, (kind=="move" || kind=="wheel" || kind=="dragMove"),
            case let .padRelative(previous,x,y)?=input.queue.last,kind==previous {
             input.queue[input.queue.count-1] = .padRelative(kind,max(-2048,min(2048,x+dx)),max(-2048,min(2048,y+dy)));return
@@ -543,10 +792,11 @@ struct ManualGlassPad: View {
         guard input.queue.count<64 else{cancelPad();model.error="输入太快，请稍候再试。";return}
         input.queue.append(event)
         guard input.worker==nil else{return}
+        let workerID=input.workerID
         input.worker=Task { @MainActor in
-            defer {input.worker=nil}
+            defer {if workerID==input.workerID {input.worker=nil}}
             while !input.queue.isEmpty && !Task.isCancelled {
-                if model.sending {try? await Task.sleep(for:.milliseconds(20));continue}
+                if model.sending {try? await Task.sleep(for:.milliseconds(5));continue}
                 let next=input.queue.removeFirst()
                 if let (phase,id)=next.commandHold {
                     if phase == .down {input.command=model.commandSession(id)}
@@ -579,8 +829,15 @@ struct ManualGlassPad: View {
                     }
                     continue
                 }
+                if case let .padRelative(kind,_,_)=next, ["dragDown","dragDownTo","rightDown","rightDownTo"].contains(kind) {input.dragging=true}
                 await model.act(next,displayed:model.snapshot)
-                if !model.error.isEmpty {input.queue.removeAll();stopCommand();return}
+                if workerID==input.workerID,case .padRelative("dragUp",_,_)=next {input.dragging=false}
+                guard workerID == input.workerID else { return }
+                if !model.error.isEmpty {
+                    if input.dragging { cancelPad() }
+                    else { input.queue.removeAll();stopCommand() }
+                    return
+                }
             }
         }
     }
@@ -647,7 +904,8 @@ struct ManualGlassPad: View {
         }.frame(height:height)
     }
     var body:some View {
-        let h:CGFloat = keyHeight ?? (vertical == .compact ? 20:36)
+        let normal:CGFloat = vertical == .compact ? 20:36
+        let h = keyHeight ?? min(normal,max(12,((availableDeckHeight ?? 400)-58)/4.8))
         VStack(spacing:3){
             if showKeys && extended {
             row(["Esc"]+(1...12).map{"F"+String($0)},h*0.8)
@@ -671,18 +929,26 @@ struct ManualGlassPad: View {
                     if !relative {Image(systemName:"cursorarrow").position(x:cursor.x*g.size.width,y:cursor.y*g.size.height)}
                     }
                 }.overlay {
-                    PadTouches(previewPinch:previewPinch,hover:{point in
+                    PadTouches(previewPinch:previewPinch,direct:direct,absolute:{kind,p in
+                        guard input.button==nil else{return}
+                        switch kind {
+                        case "tap":enqueue(.click(p.x,p.y))
+                        case "twice":enqueue(.padDouble(p.x,p.y))
+                        default:enqueue(.padRelative(kind,p.x,p.y))
+                        }
+                    },hover:{point in
                         guard hardwareActive else{return}
                         cursor=point
                         enqueue(.pointerMove(point.x,point.y))
                     },move:{ d in
+                        if direct {return}
                         if relative {enqueue(.padRelative("move",d.x*gain/max(1,g.size.width),d.y*gain/max(160,g.size.height)));return}
                         cursor=CGPoint(x:min(1,max(0,cursor.x+d.x*gain/max(1,g.size.width))),y:min(1,max(0,cursor.y+d.y*gain/max(160,g.size.height))))
                         enqueue(.pointerMove(cursor.x,cursor.y))
                     },wheel:{d in
                         let x=Int(d.x.rounded()),y=Int(d.y.rounded())
                         if x != 0 || y != 0 {enqueue(relative ? .padRelative("wheel",Double(x),Double(y)) : .padWheel(cursor.x,cursor.y,x,y))}
-                    },tap:{secondary in enqueue(relative ? .padRelative(secondary ? "secondary":"click",0,0) : (secondary ? .secondaryClick(cursor.x,cursor.y):.click(cursor.x,cursor.y)))},
+                    },tap:{secondary in guard input.button==nil else{return};enqueue(relative ? .padRelative(secondary ? "secondary":"click",0,0) : (secondary ? .secondaryClick(cursor.x,cursor.y):.click(cursor.x,cursor.y)))},
                     swipe:{dir in enqueue(desktopSwipe(dir,windows:model.snapshot?.hostPlatform=="windows"))},
                     mac:macGestures,
                     zoom:{enqueue(.manualKey((windowsKeyboard ? "⌃":"⌘") + ($0 ? "|=":"|-")))},
@@ -695,7 +961,25 @@ struct ManualGlassPad: View {
                         if relative {enqueue(.padRelative("drag",d.x*gain/max(1,g.size.width),d.y*gain/max(160,g.size.height)));return}
                         let end=CGPoint(x:min(1,max(0,cursor.x+d.x*gain/max(1,g.size.width))),y:min(1,max(0,cursor.y+d.y*gain/max(160,g.size.height))))
                         enqueue(.padDrag(cursor.x,cursor.y,end.x,end.y));cursor=end
-                    })
+                    }).padding(.horizontal,rail)
+                    if rail>0 {
+                        HStack(spacing:0) {
+                            ZStack {
+                                SideControlFace(right:nil)
+                                SideContact(contact:{_,_ in},movement:{delta in
+                                    guard input.button != nil || !input.dragging else{return}
+                                    enqueue(.padRelative(input.button==nil ? "move":"dragMove",delta.x*gain/max(160,g.size.width-2*rail),delta.y*gain/max(160,g.size.height)))
+                                },tap:{if input.button==nil {enqueue(.padRelative("click",0,0))}})
+                            }.padding(4).frame(width:rail).accessibilityLabel("侧边触摸板")
+                            Spacer(minLength:0)
+                            VStack(spacing:8){
+                                mouseButton(false).frame(height:max(1,(g.size.height-16)/2))
+                                mouseButton(true).frame(height:max(1,(g.size.height-16)/2))
+                            }.padding(4).frame(width:rail)
+                        }.frame(height:g.size.height).onDisappear {
+                            if let key=input.button {press(key,false)}
+                        }
+                    }
                 }
             }.id(model.snapshot?.supportsLiveDrag == true).id(macGestures).accessibilityLabel("触摸板")
                 .focusable(hardwareActive).focusEffectDisabled().focused($keyboardFocus)
@@ -731,8 +1015,45 @@ struct PadHoldMotion {
     }
 }
 
+private struct SideContact:UIViewRepresentable {
+    var contact:(Bool,Bool)->Void
+    var movement:((CGPoint)->Void)?
+    var tap:(()->Void)?
+    func makeUIView(context:Context)->ContactView { ContactView() }
+    func updateUIView(_ view:ContactView,context:Context){view.owner=self}
+    static func dismantleUIView(_ view:ContactView,coordinator:()){view.end(true)}
+    final class ContactView:UIView {
+        var owner:SideContact?
+        private var last:CGPoint?
+        private var travel:CGFloat=0
+        override func touchesBegan(_ touches:Set<UITouch>,with event:UIEvent?){
+            last=touches.first?.location(in:self);travel=0
+            backgroundColor=UIColor.systemTeal.withAlphaComponent(0.24)
+            layer.cornerRadius=17;layer.cornerCurve = .continuous
+            layer.borderWidth=1.5;layer.borderColor=UIColor.systemMint.cgColor
+            owner?.contact(true,false)
+        }
+        override func touchesMoved(_ touches:Set<UITouch>,with event:UIEvent?){
+            guard let p=touches.first?.location(in:self),let old=last else{return}
+            let d=CGPoint(x:p.x-old.x,y:p.y-old.y)
+            travel+=hypot(d.x,d.y);last=p
+            owner?.movement?(d)
+        }
+        func end(_ cancelled:Bool) {
+            guard last != nil else{return}
+            last=nil;backgroundColor = .clear;layer.borderWidth=0
+            owner?.contact(false,cancelled)
+            if !cancelled && travel<4 {owner?.tap?()}
+        }
+        override func touchesEnded(_ touches:Set<UITouch>,with event:UIEvent?){end(false)}
+        override func touchesCancelled(_ touches:Set<UITouch>,with event:UIEvent?){end(true)}
+    }
+}
+
 private struct PadTouches:UIViewRepresentable {
     let previewPinch:DesktopCanvas.PreviewPinch?
+    var direct:Bool
+    var absolute:(String,CGPoint)->Void
     let hover:(CGPoint)->Void
     let move:(CGPoint)->Void, wheel:(CGPoint)->Void, tap:(Bool)->Void, swipe:(String)->Void
     let mac:Bool,zoom:(Bool)->Void,rotate:(Bool)->Void,double:()->Void,lookup:()->Void
@@ -743,7 +1064,17 @@ private struct PadTouches:UIViewRepresentable {
         let hold=UILongPressGestureRecognizer(target:context.coordinator,action:#selector(Coordinator.hold(_:)));hold.minimumPressDuration=0.32
         if liveDrag {
             let drag=HeldDrag(target:nil,action:nil)
-            drag.emit={ [weak coordinator=context.coordinator] kind,delta in coordinator?.pad.phase(kind,delta) }
+            drag.emit={ [weak coordinator=context.coordinator,weak drag] kind,delta in
+                guard let coordinator,let drag else{return}
+                if coordinator.pad.direct {
+                    if kind=="dragDown" { coordinator.directDrag=coordinator.place("dragDownTo",drag.last,drag.view) }
+                    else if coordinator.directDrag {
+                        if kind=="dragUp" {coordinator.directDrag=false;coordinator.pad.phase(kind,.zero)}
+                        else if delta == .zero {coordinator.pad.phase(kind,.zero)}
+                        else {_=coordinator.place("dragMoveTo",CGPoint(x:drag.last.x+delta.x,y:drag.last.y+delta.y),drag.view)}
+                    }
+                } else {coordinator.pad.phase(kind,delta)}
+            }
             v.addGestureRecognizer(drag)
         } else {v.addGestureRecognizer(hold)}
         let pinch=UIPinchGestureRecognizer(target:context.coordinator,action:#selector(Coordinator.pinch(_:)));v.addGestureRecognizer(pinch)
@@ -779,7 +1110,7 @@ private struct PadTouches:UIViewRepresentable {
         var emit: ((String,CGPoint)->Void)?
         private var anchor: UITouch?, steering: UITouch?
         private var origin = CGPoint.zero
-        private var last = CGPoint.zero
+        fileprivate var last = CGPoint.zero
         private var timer: Timer?
         private var held = false
         private let feedback = UIImpactFeedbackGenerator(style:.medium)
@@ -890,9 +1221,24 @@ private struct PadTouches:UIViewRepresentable {
             pad.hover(CGPoint(x:point.x/surface.bounds.width,y:point.y/surface.bounds.height))
         }
         @objc func secondary(){pad.tap(true)}
-        @objc func hit(_ t:UITapGestureRecognizer){if t.numberOfTouchesRequired==3 {pad.lookup()} else {pad.tap(t.numberOfTouchesRequired==2)}}
+        var directDrag=false
+        @MainActor func place(_ kind:String,_ p:CGPoint,_ view:UIView?)->Bool {
+            guard let surface=pad.previewPinch?.canvas?.surface,let view,view.window != nil,
+                  surface.window===view.window else{return false}
+            guard let point=DesktopCanvas.contact(p,from:view,surface:surface) else{return false}
+            pad.absolute(kind,point)
+            return true
+        }
+        @MainActor @objc func hit(_ t:UITapGestureRecognizer){
+            if t.numberOfTouchesRequired==3 {pad.lookup()}
+            else if pad.direct && t.numberOfTouchesRequired==1 {_=place("tap",t.location(in:t.view),t.view)}
+            else {pad.tap(t.numberOfTouchesRequired==2)}
+        }
         var start=CGPoint.zero
-        @objc func twice(){pad.double()}
+        @MainActor @objc func twice(_ t:UITapGestureRecognizer){
+            if pad.direct {_=place("twice",t.location(in:t.view),t.view)}
+            else {pad.double()}
+        }
         @objc func hold(_ p:UILongPressGestureRecognizer){
             let pt=p.location(in:p.view)
             if p.state == .began {start=pt}
@@ -918,9 +1264,9 @@ private struct PadTouches:UIViewRepresentable {
             if p.state == .began {fingers=p.numberOfTouches == 0 ? 2:p.numberOfTouches;wheelRemainder = .zero}
             if p.numberOfTouches>fingers {fingers=p.numberOfTouches;p.setTranslation(.zero,in:p.view)}
             let d=p.translation(in:p.view)
-            if spaces?.multiple != true && (p.state == .changed || p.state == .ended) {
+            if spaces?.multiple != true && (p.state == .began || p.state == .changed || p.state == .ended) {
                 p.setTranslation(.zero,in:p.view)
-                if fingers==1 {pad.move(d)}
+                if fingers==1 && d != .zero {pad.move(d)}
                 else if fingers==2 {
                     wheelRemainder.x += d.x
                     wheelRemainder.y += d.y
@@ -936,6 +1282,17 @@ private struct PadTouches:UIViewRepresentable {
 
 @MainActor final class CanvasVideoFeed {
     private weak var canvas:DesktopCanvas.CanvasView?
+    private var pointer = LocalPointer()
+    func receivePointer(_ sample:PointerSample?) {
+        pointer.receive(sample,now:ProcessInfo.processInfo.systemUptime)
+        canvas?.showPointer(pointer)
+    }
+    func sentPointer(_ id: UUID) { pointer.sent(id) }
+    func project(_ raw:Gesture) -> Gesture {
+        let gesture = pointer.project(raw,now:ProcessInfo.processInfo.systemUptime)
+        canvas?.showPointer(pointer)
+        return gesture
+    }
     private weak var layer:AVSampleBufferDisplayLayer?
     private var latest:CMSampleBuffer?
     private var format:CMVideoFormatDescription?
@@ -991,11 +1348,12 @@ private struct PadTouches:UIViewRepresentable {
     func attach(_ view:DesktopCanvas.CanvasView){
         let next=view.videoLayer
         canvas=view
+        view.showPointer(pointer)
         guard next !== layer else{return}
         layer=next;next.isHidden=latest==nil
         if let latest {next.sampleBufferRenderer.enqueue(latest)}
     }
-    func clear(){ synchronized=false;compressedLayer=nil;latest=nil; format=nil;layer?.sampleBufferRenderer.flush();layer?.isHidden=true }
+    func clear(){ receivePointer(nil);synchronized=false;compressedLayer=nil;latest=nil; format=nil;layer?.sampleBufferRenderer.flush();layer?.isHidden=true }
     func show(_ pixels:CVPixelBuffer){
         if format == nil || !CMVideoFormatDescriptionMatchesImageBuffer(format!,imageBuffer:pixels) {
             var f:CMVideoFormatDescription?

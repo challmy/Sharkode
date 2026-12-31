@@ -13,7 +13,72 @@ struct WindowTarget: Codable, Identifiable, Hashable {
     var outsideCurrentSpace: Bool? = nil
 }
 
+// A sample is also the per-frame acknowledgement that the pixels are cursor-free.
+// Missing coordinates mean outside the target. Never expose other window positions.
+struct PointerSample: Codable, Equatable {
+    var x: Double?
+    var y: Double?
+    var shape: String = "arrow"
+    var applied: String?
+}
+
+// Positions are fractions of the captured target, not of the phone viewport.
+struct LocalPointer {
+    private(set) var point: CGPoint?
+    private(set) var shape = "arrow"
+    private var movedAt = -Double.infinity
+    private var awaiting: String?
+    mutating func sent(_ id: UUID) {
+        if point != nil {awaiting = id.uuidString}
+    }
+
+    mutating func receive(_ sample: PointerSample?, now: Double) {
+        guard let sample else { self = LocalPointer(); return }
+        let age = now - movedAt
+        // Independent media and input channels can be hundreds of ms apart.
+        // A lost motion or another controller must not freeze reconciliation.
+        if let awaiting, sample.applied?.uppercased() != awaiting, age < 1.5 {return}
+        awaiting = nil
+        guard let x = sample.x, let y = sample.y, (0...1).contains(x), (0...1).contains(y) else {
+            if age >= 0.35 { self = LocalPointer() }
+            return
+        }
+        // The video can still describe an earlier movement. Do not let that
+        // echo compete with the finger. Reconcile even lost moves after idle.
+        if let point, age < 0.35, abs(point.x-x) > 0.001 || abs(point.y-y) > 0.001 { return }
+        shape = sample.shape
+        if age >= 0.35 { point = CGPoint(x:x,y:y) }
+    }
+
+    mutating func project(_ gesture: Gesture, now: Double) -> Gesture {
+        guard var p = point else {return gesture}
+        if case let .pointerMove(x,y) = gesture {
+            point = CGPoint(x:x,y:y); movedAt = now
+            return gesture
+        }
+        guard case let .padRelative(kind, dx, dy) = gesture else {return gesture}
+        switch kind {
+        case "move", "dragMove":
+            if kind == "dragMove" && dx == 0 && dy == 0 { return gesture }
+            p.x = min(1,max(0,p.x+dx)); p.y = min(1,max(0,p.y+dy))
+            point = p; movedAt = now; awaiting = nil
+            return kind == "move" ? .pointerMove(p.x,p.y) : .padRelative("dragMoveTo",p.x,p.y)
+        case "dragDownTo","dragMoveTo","rightDownTo":
+            point=CGPoint(x:dx,y:dy); movedAt=now; awaiting=nil
+            return gesture
+        case "rightDown": return .padRelative("rightDownTo",p.x,p.y)
+        case "dragDown": return .padRelative("dragDownTo",p.x,p.y)
+        case "click": return .click(p.x,p.y)
+        case "secondary": return .secondaryClick(p.x,p.y)
+        case "double": return .padDouble(p.x,p.y)
+        case "wheel": return .padWheel(p.x,p.y,Int(dx),Int(dy))
+        default: return gesture
+        }
+    }
+}
+
 struct DesktopFrame: Codable {
+    var pointer: PointerSample? = nil
     var id: UUID
     var jpeg: Data
     let target: String
@@ -67,6 +132,7 @@ enum RemoteQuality:String,CaseIterable {
 }
 
 enum PeerCapture {
+    @TaskLocal static var localPointer = false
     @TaskLocal static var companion = false
     @TaskLocal static var quality:RemoteQuality = .auto
     @TaskLocal static var weakDirect = false
@@ -96,6 +162,7 @@ struct Snapshot: Codable {
     var windows: [WindowTarget]?
     var privacyAllowed: Bool? = nil
     var privacyActive: Bool? = nil
+    var privacyManualOff: Bool? = nil
     var privacyExitKey: String? = nil
     var motionFrames: [DesktopFrame]? = nil
     var supportsLivePreview: Bool? = nil
@@ -111,6 +178,7 @@ struct Snapshot: Codable {
     var companionPreview:Bool? = nil
     var independentInput:Bool? = nil
     var remoteMicrophone:Bool? = nil
+    var remotePilot:Bool? = nil
     var systemAudio:Bool? = nil
     var peerPointer:Bool? = nil
     var deltaVideo:Bool? = nil
@@ -127,10 +195,12 @@ struct Snapshot: Codable {
     var supportsManualInput: Bool? = nil
     var supportsCommandHold:Bool? = nil
     var supportsWindowsKeys:Bool? = nil
+    var supportsRightDrag: Bool? = nil
     var supportsLiveDrag: Bool? = nil
     var supportsRelativePad: Bool? = nil
     var relayRelativePad: Bool? = nil
     var supportsFluidScroll: Bool? = nil
+    var agentPage: ChatPage? = nil
     var inputReadBack: Bool?
 }
 
@@ -158,13 +228,19 @@ extension Gesture {
         return (phase,id)
     }
 
+    var isProjectedMotion: Bool {
+        switch self {
+        case .pointerMove, .padRelative("dragMoveTo",_,_): return true
+        default: return false
+        }
+    }
     var isPointerMotion:Bool {
         switch self {case .pointerMove, .padRelative("move",_,_): return true;default:return false}
     }
     // Continuous deltas still require receipts on the wire, unlike plain pointer motion.
     var isContinuousDelta: Bool {
         switch self {
-        case .scrollPixels, .padWheel, .padRelative("wheel", _, _), .padRelative("dragMove", _, _):
+        case .scrollPixels, .padWheel, .padRelative("wheel", _, _), .padRelative("dragMove", _, _), .padRelative("dragMoveTo", _, _):
             return true
         default: return false
         }
@@ -192,7 +268,7 @@ struct AttachmentPacket: Codable {
     let operation: String
     var bytes: Data?
 }
-enum Request: Codable { case privacyScreen(UUID, UUID, String); case attachment(AttachmentPacket); case detailedWindow(String,Double), peerOffer(UUID,String), peerCandidates(UUID,String), peerLease(UUID), status, screen, windows, window(String), readingWindow(String, Double), videoWindow(String, Double), openPreview(String, UUID, quality:String? = nil), revealWindow(String), control(DesktopAction) }
+enum Request: Codable { case chat(ChatCall); case privacyScreen(UUID, UUID, String); case attachment(AttachmentPacket); case detailedWindow(String,Double), peerOffer(UUID,String), peerCandidates(UUID,String), peerLease(UUID), status, screen, windows, window(String), readingWindow(String, Double), videoWindow(String, Double), openPreview(String, UUID, quality:String? = nil, localPointer:Bool? = nil), revealWindow(String), control(DesktopAction) }
 enum Reply: Codable { case state(Snapshot), rejected(String) }
 
 struct LinkError: LocalizedError {
@@ -395,4 +471,168 @@ struct RemoteFrameClock {
         lastCapture=capture
         return next
     }
+}
+
+// Mic packets have a 700-byte ceiling. A page carries 17 bytes of session
+// header, kind, index, count and an 8-byte digest. Decode UTF-8 only at EOF.
+enum PilotReplyPages {
+    static let size = 660
+    static func encode(_ text: String, kind: UInt8, page: UInt8?) -> Data {
+        let bytes = Data(text.utf8)
+        if bytes.count <= size { return Data([kind]) + bytes }
+        guard let page else {
+            var end = size
+            while bytes[end] & 0xc0 == 0x80 { end -= 1 }
+            return Data([kind]) + bytes.prefix(end) + Data("…".utf8)
+        }
+        guard bytes.count <= size * 255 else { return Data([35])+Data("回复过长，请在电脑查看完整内容".utf8) }
+        let count = (bytes.count+size-1)/size
+        let index = Int(page) < count ? Int(page) : 0
+        let tag = Data(SHA256.hash(data:bytes).prefix(8))
+        return Data([37,kind,UInt8(index),UInt8(count)]) + tag + bytes.dropFirst(index*size).prefix(size)
+    }
+    struct Reader {
+        private var tag = Data()
+        private var body = Data()
+        private(set) var next: UInt8 = 0
+        mutating func read(_ packet: Data) -> (UInt8,String)? {
+            let p = [UInt8](packet)
+            guard p.count >= 13, p.count <= 12+size, p[0] == 37, (34...36).contains(p[1]),
+                  p[2] < p[3], p[2]+1 == p[3] || p.count == size+12 else { return nil }
+            let key = Data([p[1],p[3]]) + Data(p[4..<12])
+            if key != tag { self = Reader(); tag = key }
+            guard p[2] == next else { return nil }
+            body.append(contentsOf:p.dropFirst(12))
+            next += 1
+            guard next == p[3] else { return nil }
+            defer { self = Reader() }
+            guard Data(SHA256.hash(data:body).prefix(8)) == Data(p[4..<12]),
+                let text = String(data:body,encoding:.utf8) else { return nil }
+            return (p[1],text)
+        }
+    }
+}
+
+// MARK: - Agent conversations
+
+
+struct ChatCall: Codable {
+  enum Operation: String, Codable {
+    case list, create, read, send, interrupt, answer, receipt, follow
+  }
+  let op: Operation
+  var thread = ""
+  var session: UUID?
+  var id = UUID()
+  var text = ""
+  var prompt: String?
+  var answers: [String:String]?
+  var before: String?
+  var timeline: Bool?
+  var searchText: String?
+  var chatOptions: String?
+  var modelID: String?
+  var effort: String?
+  var fileIDs: [UUID]?
+  var macIDs: [UUID]?
+  var folderID: UUID?
+  var revision: String?
+  var eventCursor: String?
+  var cursor: String?
+  var offsets: [String: ChatPosition]?
+  var workspace:String?
+  var provider:String?
+  static func watch(_ thread: String) -> String {
+    SHA256.hash(data: Data(("sharkode.codex/" + thread).utf8)).prefix(16).map {
+      String(format: "%02x", $0)
+    }.joined()
+  }
+}
+struct ChatThread: Codable, Identifiable {
+  let id: String
+  var title: String
+  var preview: String
+  var updated: Int
+  var phase = "idle"
+  var owned = false
+  var turn: String?
+  var provider:String?
+  var workspace:String?
+  var project:String?
+  var access:String?
+  var canSearch:Bool?
+  var desktopTextOnly:Bool?
+  var liveID:String?
+  var agentName:String {provider ?? "Codex"}
+  var label:String { [agentName,project,access].compactMap{$0}.joined(separator:" · ") }
+}
+struct ChatPosition: Codable {
+  let count: Int
+  let digest: Data
+  init(_ text: String) {
+    count = text.utf8.count
+    digest = Data(SHA256.hash(data: Data(text.utf8)).prefix(12))
+  }
+  func matches(_ text: String) -> Bool {
+    count > 0 && count <= text.utf8.count
+      && digest == Data(SHA256.hash(data: Data(text.utf8.prefix(count))).prefix(12))
+  }
+}
+struct ChatLine: Codable, Identifiable {
+  let id, role: String
+  var text: String
+  var offset: Int?
+}
+struct ChatField: Codable, Identifiable {
+  let id, title, question: String
+  let labels, notes: [String]
+  let multiple: Bool
+}
+struct ChatQuestion: Codable, Identifiable {
+  let id, title, detail: String
+  var options: [String] = []
+  var input = false
+  var fields: [ChatField]?
+  var turnOnly: Bool?
+}
+struct AgentProject:Codable,Identifiable,Hashable {
+  let id:String
+  let name:String
+}
+struct ChatModelChoice: Codable, Identifiable {
+  let id: String
+  let name: String
+  var efforts: [String] = []
+  var images = true
+}
+struct ChatFileChoice: Codable, Identifiable {
+  let id: UUID
+  let name: String
+  var directory: Bool?
+  var bytes: Int?
+}
+struct ChatPage: Codable {
+  var waitingForDesktop: Bool?
+  var liveWindows:[ChatThread]?
+  var models: [ChatModelChoice]?
+  var configuredModel: String?
+  var configuredEffort: String?
+  var chosenFiles: [ChatFileChoice]?
+  var workspaces:[AgentProject]?
+  var providers:[String]?
+  var detected:[String]?
+
+  var project = ""
+  var threads: [ChatThread] = []
+  var thread: ChatThread?
+  var lines: [ChatLine] = []
+  var question: ChatQuestion?
+  var revision: String?
+  var searchBefore: String?
+  var partialLine: Bool?
+  var eventCursor: String?
+  var more = false
+  var cursor: String?
+  var receipt: String?
+  var note: String?
 }

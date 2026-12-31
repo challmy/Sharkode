@@ -96,6 +96,7 @@ final class OpeningTrace {
         if(interaction>=0&&now-interaction>500)mark("freeze");
         interaction=-1;
     }
+    volatile boolean viaNode;
     synchronized void output(long pts,boolean rendered){
         if(closed)return;
         boolean direct=pts>=directStart;
@@ -103,7 +104,7 @@ final class OpeningTrace {
         if(!rendered)return;
         long now=SystemClock.elapsedRealtime();
         settleInteraction(now);
-        String event=direct?"visible":"relayVisible";
+        String event=direct?(viaNode?"privateVisible":"visible"):"relayVisible";
         if(seen.contains(event))return;
         mark(event);
         if(shown<0){shown=now;mark("outcome");app.main.removeCallbacks(expire);app.main.postDelayed(expire,30000);}

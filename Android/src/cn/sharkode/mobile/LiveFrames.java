@@ -5,6 +5,7 @@ import org.json.*;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.io.IOException;
+import java.util.concurrent.CompletableFuture;
 
 /** Mirrors Shared/PeerPreview.consumePush. Only the newest snapshot is published.
  * Retain its not-yet-consumed decode prefix, not a queue of display requests. */
@@ -21,6 +22,15 @@ final class LiveFrames {
     private JSONArray prefix=new JSONArray();
     private int count,bytes;
     private Exception failure;
+    private CompletableFuture<Void> waitingRelay;
+    // Wake the serial worker only after a usable prefix for this selection.
+    synchronized void wakeOnPicture(CompletableFuture<Void> wake){
+        if(latest!=null||failure!=null||stopped)wake.complete(null);
+        else waitingRelay=wake;
+    }
+    private void wakeRelay(){
+        if(waitingRelay!=null){waitingRelay.complete(null);waitingRelay=null;}
+    }
 
     LiveFrames(peer.Link link,String selection,StreamMeter meter){
         this.link=link;this.meter=meter;this.selection=selection;
@@ -31,7 +41,7 @@ final class LiveFrames {
     }
     synchronized void pause(String ticket){paused=true;selection=ticket;reset();notifyAll();}
     synchronized void select(String id){paused=false;selection=id;reset();delivery.reset();notifyAll();}
-    synchronized void close(){stopped=true;reset();notifyAll();}
+    synchronized void close(){stopped=true;reset();wakeRelay();notifyAll();}
     private void read(){
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
         try{
@@ -62,7 +72,7 @@ final class LiveFrames {
                 accept(state,frame,packet.length,arrival);
             }
         }catch(Exception e){
-            synchronized(this){if(!stopped)failure=e;notifyAll();}
+            synchronized(this){if(!stopped)failure=e;wakeRelay();notifyAll();}
         }
     }
     private synchronized void accept(JSONObject state,JSONObject frame,int length,long arrival)throws JSONException{
@@ -75,7 +85,7 @@ final class LiveFrames {
         latestUs=arrival;
         behind=delivery.behind(frame.optDouble("sampledAt",Double.NaN),arrival);
         if(behind)frame.put("_late",true);
-        count++;bytes+=length;latest=state;meter.received(arrival,sets!=null&&sets.length()==2);notifyAll();
+        count++;bytes+=length;latest=state;wakeRelay();meter.received(arrival,sets!=null&&sets.length()==2);notifyAll();
     }
     JSONObject next()throws Exception{
         JSONObject snapshot=take();

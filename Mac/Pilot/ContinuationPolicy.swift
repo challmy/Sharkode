@@ -10,6 +10,52 @@ enum ContinuationPolicy {
       "shalliproceed", "shouldiproceed", "confirmexecution",
     ].contains(where: s.contains)
   }
+  static func destructive(_ text: String) -> Bool {
+    text.lowercased().range(of: #"删除|删掉|移除|扔掉|移到废纸篓|移入废纸篓|移到回收站|清空|抹掉|\b(delete|remove|erase|trash|discard)\b"#,
+      options: .regularExpression) != nil
+  }
+
+  static func singleRemoval(_ speech: String) -> Bool {
+    let intent = Spoken.unquoted(speech).lowercased()
+    return destructive(intent) && !Spoken.negated(intent)
+      && !["是否", "怎么", "如何", "如果", "不要", "先别", "并非", "不删", "取消", "别删", "暂时", "都删",
+        "全删", "全部", "所有", "清空", "永久", "彻底", "账号", "账户", "输入", "键入", "搜索", "写下",
+        "delete all", "permanent", "don't", "do not", "type ", "search ", "account"]
+        .contains(where: intent.contains)
+  }
+
+  // The caption is untrusted. Confirmation never grants an operation the
+  // speaker did not request. A change in object or quantity needs a new turn.
+  static func allowsDialog(_ label: String, details: String, goal: String) -> Bool {
+    let text = (details + " " + label).lowercased()
+    let name = label.lowercased()
+    let intent = Spoken.unquoted(goal).lowercased()
+    guard !name.isEmpty, !Spoken.negated(intent),
+      !["授权", "允许", "密码", "解锁", "交易", "支付", "付款", "转账", "购买", "安装", "订阅",
+        "永久", "无法撤销", "不可撤销", "清空", "所有", "全部", "覆盖", "替换", "账号", "账户",
+        "permission", "allow", "password", "account", "purchase", "install", "transfer", "pay ",
+        "permanent", "cannot be undone", "delete all", "overwrite", "replace", "grant access"]
+        .contains(where: text.contains)
+    else { return false }
+    if ["取消", "cancel"].contains(name) { return intent.contains(name) }
+    if destructive(text) {
+      guard singleRemoval(goal), destructive(name),
+        text.range(of: #"(?:[2-9]|[1-9]\d+|[两二三四五六七八九十多])\s*(?:条|份|个|张|项|封|items?|files?)"#,
+          options: .regularExpression) == nil
+      else { return false }
+      let quoted = goal.matches(of: #/[「“《"]([^」”》"]+)[」”》"]/#).map { String($0.output.1) }
+      if !quoted.isEmpty { return quoted.count == 1 && details.contains(quoted[0]) }
+      return ["这个", "这条", "这份", "这一", "当前", "刚刚", "刚才", "选中", "它", "this ", "selected", "delete it"]
+        .contains(where: intent.contains)
+    }
+    guard !["发送", "发布", "分享", "提交", "上传", "send", "submit", "share", "publish", "upload"]
+      .contains(where: text.contains) else { return false }
+    if ["确定", "好", "ok", "确认", "continue", "继续"].contains(name) {
+      return intent.contains("确认") || intent.contains("确定") || intent.contains("继续")
+    }
+    return intent.contains(name)
+  }
+
   static func requiresSingleStep(_ label: String) -> Bool {
     let text = label.folding(
       options: [.diacriticInsensitive, .widthInsensitive, .caseInsensitive],

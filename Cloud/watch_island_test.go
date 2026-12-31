@@ -64,6 +64,23 @@ func TestWatchIsland(t *testing.T) {
 			t.Fatal(err, body)
 		}
 	}
+	sub.Island.Count = 1
+	req, err := islandRequest(context.Background(), sub, "turn_failed", "", task, "test", now)
+	if err != nil || req == nil {
+		t.Fatal("missing turn failure", err)
+	}
+	var failure struct {
+		APS struct {
+			Event string
+			State struct{ EventKind string } `json:"content-state"`
+		}
+	}
+	if err = json.NewDecoder(req.Body).Decode(&failure); err != nil || failure.APS.Event != "update" || failure.APS.State.EventKind != "failed" {
+		t.Fatal("failure ended live activity", err, failure)
+	}
+	if taskClass("turn_failed") != "failure" || (watchRecord{MuteFailure: true}).enabled("turn_failed") {
+		t.Fatal("wrong failure category")
+	}
 	if sub.enabled("running") {
 		t.Fatal("running must never trigger an alert")
 	}

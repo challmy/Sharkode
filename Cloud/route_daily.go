@@ -17,7 +17,7 @@ type dailyProbe struct {
 	RelayNew                 bool `json:",omitempty"`
 }
 
-var probeFields = []string{"relayStarts", "relayDownBytes", "relayDeliveryUs",
+var probeFields = []string{"watchDirectUs", "watchRelayUs", "watchSwitches", "relayStarts", "relayDownBytes", "relayDeliveryUs",
 	"relayShownStarts", "relayShownBytes", "relayShownUs", "relayNewBytes", "relayNew30",
 	"remoteActive", "viewers", "firstDirect", "everDirect", "under1s", "under3s", "under8s", "slow", "gather", "signal", "media", "ice", "ice_answer", "ice_channel", "ice_family", "ice_dual6", "ice_noMap", "ice_phoneMap", "ice_hostMap", "ice_bothMap"}
 
@@ -104,6 +104,17 @@ func storeProbe(t *bolt.Tx, p dailyProbe) error {
 	return save(t, "counts", p.Key, prev)
 }
 func pruneProbes(t *bolt.Tx, now time.Time) error {
+	bWatch := bucket(t, "counts")
+	cutoff := "/watch/" + bizDate(now).AddDate(0, 0, -6).Format(time.DateOnly)
+	for {
+		k, _ := bWatch.Cursor().Seek([]byte("/watch/"))
+		if k == nil || string(k) >= cutoff {
+			break
+		}
+		if e := bWatch.Delete(k); e != nil {
+			return e
+		}
+	}
 	limit := "/probe/" + now.UTC().Add(8*time.Hour-24*time.Hour).Format(time.DateOnly)
 	b := bucket(t, "counts")
 	for {

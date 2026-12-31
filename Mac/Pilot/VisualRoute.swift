@@ -53,7 +53,13 @@ enum VisualRoute: Equatable {
     }
     if Command.fragment(raw) { return .pause }
     if target == .whiteboard { return .local }
-    if target == .automatic, let app = scopedApplication(raw) { return .task(app) }
+    if target == .automatic {
+      let candidates = scopedCandidates(raw)
+      if candidates.count > 1 {
+        return .chooseApp(candidates.sorted { $0.rawValue < $1.rawValue })
+      }
+      if let app = candidates.first { return .task(app) }
+    }
     return .task(nil)
   }
 }
@@ -75,10 +81,26 @@ extension VisualRoute {
 
   // Resolve the subject, never the action. Match an installed name at the
   // start of a clause only, so text to type cannot cause an app switch.
+  private static func scopedCandidates(_ raw: String) -> Set<Launch> {
+    let speech = Spoken.clean(Spoken.unquoted(raw))
+    let slots = ["我让", "使用", "通过", "进入", "切到", "让", "在", "用", "把", "去"]
+    let clause = Spoken.strip(speech, slots)
+    if let (app, _) = Launch.leadingApplication(clause), app != .pad { return [app] }
+    // Spoken app prefixes can be adjacent to *any* verb. Resolve only in
+    // an explicit application slot, never in the object or quoted content.
+    guard clause != speech, !speech.hasPrefix("把") else { return [] }
+    let prefix = String(clause.prefix(16).prefix { $0.isLetter })
+    for end in prefix.indices.reversed() {
+      let name = String(prefix[..<end])
+      guard name.count >= 3, name.allSatisfy({ !$0.isASCII }) else { continue }
+      let matches = Launch.openingMatches(name).subtracting([.pad])
+      if !matches.isEmpty { return matches }
+    }
+    return []
+  }
   static func scopedApplication(_ raw: String) -> Launch? {
-    let clause = Spoken.strip(Spoken.clean(raw), ["我让", "让", "在", "用", "把", "去"])
-    guard let (app, _) = Launch.leadingApplication(clause), app != .pad else { return nil }
-    return app
+    let matches = scopedCandidates(raw)
+    return matches.count == 1 ? matches.first : nil
   }
 }
 

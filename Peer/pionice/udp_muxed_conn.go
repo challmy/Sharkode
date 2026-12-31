@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/pion/logging"
+	"github.com/pion/stun/v4"
 )
 
 type udpMuxedConnParams struct {
@@ -143,7 +144,6 @@ func (c *udpMuxedConn) WriteTo(buf []byte, rAddr net.Addr) (n int, err error) {
 	if c.isClosed() {
 		return 0, io.ErrClosedPipe
 	}
-	// Each time we write to a new address, we'll register it with the mux
 	netUDPAddr, ok := rAddr.(*net.UDPAddr)
 	if !ok {
 		return 0, errFailedToCastUDPAddr
@@ -156,7 +156,7 @@ func (c *udpMuxedConn) WriteTo(buf []byte, rAddr net.Addr) (n int, err error) {
 	if !addrPort.IsValid() {
 		return 0, errInvalidIPAddress
 	}
-	c.registerAddress(canonicalAddrPort(addrPort))
+	c.registerAddress(canonicalAddrPort(addrPort), buf)
 
 	return c.params.Mux.writeTo(buf, rAddr)
 }
@@ -171,14 +171,17 @@ func (c *udpMuxedConn) WriteToAddrPort(buf []byte, rAddr netip.AddrPort) (n int,
 	if !rAddr.IsValid() {
 		return 0, errInvalidIPAddress
 	}
-	c.registerAddress(canonicalAddrPort(rAddr))
+	c.registerAddress(canonicalAddrPort(rAddr), buf)
 
 	return c.params.Mux.writeToUDPAddrPort(buf, rAddr)
 }
 
-// registerAddress registers addr with the mux the first time this conn
-// writes to it.
-func (c *udpMuxedConn) registerAddress(addr netip.AddrPort) {
+func (c *udpMuxedConn) registerAddress(addr netip.AddrPort, data []byte) {
+	// Only a response to a validated inbound check can take over a proxy
+	// address. Late data or a keepalive from the old session cannot reclaim it.
+	if c.params.Mux.params.PassiveHandover && !isSTUNType(data, stun.BindingSuccess) {
+		return
+	}
 	if !c.containsAddress(addr) {
 		c.addAddress(addr)
 	}

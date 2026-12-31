@@ -8,8 +8,39 @@ enum LocalVision {
     let title: String
     let x: Int
     let y: Int
+    var bounds: CGRect? = nil
+    var confidence: Float = 1
   }
-  static func labels(_ png: Data, englishOnly: Bool = false, confidence: Float = 0.5) async throws -> [Label] {
+  static func labels(_ png: Data, englishOnly: Bool = false, confidence: Float = 0.5) async throws
+    -> [Label]
+  {
+    try await recognize(englishOnly: englishOnly, confidence: confidence) {
+      VNImageRequestHandler(data: png, options: [:])
+    }
+  }
+  // Use one OCR pass. On small, repeated layouts render the *same* window
+  // at a higher sampling resolution. The VN boxes stay normalized.
+  static func planningLabels(_ png: Data, dense: Bool) async throws -> [Label] {
+    try await recognize(englishOnly: false, confidence: 0.3) {
+      if dense, let img = PilotClickPlan.decode(png), max(img.width,img.height) <= 1024,
+        let ctx = CGContext(data: nil, width: 2 * img.width, height: 2 * img.height,
+          bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+        ctx.interpolationQuality = .high
+        ctx.draw(img,in: CGRect(x:0,y:0,width:ctx.width,height:ctx.height))
+        if let expanded = ctx.makeImage() { return VNImageRequestHandler(cgImage: expanded, options: [:]) }
+      }
+      return VNImageRequestHandler(data: png, options: [:])
+    }
+  }
+  static func labels(image: CGImage, confidence: Float) async throws -> [Label] {
+    try await recognize(englishOnly: false, confidence: confidence) {
+      VNImageRequestHandler(cgImage: image, options: [:])
+    }
+  }
+  private static func recognize(
+    englishOnly: Bool, confidence: Float, make: @escaping @Sendable () -> VNImageRequestHandler
+  ) async throws -> [Label] {
     let task = Task.detached(priority: .userInitiated) { () throws -> [Label] in
       try Task.checkCancellation()
       let request = VNRecognizeTextRequest()
@@ -17,15 +48,21 @@ enum LocalVision {
       request.recognitionLanguages =
         englishOnly ? ["en-US"] : ["zh-Hans", "en-US"]
       request.usesLanguageCorrection = false
-      let handler = VNImageRequestHandler(data: png, options: [:])
+      let handler = make()
       try handler.perform([request])
       try Task.checkCancellation()
       return (request.results ?? []).compactMap { item -> Label? in
-        guard let text = item.topCandidates(1).first, text.confidence >= confidence else { return nil }
+        guard let text = item.topCandidates(1).first, text.confidence >= confidence else {
+          return nil
+        }
         let x = Int((item.boundingBox.midX * 1000).rounded())
         let y = Int(((1 - item.boundingBox.midY) * 1000).rounded())
         guard (1...999).contains(x), (1...999).contains(y) else { return nil }
-        return Label(title: text.string, x: x, y: y)
+        let r = item.boundingBox
+        return Label(title: text.string, x: x, y: y,
+          bounds: CGRect(x: r.minX * 1000, y: (1 - r.maxY) * 1000,
+                         width: r.width * 1000, height: r.height * 1000),
+          confidence: text.confidence)
       }
     }
     return try await withTaskCancellationHandler {
@@ -67,7 +104,12 @@ enum LocalVision {
         let x = Int((row.boundingBox.midX * CGFloat(w) / CGFloat(img.width) * 1000).rounded())
         let y = Int(((1 - row.boundingBox.midY) * 1000).rounded())
         guard (1...259).contains(x), (1...999).contains(y) else { return nil }
-        return Label(title: line.string, x: x, y: y)
+        let r = row.boundingBox
+        let scale = CGFloat(w) * 1000 / CGFloat(img.width)
+        return Label(title: line.string, x: x, y: y,
+          bounds: CGRect(x: r.minX * scale, y: (1 - r.maxY) * 1000,
+                         width: r.width * scale, height: r.height * 1000),
+          confidence: line.confidence)
       }
     }
     return try await withTaskCancellationHandler {
@@ -92,13 +134,17 @@ enum LocalVision {
 // Locate a unique toolbar field once, in the frame used to plan the click.
 // A blinking caret or any other pixel transition is unnecessary.
 enum SearchField {
-  static func requested(_ goal: String) -> Bool {
+  private static func safeSearch(_ goal:String)->Bool {
     guard !Spoken.negated(goal),
       ![
         "别搜", "不搜", "不用搜", "不查找", "不要", "别查", "do not", "don’t", "don't", "密码", "验证码", "密钥", "口令",
         "password", "token", "secret",
       ].contains(where: goal.lowercased().contains)
     else { return false }
+    return true
+  }
+  static func requested(_ goal: String) -> Bool {
+    guard safeSearch(goal) else{return false}
     return ["搜", "查找", "检索", "帮我找", "找一下", "search", "look up", "find "].contains(
       where: goal.lowercased().contains)
   }
@@ -126,8 +172,8 @@ enum SearchField {
     else { return nil }
     return query
   }
-  static func permits(_ text: String, goal: String) -> Bool {
-    guard requested(goal), Command.allowedTyping(text),
+  static func permits(_ text: String, goal: String, modelSearch:Bool=false) -> Bool {
+    guard (modelSearch ? safeSearch(goal) : requested(goal)), Command.allowedTyping(text),
       text.contains(where: { $0.isLetter || $0.isNumber }), !Command.trim(text).isEmpty,
       text.utf16.count <= 64, text == text.trimmingCharacters(in: .whitespaces),
       !text.contains("@"), !text.contains("://"),
@@ -183,7 +229,10 @@ enum SearchField {
       let bg = pixel(cx, cy)
       func edge(_ x: Int, _ y: Int) -> Int { abs(pixel(cx + x, cy + y) - bg) }
       guard edge(r, 0) > 20, edge(-r, 0) > 20, edge(0, -r) > 20, edge(0, r) > 20,
-        (r...r + 2).contains(where: { edge($0, $0) > 18 }),
+        // A lens has a one-sided handle. A microphone cradle or a
+        // symmetric ring has a matching stroke across the vertical axis.
+        (r...r + 2).contains(where: { edge($0, $0) > 18 && edge(-$0, $0) < 18 }),
+        !(r + 1...r + 2).contains(where: { edge(1 - $0, $0 + 1) > 22 || edge(-$0, $0) > 22 }),
         edge(-r, -r) < 18, edge(-r, r) < 18
       else { return false }
       var count = 0
@@ -235,6 +284,7 @@ struct PlaybackGlyph: Equatable, Sendable {
   let pause: Bool
   let x: Int
   let y: Int
+  var bounds: CGRect? = nil
   static func requested(_ goal: String) -> Bool {
     let value = goal.lowercased()
     return !Spoken.negated(goal)
@@ -262,13 +312,14 @@ struct PlaybackGlyph: Equatable, Sendable {
       })
     else { return [] }
     var results = [PlaybackGlyph]()
-    func add(_ x: Int, _ y: Int, _ pause: Bool) {
+    func add(_ x: Int, _ y: Int, _ pause: Bool, _ rect: CGRect) {
       let nx = x * 1000 / w
       let ny = y * 1000 / h
       guard (1...999).contains(nx), (1...999).contains(ny),
         !results.contains(where: { abs($0.x - nx) < 6 && abs($0.y - ny) < 6 })
       else { return }
-      results.append(Self(pause: pause, x: nx, y: ny))
+      results.append(Self(pause: pause, x: nx, y: ny,
+        bounds: rect.applying(CGAffineTransform(scaleX: 1000 / CGFloat(w), y: 1000 / CGFloat(h)))))
     }
     // Flood-fill bounded components. Reject arrows, chevrons, next-track
     // buttons and text by requiring a solid triangle, tapered symmetrically.
@@ -326,7 +377,7 @@ struct PlaybackGlyph: Equatable, Sendable {
               && abs($0.midY - bar.midY) <= 1 && abs($0.midX - bar.midX) >= bar.width * 1.4
               && abs($0.midX - bar.midX) <= bar.width * 3.4
           }) {
-            add(Int((bar.midX + other.midX) / 2), Int(bar.midY), true)
+            add(Int((bar.midX + other.midX) / 2), Int(bar.midY), true, bar.union(other))
           }
           bars.append(bar)
         }
@@ -348,9 +399,47 @@ struct PlaybackGlyph: Equatable, Sendable {
           let n = counts[col]
           return n > 0 && abs(sums[col] * 2 - n * (height - 1)) <= n * 3 && n <= counts[col - 1] + 1
         }
-        if ok { add((left + right) / 2, (top + bottom) / 2, false) }
+        if ok {
+          add((left + right) / 2, (top + bottom) / 2, false,
+              CGRect(x: left, y: top, width: width, height: height))
+        }
       }
     }
     return results.count <= 36 ? results : []
+  }
+}
+
+extension LocalVision {
+  static func restore(_ label: Label, to rect: CGRect) -> Label {
+    let transform = CGAffineTransform(a: rect.width / 1000, b: 0, c: 0,
+      d: rect.height / 1000, tx: rect.minX, ty: rect.minY)
+    let p = CGPoint(x: label.x, y: label.y).applying(transform)
+    return Label(title: label.title, x: Int(p.x.rounded()), y: Int(p.y.rounded()),
+      bounds: label.bounds?.applying(transform), confidence: label.confidence)
+  }
+
+  static func zoom(_ png: Data, region: CGRect) async throws -> [Label] {
+    try Task.checkCancellation()
+    guard let source = PilotClickPlan.decode(png) else { throw LabError("局部识别区域无效") }
+    let scale = CGAffineTransform(scaleX: CGFloat(source.width)/1000, y: CGFloat(source.height)/1000)
+    let pixels = region.applying(scale).integral.intersection(PilotLocator.canvas.applying(scale))
+    guard pixels.width >= 8, pixels.height >= 8, let crop = source.cropping(to: pixels)
+    else { throw LabError("局部识别区域无效") }
+    let factor = min(3, 2048 / max(pixels.width, pixels.height))
+    var image = crop
+    if factor > 1, let ctx = CGContext(data:nil, width:Int(pixels.width * factor),
+      height:Int(pixels.height * factor), bitsPerComponent:8, bytesPerRow:0,
+      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+      ctx.interpolationQuality = .high
+      ctx.draw(crop, in: CGRect(x:0,y:0,width:ctx.width,height:ctx.height))
+      image = ctx.makeImage() ?? crop
+    }
+    let actual = pixels.applying(scale.inverted())
+    return try await labels(image:image, confidence:0.3).compactMap {
+      let box = $0.bounds
+      if let box, box.minX <= 1 || box.maxX >= 999 || box.minY <= 1 || box.maxY >= 999 { return nil }
+      let full = restore($0, to:actual)
+      return (1...999).contains(full.x) && (1...999).contains(full.y) ? full : nil
+    }
   }
 }

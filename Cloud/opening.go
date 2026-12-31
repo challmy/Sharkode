@@ -31,7 +31,7 @@ type openingState struct {
 	freezes          int
 }
 
-var openingPhases = []string{"start", "outcome", "attempt", "signal", "pair", "channel", "packet", "frame", "decode", "visible", "relayVisible", "cancel", "denied", "reconnect", "freeze", "timeout", "complete30", "renderUnknown", "thermal", "decodeError", "captureError", "noPacket", "frameIncomplete"}
+var openingPhases = []string{"start", "outcome", "attempt", "signal", "pair", "channel", "packet", "frame", "decode", "visible", "privateVisible", "relayVisible", "cancel", "denied", "reconnect", "freeze", "timeout", "complete30", "renderUnknown", "thermal", "decodeError", "captureError", "noPacket", "frameIncomplete"}
 var openingLimits = []int{100, 200, 300, 500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 13000, 16000, 20000, 30000, 60000, 120000}
 
 func (r openingReport) valid() bool {
@@ -174,6 +174,14 @@ func (g *gateway) countOpening(key, user string, r openingReport, now time.Time)
 		// Use the opening's first report, even for later callbacks across midnight.
 		if r.Kind == "open" {
 			switch metric {
+			case "start", "first", "relayFirst", "promoted":
+				g.watchOpeningLocked(user, o.day, r.Network, metric)
+			case "attempt":
+				if o.seen["relayFirst"] && !o.seen["visible"] && r.Ms >= o.shown && r.Attempt > 1 {
+					g.watchOpeningLocked(user, o.day, r.Network, "retry")
+				}
+			}
+			switch metric {
 			case "start", "directFirst", "relayFirst", "promoted", "first", "outCancel", "outTimeout", "outDecode", "outCapture", "outDenied", "outUnknown":
 				g.countLocked(o.day+"/open15/"+o.slot+"/"+metric, 1)
 			}
@@ -266,7 +274,10 @@ func (g *gateway) countOpening(key, user string, r openingReport, now time.Time)
 			count("outUnknown")
 		}
 	}
-	if event == "visible" || event == "relayVisible" {
+	if event == "visible" {
+		m.live.directPicture(user, r.device, now)
+	}
+	if event == "visible" || event == "privateVisible" || event == "relayVisible" {
 		if event == "visible" && o.seen["relayFirst"] && r.Ms >= o.shown {
 			count("promoted")
 			for _, limit := range openingLimits {
@@ -284,6 +295,8 @@ func (g *gateway) countOpening(key, user string, r openingReport, now time.Time)
 			if event == "relayVisible" {
 				o.seen["relayFirst"] = true
 				count("relayFirst")
+			} else if event == "privateVisible" {
+				count("privateFirst")
 			} else {
 				count("directFirst")
 				// Separate denominator so days containing legacy data do not

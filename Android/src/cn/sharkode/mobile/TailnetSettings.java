@@ -72,7 +72,7 @@ final class TailnetSettings {
     static String dir(Main app){return new File(app.getFilesDir(),"tailnet").getAbsolutePath();}
 
     static JSONObject status(){
-        try{return new JSONObject(Peer.tailnetStatus());}
+        try{return new JSONObject(Peer.androidTailnetStatus());}
         catch(Exception e){return new JSONObject();}
     }
 
@@ -129,7 +129,7 @@ final class TailnetSettings {
             JSONObject status=status();
             if(status.optBoolean("enabled"))return;
             String error="";
-            try{Peer.startTailnet(dir,host,"","");}
+            try{Peer.startAndroidTailnet(dir,host,"","");}
             catch(Exception failure){
                 error=failure.getMessage()==null||failure.getMessage().isEmpty()?"无法启动内置 Tailscale":failure.getMessage();
             }
@@ -370,7 +370,7 @@ final class TailnetSettings {
         worker.execute(()->{
             boolean started=false;
             String message="无法启动内置 Tailscale";
-            try{Peer.startTailnet(dir,host,"",authKey);started=true;}
+            try{Peer.startAndroidTailnet(dir,host,"",authKey);started=true;}
             catch(Exception error){if(error.getMessage()!=null&&!error.getMessage().isEmpty())message=error.getMessage();}
             final boolean ok=started;final String failure=message;
             app.main.post(()->{
@@ -401,7 +401,7 @@ final class TailnetSettings {
 
     private static void disable(Main app,Runnable after){
         worker.execute(()->{
-            try{Peer.stopTailnet();}catch(Exception ignored){}
+            try{Peer.stopAndroidTailnet();}catch(Exception ignored){}
             app.main.post(()->{
                 app.getPreferences(0).edit().putBoolean(KEY_ENABLED,false).apply();
                 wasRunning=false;
@@ -416,9 +416,9 @@ final class TailnetSettings {
         final String dir=dir(app);
         worker.execute(()->{
             String failure="";
-            try{Peer.logoutTailnet();}
+            try{Peer.logoutAndroidTailnet();}
             catch(Exception error){
-                try{Peer.stopTailnet();}catch(Exception ignored){}
+                try{Peer.stopAndroidTailnet();}catch(Exception ignored){}
                 if(error.getMessage()!=null&&!error.getMessage().isEmpty())failure=error.getMessage();
                 else failure="logout failed";
             }

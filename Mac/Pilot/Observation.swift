@@ -270,25 +270,63 @@ extension PilotFrame {
     switch action {
     case .click(let id): return try? item(id)
     case .point(let x, let y):
+      let hits = items.filter { $0.bounds?.contains(CGPoint(x: x, y: y)) == true }
+      if !hits.isEmpty {
+        let controls = hits.filter { $0.isGroundable && $0.role != "AXCell" }
+        if controls.count == 1 { return controls[0] }
+        return hits.count == 1 ? hits[0] : nil
+      }
       let close = items.filter { $0.near([x, y], dx: 26, dy: 13) }
       return close.count == 1 ? close.first : nil
     default: return nil
     }
   }
   func guardPlayback(_ action: DesktopStep, goal: String) throws {
-    guard PlaybackGlyph.requested(goal), let target = target(action) else { return }
-    if target.pauseButton { throw Reobserve(reason: "目标是暂停键。先核对是否已经在播放，不能再次切换。") }
-    guard !target.playButton, let pos = target.center,
-      ["visual", "AXLink", "AXRow", "AXCell", "text", "AXButton"].contains(target.role),
+    guard !isDialog, PlaybackGlyph.requested(goal) else { return }
+    let target = target(action)
+    if target?.pauseButton == true {
+      throw Reobserve(reason: "目标是暂停键。先核对是否已经在播放，不能再次切换。")
+    }
+    if ["全部播放", "播放全部", "继续播放", "恢复播放", "播放列表"].contains(where: goal.contains) { return }
+    if let target, ["播放全部","全部播放","playall"].contains(Launch.key(target.label)) {
+      throw Reobserve(reason:"这是整组操作，请按指定条目核对行内按钮。")
+    }
+    let map = PilotGrounding(self)
+    let selection = map.resolve(goal, group: "playback")
+    if case .point(let x, let y) = action, target == nil {
+      let icons = items.filter { ($0.playButton || $0.pauseButton) && $0.near([x,y], dx: 26,dy: 16) }
+      if !icons.isEmpty { throw Reobserve(reason: "坐标附近有多个候选。请按所属条目选择当前控件编号。") }
+      if case .unique = selection {
+        throw Reobserve(reason: "画面里有目标关联的操作入口。请复核条目，使用本次控件编号。")
+      }
+    }
+    guard let target else { return }
+    if target.playButton {
+      switch selection {
+      case .unique(let match):
+        guard match.action.id == target.id else {
+          throw Reobserve(reason: "按钮不属于指定条目。请在新画面核对条目与对应的操作编号，不能使用其他行或分区按钮。")
+        }
+      case .ambiguous:
+        throw Reobserve(reason: "多个条目都符合名称。核对版本或其他限定信息，无法区分时请询问。")
+      case .unbound:
+        throw Reobserve(reason: "找到了目标文字，但没有确认对应入口。检查行内控件，不要使用分区或全局按钮。")
+      case .unknown:
+        // An explicit object plus a collection of identical actions is not
+        // enough to safely guess a row when every anchor is missing.
+        if items.filter({ $0.playButton }).count > 1,
+          goal.contains(where: { "《「“".contains($0) }) {
+          throw Reobserve(reason: "未辨认出指定名称所属的条目，请重新查找或核对名称。")
+        }
+      }
+      return
+    }
+    guard target.center?.count == 2, target.isObjectLabel || target.role == "AXButton",
       Launch.key(target.label).count >= 2, Launch.key(goal).contains(Launch.key(target.label))
     else { return }
-    let choices = items.filter { item in
-      guard item.playButton, let center = item.center else { return false }
-      return abs(pos[1] - center[1]) <= 13 && abs(pos[0] - center[0]) > 18
-        && abs(pos[0] - center[0]) < 340
-    }
-    if choices.count == 1, let button = choices.first {
-      throw Reobserve(reason: "这是标题。核对同一行的播放控件编号 \(button.id) 和目标是否匹配，不能重复点标题。")
+    if case .unique(let match) = selection,
+      match.labels.contains(where: { $0.id == target.id }) {
+      throw Reobserve(reason: "这是标题。请核对同一行的操作编号，不能重复点标题。")
     }
   }
 }
@@ -298,6 +336,7 @@ struct ActionProof {
   let playback: Bool
   let window: WindowRef?
   let titleWasPresent: Bool
+  let playbackOwner: Set<String>
   static func title(_ label: String, in frame: PilotFrame, awayFrom pos: [Int]) -> Bool {
     frame.items.contains { item in
       guard
@@ -315,7 +354,15 @@ struct ActionProof {
       !["然后", "接着", "之后", "顺便", "并", "再", "同时", "直到", "就停", "就行"].contains(where: goal.contains)
     else { return nil }
     playback = item.playButton && PlaybackGlyph.requested(goal)
-    if !playback {
+    if playback {
+      let map = PilotGrounding(frame)
+      guard case .unique(let binding) = map.resolve(goal, group: "playback"),
+        binding.action.id == item.id else { return nil }
+      let intent = Launch.key(goal)
+      playbackOwner = binding.keys.filter { $0.count >= 2 && intent.contains($0) }
+      guard !playbackOwner.isEmpty else { return nil }
+    } else {
+      playbackOwner = []
       let label = Launch.key(item.label)
       let task = Launch.key(goal)
       guard ["切换到", "切到", "切换至", "选中", "选择", "转到", "进入", "打开"].contains(where: task.contains),
@@ -333,7 +380,14 @@ struct ActionProof {
   }
   func matched(_ frame: PilotFrame) -> Bool {
     guard frame.window == window, let pos = target.center else { return false }
-    if playback { return frame.items.contains { $0.pauseButton && $0.near(pos, dx: 10, dy: 12) } }
+    if playback {
+      let same = PilotGrounding(frame).bindings.filter {
+        $0.action.pauseButton && $0.action.near(pos, dx: 10, dy: 12)
+          && playbackOwner.isSubset(of: $0.keys)
+          && playbackOwner.isSubset(of: Set($0.labels.filter { $0.id > 0 }.map { Launch.key($0.label) }))
+      }
+      return same.count == 1
+    }
     let same = frame.items.filter {
       ($0.label == target.label
         || (target.role == "visual" && $0.role == "visual"
@@ -358,5 +412,42 @@ struct ActionProof {
       break
     }
     return nil
+  }
+}
+
+// One press, one speculative result. Only a final transcript can consume it.
+// A revision invalidates the job even if speech later returns to identical words.
+@MainActor final class SpeechPreview<Value> {
+  private var generation = UUID()
+  private var task: Task<Void, Never>?
+  private var text = ""
+  private var prepared: (Value, ContinuousClock.Instant)?
+
+  func update(_ raw: String, prepare: @escaping @MainActor (String) async -> Value?) {
+    let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard key != text else { return }
+    cancel()
+    guard (2...800).contains(key.count), !Command.stopPhrase(key) else { return }
+    text = key
+    let id = generation
+    task = Task { [weak self] in
+      do { try await Task.sleep(for: .milliseconds(110)) } catch { return }
+      guard !Task.isCancelled, let value = await prepare(key),
+        !Task.isCancelled, self?.generation == id else { return }
+      self?.prepared = (value, .now)
+    }
+  }
+  func consume(_ final: String, now: ContinuousClock.Instant = .now) -> Value? {
+    defer { cancel() }
+    guard text == final.trimmingCharacters(in: .whitespacesAndNewlines),
+      let (value, at) = prepared, at.duration(to: now) < .seconds(2) else { return nil }
+    return value
+  }
+  func cancel() {
+    generation = UUID()
+    task?.cancel()
+    task = nil
+    text = ""
+    prepared = nil
   }
 }

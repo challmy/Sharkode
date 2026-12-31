@@ -10,7 +10,7 @@ struct RadioControl: View {
     @State private var captureTask: Task<Void, Never>?
     @Binding var holding: Bool
     @State private var askSpeechConsent=false
-    @State private var cancelled = false
+    @Binding var cancelled: Bool
     @State private var original = ""
     private var showsActions: Bool { (!model.draft.isEmpty || sendingPulse) && !holding && !voice.preparing && !voice.recording }
     @Binding var sendingPulse: Bool
@@ -19,8 +19,6 @@ struct RadioControl: View {
     @State private var pulseReset: Task<Void,Never>?
     @AppStorage("sendMotion") private var sendMotion = true
     @AppStorage("stationHaptics") private var haptics = true
-    @ScaledMetric(relativeTo: .title3) private var talkLabelSize: CGFloat = 20
-    private let waveScale: CGFloat = 1.12
     private var keyHeight: CGFloat { vertical == .compact ? 50 : 64 }
     private var canSend: Bool {
         !model.draft.isEmpty && model.draft.utf8.count <= 12000 && model.online && model.snapshot?.inputEnabled == true && !model.sending && !voice.recording && (!voice.preparing || voice.finalizing)
@@ -31,7 +29,7 @@ struct RadioControl: View {
     var body: some View {
         Group {
             if orb {
-                talkKey.frame(width:48,height:48).background(holding ? Color.red : Color.black,in:Circle())
+                talkKey.frame(width:48,height:48)
                     .clipShape(Circle())
             } else {
         VStack(spacing: 12) {
@@ -45,7 +43,7 @@ struct RadioControl: View {
                 ZStack(alignment: .leading) {
                     RadioShells(width: width, height: keyHeight, sendWidth: sendWidth,
                                 splitGap: splitGap, expanded: showsActions, holding: holding, cancelled: cancelled)
-                        .opacity(showsActions || holding || cancelled ? 1 : 0)
+                        .opacity(showsActions ? 1 : 0)
                         .accessibilityHidden(true).allowsHitTesting(false)
                     HStack(spacing: 0) {
                         talkKey
@@ -104,32 +102,27 @@ struct RadioControl: View {
                 Button("同意使用"){if let a=model.account{UserDefaults.standard.set(true,forKey:CloudVoiceConsent.key(a))}}
                 Button("取消",role:.cancel){}
             }message:{Text("按住说话时，录音会通过 Sharkode 实时发送给阿里云（北京）并转换成文字。上滑取消会停止传输并丢弃本次草稿。你可以在设置中撤回同意。")}
-            .onDisappear { pulseReset?.cancel(); sendingPulse=false; holding = false; captureTask?.cancel(); voice.stop() }
+            .onDisappear { pulseReset?.cancel(); sendingPulse=false; holding = false; cancelled=false; captureTask?.cancel(); voice.stop() }
     }
     private func sendDraft() { Task { await model.act(.type(model.draft, enter), displayed:model.snapshot) } }
+    @Environment(\.colorScheme) private var scheme
     private var talkKey: some View {
-                HStack(spacing: showsActions ? 9 : 12) {
-                    if orb {
-                        if voice.finalizing { ProgressView().tint(.white) }
-                        else { Image(systemName:cancelled ? "xmark" : holding ? "waveform" : "mic.fill") }
-                    } else {
-                    wave
-                    Text(locale.interfaceText(cancelled ? "松开取消" : (holding ? "上滑取消" : (voice.finalizing ? "正在转写…" : "按住说话"))))
-                        .font(.system(size: talkLabelSize, weight: .semibold, design: .rounded))
-                        .lineLimit(1).minimumScaleFactor(0.78)
-                    wave.scaleEffect(x:-1,y:1)
-                    }
-                }.foregroundStyle(.white)
+        let phase:VoicePhase = cancelled ? .error : voice.finalizing ? .thinking : voice.recording ? .listening : voice.preparing ? .connecting : model.sending ? .disabled : .idle
+        let label=locale.interfaceText(cancelled ? "松开取消" : holding ? "上滑取消" : voice.finalizing ? "正在转写…" : "按住说话")
+        return VoicePill(orb:orb,level:CGFloat(voice.levels.last ?? 0),phase:phase,text:label,embedded:showsActions || orb,standardVoice:true)
+                    .environment(\.colorScheme,showsActions || orb ? .dark:scheme)
                     .frame(maxWidth:.infinity,minHeight:orb ? 48 : keyHeight)
                     .contentShape(Rectangle())
                     .overlay {
                         PressSurface(haptics:haptics, down:{
                             guard !model.sending, !voice.finalizing else {return}
                             holding = true; cancelled = false; begin()
-                        }, move:{ delta in if holding { cancelled = delta < -44 } },
+                        }, move:{ delta in
+                            if holding {cancelled = delta < (cancelled ? -34 : -44)}
+                        },
                         up:{ interrupted, duration in
                             let quickEdit = !orb && !interrupted && !cancelled && duration < 0.28 && original.isEmpty && !model.sending
-                            release(discard:interrupted || cancelled || quickEdit)
+                            release(discard:cancelled || quickEdit)
                             if quickEdit { Task { @MainActor in await Task.yield(); openEditor() } }
                         })
                     }
@@ -137,14 +130,6 @@ struct RadioControl: View {
                     .accessibilityHint(locale.interfaceText("双击开始，再次双击结束"))
                     .accessibilityAction(named:"键盘输入") { openEditor() }
                     .accessibilityAction { if voice.recording { voice.finishPhrase() } else if !voice.preparing && !model.sending { begin() } }
-    }
-    private var wave: some View {
-        HStack(spacing: 2 * waveScale) {
-            ForEach(0..<7) { i in
-                let amplitude = holding ? 4 + CGFloat(voice.levels[i]) * 23 : CGFloat([4,7,11,17,12,8,4][i])
-                Capsule().fill(.white).frame(width: 2.3 * waveScale, height: amplitude * waveScale)
-            }
-        }.accessibilityHidden(true)
     }
     private func begin() {
         original = model.draft
@@ -165,9 +150,27 @@ struct RadioControl: View {
     }
     private func release(discard: Bool) {
         guard holding else { return }
+        if discard {
+            var transaction=Transaction(animation:nil)
+            transaction.disablesAnimations=true
+            withTransaction(transaction) {
+                captureTask?.cancel()
+                voice.stop()
+                model.draft=original
+                holding=false
+                cancelled=false
+            }
+            model.preserveDraft()
+            return
+        }
         holding = false
-        if discard { captureTask?.cancel(); voice.stop(); model.draft = original }
-        else if voice.recording { voice.finishPhrase() } else { captureTask?.cancel(); voice.stop(); model.draft = original }
+        if voice.recording { voice.finishPhrase() }
+        else if !voice.finalizing {
+            // The timer or a disconnected socket may have ended capture
+            // before touch-up. Keep the last transcript, including its prefix.
+            captureTask?.cancel()
+            if voice.preparing { voice.stop() }
+        }
         cancelled = false
         model.preserveDraft()
     }
@@ -218,8 +221,10 @@ private struct RadioShells: View {
     let width, height, sendWidth, splitGap: CGFloat
     let expanded, holding, cancelled: Bool
     @Environment(\.accessibilityReduceTransparency) private var solid
+    @Environment(\.colorScheme) private var scheme
     private var ink: Color {
-        if cancelled { return Color(red: 0.38, green: 0.09, blue: 0.12) }
+        if cancelled { return Color.red }
+        if scheme == .dark { return Color(white:0.18) }
         // Both layouts use 35% of the sRGB interval from black to #1D1D1D.
         return Color(.sRGB, white: 10.0 / 255.0, opacity: 1)
     }
@@ -273,6 +278,10 @@ struct TranscriptBalloon: View {
     let available: CGFloat
     let maximumHeight: CGFloat
     let solid: Bool
+    var dark = false
+    @Environment(\.colorScheme) private var scheme
+    private var blackBubble:Bool { !dark && scheme == .light }
+    private var ink: Color { dark || blackBubble ? .white : Station.ink }
     let canClear: Bool
     let edit: () -> Void
     let clear: () -> Void
@@ -290,25 +299,27 @@ struct TranscriptBalloon: View {
             transcript(width:measure,height:height)
             if canClear {
                 Button(action:clear) {
-                    Image(systemName:"xmark").font(.system(size:10,weight:.semibold)).foregroundStyle(Station.ink)
-                        .frame(width:23,height:23).background(Station.ink.opacity(0.065),in:Circle())
-                        .overlay { Circle().strokeBorder(Station.ink.opacity(0.15),lineWidth:0.65) }
+                    Image(systemName:"xmark").font(.system(size:10,weight:.semibold)).foregroundStyle(ink)
+                        .frame(width:23,height:23).background(ink.opacity(0.065),in:Circle())
+                        .overlay { Circle().strokeBorder(ink.opacity(0.15),lineWidth:0.65) }
                         .frame(width:44,height:44).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityLabel(locale.interfaceText("清除草稿"))
             } else { Color.clear.frame(width:gutter,height:1) }
         }.padding(.bottom,7)
          .background {
-            if solid { BalloonShape().fill(Station.paper) }
+            if blackBubble { BalloonShape().fill(.black) }
+            else if dark { BalloonShape().fill(Color(white:0.14)) }
+            else if solid { BalloonShape().fill(Station.paper) }
             else { BalloonShape().fill(.regularMaterial) }
          }
-         .overlay { BalloonShape().stroke(Station.ink.opacity(0.22),lineWidth:0.7).allowsHitTesting(false) }
-         .shadow(color:Station.ink.opacity(0.10),radius:7,y:3)
+         .overlay { BalloonShape().stroke(ink.opacity(0.22),lineWidth:0.7).allowsHitTesting(false) }
+         .shadow(color:(blackBubble ? Color.black:ink).opacity(0.10),radius:7,y:3)
     }
     private func transcript(width measure:CGFloat,height:CGFloat) -> some View {
         ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment:.leading,spacing:0) {
-                        Text(text).font(.system(size:fontSize)).foregroundStyle(Station.ink)
+                        Text(text).font(.system(size:fontSize)).foregroundStyle(ink)
                             .frame(maxWidth:.infinity,alignment:.leading)
                         Color.clear.frame(height:1).id("tail")
                     }
@@ -355,7 +366,7 @@ struct DraftEditor: View {
     }
 }
 
-private struct PressSurface: UIViewRepresentable {
+struct PressSurface: UIViewRepresentable {
     var haptics: Bool
     var down: () -> Void
     var move: (CGFloat) -> Void
@@ -457,21 +468,41 @@ struct SkyPad:View {
     @AppStorage("stationHaptics") private var haptics=true
     let orb:Bool
     @Environment(\.verticalSizeClass) private var vertical
+    private var phaseLabel:(VoicePhase,String) {
+        if !model.online || model.snapshot?.inputEnabled != true {return (.disabled,"等待电脑")}
+        if mic.setup != nil || ["失败","中断","未响应","重试","出错"].contains(where:mic.status.contains) {return (.error,"连接异常")}
+        if mic.confirmHandsFree {return (.idle,"等待确认")}
+        if mic.status.contains("思考") || mic.status.contains("处理") {return (.thinking,"正在思考")}
+        if mic.status.contains("操作") {return (.speaking,"正在操作")}
+        if mic.connecting || mic.status.contains("连接模型") || (!mic.active && (mic.handsFree || !mic.pilot)) {return (.connecting,"正在连接")}
+        if !mic.active {return (.idle,"按住 · Pilot")}
+        return (.listening,mic.pilot ? "Pilot · 正在听":"SkyDive · 传音中")
+    }
+    @State private var showingReply=false
+    @State private var replyFailed=false
+    @State private var clearReply:Task<Void,Never>?
+    private var pill:some View {
+        let state=phaseLabel
+        let replying=showingReply && state.0 == .listening && !mic.pilotReply.isEmpty
+        let current:VoicePhase=replying ? (replyFailed ? .error:.speaking):state.0
+        let message=replying ? (replyFailed ? "需要确认":"已回复"):state.1
+        return VoicePill(orb:orb,level:CGFloat(mic.power),phase:current,text:message)
+            .onChange(of:mic.pilotReply){_,text in
+                clearReply?.cancel()
+                showingReply = !text.isEmpty
+                replyFailed=["没能","未能","暂停本轮","还没有","未处理","无法","未确认"].contains(where:text.contains)
+                clearReply=Task {try? await Task.sleep(for:.seconds(1.6));if !Task.isCancelled {showingReply=false}}
+            }
+            .onDisappear{clearReply?.cancel()}
+    }
     var body:some View {
-        HStack(spacing:10){
-            Group { if mic.pilot && !mic.active { Image("PilotMark").resizable().scaledToFit().frame(width:23,height:23) } else { Image(systemName:mic.active ? "waveform":"sparkles") } }
-                .scaleEffect(1+CGFloat(mic.power)*0.38)
-            if !orb {Text(mic.status.isEmpty ? mic.prompt:mic.status).font(.headline).minimumScaleFactor(0.6).lineLimit(1)}
-        }
-        .foregroundStyle(.white).padding(.horizontal,orb ? 0:12)
-        .frame(maxWidth:orb ? 48:.infinity).frame(height:orb ? 48:(vertical == .compact ? 50:64))
-        .background(.black,in:Capsule())
-        .overlay(Capsule().strokeBorder(LinearGradient(colors:[.cyan,.white,.indigo],startPoint:.topLeading,endPoint:.bottomTrailing),lineWidth:mic.active ? 2:1))
-        .shadow(color:.cyan.opacity(mic.active ? 0.4:0),radius:10)
-        .overlay(alignment:.topTrailing){
-            if orb && !mic.status.isEmpty && !mic.active {Text(String(mic.status.prefix(16))).font(.caption).padding(8).background(.regularMaterial,in:Capsule()).fixedSize().offset(y:-40)}
-        }
-        .contentShape(Capsule())
+        Group {
+            if mic.handsFree || !mic.pilot {
+                Button {mic.exitMode()} label:{
+                    pill
+                }.buttonStyle(.plain).accessibilityLabel(phaseLabel.1+"，点按结束免提传音")
+            } else {
+        pill
         .overlay {
             PressSurface(haptics:haptics,down:{
                 guard model.online, model.snapshot?.inputEnabled==true, !model.switchingPreview,
@@ -480,10 +511,13 @@ struct SkyPad:View {
             },move:{_ in},up:{cancelled,_ in if mic.active || mic.connecting {mic.stop(commit:!cancelled)}})
             .clipShape(Capsule())
         }
+            }
+        }
+        .frame(maxWidth:orb ? 48:.infinity)
         .padding(.horizontal,orb ? 0:20)
         .onChange(of:phase){_,v in if v != .active {mic.stop()}}
         .onChange(of:model.attachmentRevision){_,_ in mic.stop()}
         .onChange(of:model.online && !model.switchingPreview && model.snapshot?.inputEnabled==true){_,valid in if !valid {mic.stop()}}
-        .onDisappear {mic.stop()}
+        .onDisappear {if !mic.handsFree {mic.stop()}}
     }
 }

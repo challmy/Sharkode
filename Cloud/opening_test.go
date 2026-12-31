@@ -293,3 +293,35 @@ func TestOpenSlotsFollowFirstReportAcrossMidnight(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRelayRecoveryNeedsNewDirectPicture(t *testing.T) {
+	b, err := openBusiness(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.db.Close()
+	g := gateway{biz: b}
+	r := openingReport{device: "mac", Kind: "open", Network: "cell", OS: "ios", Host: "macos", Quality: "auto", Attempt: 1}
+	send := func(name string) {
+		r.Event = name
+		if !g.countOpening("session", "account", r, time.Now()) {
+			t.Fatal(name)
+		}
+	}
+	live := &g.routes.live
+	live.relayIssue("account", "mac", "relay_pro_required")
+	send("channel")
+	send("relayVisible")
+	if live.blocked[0].row.RecoveredAt != 0 {
+		t.Fatal("channel or relay is not direct video")
+	}
+	send("visible")
+	if live.blocked[0].row.RecoveredAt == 0 {
+		t.Fatal("missed promotion")
+	}
+	live.relayIssue("account", "mac", "relay_pro_required")
+	send("visible")
+	if live.blocked[0].row.RecoveredAt != 0 {
+		t.Fatal("duplicate report recovered a new issue")
+	}
+}

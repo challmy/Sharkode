@@ -11,16 +11,16 @@ button,select,a{font:inherit;color:inherit}button,a{cursor:pointer}a{text-decora
 main>h2,main>p,main>form{padding:14px 18px;margin:0}main>h2{font-size:18px}.foot details[open]{text-align:left}button:hover,a:hover{filter:brightness(.94)}:focus-visible{outline:2px solid #447dad;outline-offset:3px}
 @media(prefers-reduced-motion:no-preference){button,a,.switch:after{transition:transform .16s,filter .16s}button:active,a:active{transform:scale(.98)}.card{animation:rise .25s ease-out}@keyframes rise{from{transform:translateY(8px);opacity:.5}}}
 
-#release-notice{width:min(400px,91vw);border:1px solid #fff9;background:#faf9f5f5;color:inherit;padding:24px;border-radius:24px;box-shadow:0 18px 55px #1a18152e}
-#release-notice::backdrop{background:#28261f38;backdrop-filter:blur(6px)}
-#release-notice h3{font-size:20px;margin:0}#release-notice p{white-space:pre-wrap;overflow-wrap:anywhere}
-#release-notice progress{width:100%;accent-color:#191919}
-#release-notice footer{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
-#release-notice button:first-child{color:#242424;background:#e9e8e4}
-#release-notice button:last-child{background:#191919;color:white}
+:is(#release-notice,#canvas-consent){width:min(400px,91vw);border:1px solid #fff9;background:#faf9f5f5;color:inherit;padding:24px;border-radius:24px;box-shadow:0 18px 55px #1a18152e}
+:is(#release-notice,#canvas-consent)::backdrop{background:#28261f38;backdrop-filter:blur(6px)}
+:is(#release-notice,#canvas-consent) h3{font-size:20px;margin:0}:is(#release-notice,#canvas-consent) p{white-space:pre-wrap;overflow-wrap:anywhere}
+:is(#release-notice,#canvas-consent) progress{width:100%;accent-color:#191919}
+:is(#release-notice,#canvas-consent) footer{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
+:is(#release-notice,#canvas-consent) button:first-child{color:#242424;background:#e9e8e4}
+:is(#release-notice,#canvas-consent) button:last-child{background:#191919;color:white}
 body:has(.preferences) .sea{opacity:.13}
 .preferences{min-width:0}
-.segments{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:3px;gap:3px;border-radius:12px;background:#e5e4dfee}
+.segments{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding:3px;gap:3px;border-radius:12px;background:#e5e4dfee}
 .segments label{position:relative;display:flex;cursor:pointer}
 .segments input{position:absolute;opacity:0;width:1px;height:1px}
 .segments span{flex:1;display:grid;place-items:center;padding:7px 4px;border-radius:9px;text-align:center;color:#595955;font-size:13px;overflow-wrap:anywhere}
@@ -28,7 +28,7 @@ body:has(.preferences) .sea{opacity:.13}
 .segments :checked+span{background:#fff;color:#191919;box-shadow:0 1px 4px #332e221c;font-weight:600}
 .segments :focus-visible+span{outline:2px solid #447dad}
 .preferences>section{display:none}
-.preferences:has([value=general]:checked) .general,.preferences:has([value=connection]:checked) .connection,.preferences:has([value=account]:checked) .account{display:block}
+.preferences:has([value=general]:checked) .general,.preferences:has([value=connection]:checked) .connection,.preferences:has([value=voice]:checked) .voice,.preferences:has([value=account]:checked) .account{display:block}
 .preferences h2{margin:17px 7px 7px;font-size:13px;font-weight:600;color:#464640}
 .setting-label{display:flex;align-items:center;gap:9px;min-width:0;overflow-wrap:anywhere}
 .setting-label svg,.setting-label img{width:18px;height:18px;flex:none;opacity:.82}
@@ -55,9 +55,55 @@ body:has(.preferences) .sea{opacity:.13}
 #vpn code,#vpn pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;background:#26251b09;border-radius:7px;padding:8px;margin:7px 0}
 #vpn p{margin:8px 0}
 @media(max-width:440px){main:has(.preferences){padding:12px;gap:12px}.preference-group{padding-inline:12px}.segments span{font-size:12px}.preference button:not(.access){padding-inline:8px}}
-[popover]{width:min(280px,78vw);padding:16px;border:1px solid #24221f23;border-radius:14px;background:#fff;color:#282823;box-shadow:0 8px 30px #0002;font-size:13px;line-height:1.6}.preference button[popovertarget$="-info"]{background:none;border:none;padding:4px;color:#64645e;font-size:17px}</style><body>{{if .Animation}}<iframe class="sea" src="{{.Ocean}}" title="" aria-hidden="true" tabindex="-1" sandbox="allow-scripts"></iframe>{{end}}<main data-revision="{{.Revision}}" data-bound="{{if .User}}yes{{else}}no{{end}}">
+[popover]{width:min(280px,78vw);padding:16px;border:1px solid #24221f23;border-radius:14px;background:#fff;color:#282823;box-shadow:0 8px 30px #0002;font-size:13px;line-height:1.6}.preference button[popovertarget$="-info"]{background:none;border:none;padding:4px;color:#64645e;font-size:17px}.pilot-config summary{cursor:pointer;font-weight:600;padding:12px 0}
+.pilot-config input:not([type=checkbox]){border:1px solid #19191922;background:white;border-radius:10px;padding:9px 11px;margin-top:4px;font:inherit}
+.pilot-config button[value=enable]{background:#191919;color:white}.pilot-config form{margin:0 0 10px}
+.setting-error{color:#a32620;font-size:13px;line-height:1.5;overflow-wrap:anywhere;margin:8px 0}
+main:has(.preferences){padding:14px clamp(14px,4.5vw,24px) 20px;gap:10px;font-size:13px}
+main:has(.preferences) header{background:none;border:none;padding:0;box-shadow:none;gap:7px}
+main:has(.preferences) header .status{display:none}
+main:has(.preferences) header .back{order:-1;margin:0 4px 0 0;padding:0;width:31px;height:32px;border-radius:10px;background:#ffffff44}
+main:has(.preferences) header .mark{width:25px}
+main:has(.preferences) header .wordmark{width:106px}
+.segments{position:sticky;top:0;z-index:3;max-width:430px;margin:auto;padding:2px;gap:1px;background:#e5e4e1;box-shadow:0 0 0 4px #f8f7f3;border-radius:9px}
+.segments span{font-size:12px;color:#242424;padding:5px 2px;border-radius:7px;line-height:1.35}
+.preferences h2{margin:13px 6px 5px;font-size:12px;color:#747471}
+.preference-group,.voice article{background:#faf9f588;border-color:#21211f29;border-radius:15px;padding-inline:14px}
+.preferences .preference{min-height:39px;gap:6px;padding:3px 0}
+.preferences .setting-label{gap:9px}
+.preferences .setting-label :is(svg,img){width:17px;height:17px}
+.preferences .preference select{width:clamp(107px,27vw,144px);padding:4px 6px;border:0;background:#e8e7e4}
+.preferences .preference button:not(.access){font-size:12px;padding:4px 8px;border-color:transparent}
+.preferences button[popovertarget$="-info"]{background:none;padding:2px!important;color:#71716c}
+.preferences .switch{width:44px;height:23px;padding:2px;background:#dfdedb;transition:background .16s}
+.preferences .switch:after{width:25px;height:19px;border-radius:14px;transition:transform .16s}
+.preferences [aria-checked=true] .switch{background:#267557}
+.preferences [aria-checked=true] .switch:after{transform:translateX(15px)}
+.preferences section:not(.voice) p{margin:4px 10px 8px 26px;color:#70706d;line-height:1.55;font-size:11px}
+.preferences section>p{padding-left:14px}
+.preferences .preference>p{padding:0}
+.preferences.enhanced .preference:has(select:is([name=language],[name=shortcut],[name=mode])) button[name=action]{display:none}
+.preferences .preference:has(select[name=mode]) .setting-label{padding-right:26px}
+.preferences .preference-group p+.preference{border-top:1px solid #24221f1c}
+.preferences .preference:has(select[name=mode]) button[popovertarget]{order:-1;position:absolute;right:calc(clamp(107px,27vw,144px) + 9px)}
+.preferences .preference:has(select[name=mode]){position:relative}
+.preferences #vpn{border-top:1px solid #24221f1c}
+.preferences .preference .access:hover{color:#000}
+@media(max-width:395px){.segments span{font-size:11px}.preferences .preference-group{padding-inline:10px}}
+@media(prefers-reduced-motion:reduce){.preferences .switch,.preferences .switch:after{transition:none}}
+.voice article{margin-top:12px;padding:14px;border:1px solid #24221f29;background:#faf9f588;border-radius:15px}
+.voice article h2{display:flex;align-items:center;justify-content:space-between;margin:0;font-size:17px;color:#191919}
+.voice small{font-size:12px;font-weight:500;padding:3px 10px;background:#ebeae5;border-radius:15px}
+.voice article p{margin:7px 0;color:#625f59;line-height:1.55;font-size:12px}
+.voice article h2+p{font-size:14px;color:#34322e}
+.voice summary{padding:12px 0 0;cursor:pointer;font-weight:600;border-top:1px solid #25252514;margin-top:12px}
+.voice button:not(.access){padding:9px 14px;font-size:13px;border-radius:12px;background:#ecebe6;color:#242421}
+.voice button[value=enable]{background:#191919;color:white}
+.voice button[value=stop],.voice button[value=forget]{color:#99362c}
+.voice .setting-error,.preferences .setting-error{color:#a32620;font-size:13px;background:#ffeee8;border-radius:10px;padding:9px;flex-basis:100%}
+</style><body>{{if .Animation}}<iframe class="sea" src="{{.Ocean}}" title="" aria-hidden="true" tabindex="-1" sandbox="allow-scripts"></iframe>{{end}}<main data-revision="{{.Revision}}" data-bound="{{if .User}}yes{{else}}no{{end}}">
 <header><img class="mark" src="data:image/png;base64,{{.Mark}}" alt=""><img class="wordmark" src="data:image/png;base64,{{.Wordmark}}" alt="Sharkode"><div class="status"><strong>{{.Computer}}</strong><span class="presence" data-tone="{{.Tone}}">{{.Status}}</span></div>
-{{if eq .View "settings"}}<a class="back" href="?page=home" aria-label="{{tr $.Language "返回"}}">‹</a>{{else}}<a href="?page=settings" aria-label="{{tr $.Language "设置"}}">⚙</a>{{end}}</header>
+{{if eq .View "settings"}}<a class="back" href="?page=home" aria-label="{{tr $.Language "返回"}}"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M11 3 5 9l6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></a>{{else}}<a href="?page=settings" aria-label="{{tr $.Language "设置"}}">⚙</a>{{end}}</header>
 {{if eq .View "forget"}}<h2>{{tr $.Language "退出账号并解除绑定？"}}</h2><p>{{tr .Language "退出 %@ 后，所有已配对的手机将无法连接这台电脑。" .User}}</p>{{if .Error}}<p role="alert">{{tr $.Language .Error}}</p>{{end}}<form method="post"><button name="action" value="forget">{{tr $.Language "退出并解绑"}}</button> <a href="?page=settings#account">{{tr $.Language "取消"}}</a></form>{{end}}
 {{if eq .View "code"}}
 {{if .Card}}<section class="card bubble"><a class="back" href="?page=home" aria-label="{{tr $.Language "返回"}}">×</a><div class="ticket-head"><img class="mark" src="data:image/png;base64,{{.Mark}}" alt="">{{tr $.Language "设备绑定码"}} <small>{{.CodeID}}</small></div><img class="qr" src="data:image/png;base64,{{.Card.QR}}" alt="{{tr $.Language "电脑绑定二维码"}}"><div class="foot"><span>{{if .User}}{{tr $.Language "用 Sharkode 扫描"}}{{else}}{{tr $.Language "扫码绑定后自动允许远程连接"}}{{end}}</span><details><summary>{{tr $.Language "配对链接"}}</summary><code>{{.Card.Link}}</code></details></div></section>{{end}}
@@ -70,6 +116,7 @@ body:has(.preferences) .sea{opacity:.13}
 <div class="segments" role="radiogroup" aria-label="{{tr $.Language "设置"}}">
 <label><input type="radio" name="tab" value="general" checked><span>{{tr $.Language "通用"}}</span></label>
 <label><input type="radio" name="tab" value="connection"><span>{{tr $.Language "连接与隐私"}}</span></label>
+<label><input type="radio" name="tab" value="voice"><span>{{if eq .Language "zh-Hans"}}语音控制{{else if eq .Language "zh-Hant"}}語音控制{{else}}Voice{{end}}</span></label>
 <label><input type="radio" name="tab" value="account"><span>{{tr $.Language "账号与更新"}}</span></label>
 </div>
 <section class="general">
@@ -79,7 +126,7 @@ body:has(.preferences) .sea{opacity:.13}
 <form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .KeepRunning}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.KeepRunning}}" name="action" value="keep-running"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM3 9h18M6 6.5h.1M9 6.5h.1"/></svg><span>{{tr $.Language "关闭窗口后继续运行"}}</span></span><span class="switch" aria-hidden="true"></span></button></form>
 {{if .User}}<form class="preference" method="post"><label><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.5 12a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5 19 19M5 19l1.5-1.5M17.5 6.5 19 5"/></svg><span>{{tr $.Language "保持唤醒"}}</span></span> <select name="mode"><option value="system" {{if eq .Wake "system"}}selected{{end}}>{{tr $.Language "按系统设置"}}</option><option value="online" {{if eq .Wake "online"}}selected{{end}}>{{tr $.Language "接电息屏在线"}}</option><option value="ac" {{if eq .Wake "ac"}}selected{{end}}>{{tr $.Language "仅接电源"}}</option><option value="always" {{if eq .Wake "always"}}selected{{end}}>{{tr $.Language "始终"}}</option></select></label> <button type="button" popovertarget="wake-info" aria-label="保持唤醒说明">ⓘ</button><button name="action" value="wake">{{tr $.Language "应用"}}</button><div popover id="wake-info">{{tr $.Language "接电息屏在线允许显示器关闭。若要合盖使用，请同时将接电合盖动作设为不采取任何操作。"}}</div></form>{{end}}
 {{if and .User .Lid}}<form class="preference" method="post">
-<span>合盖不息屏</span>
+<span class="setting-label"><svg viewBox="0 0 24 24"><path d="M4 16V5h16v11M2 19h20"/></svg>合盖不息屏</span>
 <div popover id="lid-info">仅在接电时临时修改合盖动作，内屏仍会关闭。到期、拔电或正常退出时尝试恢复。异常退出后请检查电源计划。请保持通风，勿放入包内。</div>
 {{if eq .Lid "不采取任何操作"}}<button type="button" popovertarget="lid-info">ⓘ</button>已由系统管理
 {{else if or (eq .Lid "睡眠") (eq .Lid "休眠") (eq .Lid "关机")}}
@@ -96,12 +143,52 @@ body:has(.preferences) .sea{opacity:.13}
 <form method="post" class="preference"><button class="access" role="switch" aria-checked="{{.Animation}}" name="action" value="animation"><span class="setting-label"><img src="data:image/png;base64,{{$.Mark}}" alt=""><span>{{tr $.Language "鲨鱼动画"}}</span></span><span class="switch" aria-hidden="true"></span></button></form>
 </div>
 </section>
+<section class="voice">
+{{if and .User .Allowed}}
+<article><h2>Sharkode Pilot <small>{{if .Pilot.Enabled}}已开启{{else}}未开启{{end}}</small></h2>
+<p>R11 · 系统指令在本机执行，复杂任务交给模型。无需音频驱动。</p>
+<p>允许已配对手机在直连整屏时操作电脑。按住时语音实时发送到阿里云听写，松手后执行。取消不会执行，已传音频无法撤回。指令、窗口标题和控件文字发送到下方模型。按 Esc 结束当前任务，暂停共享或退出后需重新开启。</p>
+{{if .Pilot.Enabled}}<p id="pilot-last" aria-live="polite">{{.Pilot.Last}}</p><form method="post"><input type="hidden" name="action" value="pilot"><button name="pilotAction" value="stop">停止并关闭 Pilot</button></form>{{end}}
+<details class="pilot-config"><summary>{{if .Pilot.Saved}}管理模型与授权{{else}}配置模型与授权{{end}}</summary>
+<form method="post" autocomplete="off" style="display:grid;gap:9px;padding:12px 0">
+<input type="hidden" name="action" value="pilot">
+<label>模型模式<select name="protocol"><option value="">普通视觉</option><option value="qwen" {{if eq .Pilot.Protocol "qwen"}}selected{{end}}>实时交互 · 千问</option><option value="openai" {{if eq .Pilot.Protocol "openai"}}selected{{end}}>实时交互 · OpenAI</option><option value="gemini" {{if eq .Pilot.Protocol "gemini"}}selected{{end}}>实时交互 · Gemini Live</option><option value="gemini-bearer" {{if eq .Pilot.Protocol "gemini-bearer"}}selected{{end}}>实时交互 · Gemini 中转 Bearer</option></select></label>
+<p>实时交互请填完整 WSS 地址或服务根地址。确认后持续发送语音和授权屏幕到所选服务，可能产生费用。退出即停。可说「在屏幕上显示字幕」。</p>
+<label>模型接口<input style="width:100%" type="url" name="endpoint" value="{{.Pilot.Endpoint}}" placeholder="https://api.example.com/v1" required></label>
+<p>可直接填写服务商的 /v1 地址，也支持完整的 /chat/completions 地址。</p>
+<label>模型名称<input style="width:100%" name="model" value="{{.Pilot.Model}}" required></label>
+<label>API Key<input style="width:100%" type="password" autocomplete="new-password" name="apiKey" placeholder="{{if .Pilot.Saved}}留空沿用原地址的密钥{{else}}仅加密保存在本机{{end}}"></label>
+<label><input type="checkbox" name="vision" {{if .Pilot.Vision}}checked{{end}}>允许视觉模型查看所选显示器的截图</label>
+<label><input type="checkbox" name="ocr" {{if .Pilot.OCR}}checked{{end}}>控件不足时用 Windows 本地识字，将屏幕文字提供给模型</label>
+<button name="pilotAction" value="enable">保存并允许手机操作</button> <button name="pilotAction" value="testLive">测试实时连接</button><output aria-live="polite"></output></form>
+{{if .Pilot.Saved}}<form method="post"><input type="hidden" name="action" value="pilot"><button name="pilotAction" value="forget">关闭并移除模型配置</button></form>{{end}}
+</details>
+</article>
+<article><h2>Skydive <small>{{if .SkyAllowed}}已允许传音{{else}}未开启{{end}}</small></h2>
+<p>把声音送到电脑上的 ChatGPT。仅此模式需要 VB-CABLE。</p>
+<div>
+<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .SkyAllowed}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.SkyAllowed}}" name="action" value="sky-audio"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4M7 6v12M12 3v18M17 6v12M21 10v4"/></svg>{{tr $.Language "允许已配对手机实时传音"}}</span><span class="switch" aria-hidden="true"></span></button></form>
+</div>
+<p>{{tr $.Language "仅限直连整屏。暂停共享或退出 Sharkode 后授权失效。请先安装 VB-CABLE 并重启，在 ChatGPT 中打开 Skydive，麦克风选择 CABLE Output。使用此输入的其他应用也能听到手机语音。"}}</p>
+<form method="post"><button name="action" value="vb-download">从官网下载 VB-CABLE ↗</button></form>
+<p>解压后以管理员身份运行安装程序，再重启电脑。</p></article>{{else}}<p>请先登录并开启远程连接，再配置语音控制。</p>{{end}}
+</section>
 <section class="connection">
 {{if and .User .Allowed}}
-<h2>{{tr $.Language "连接设置"}}</h2>
-<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .TemporaryMapping}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.TemporaryMapping}}" name="action" value="temporary-mapping"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c6 5 6 13 0 18-6-5-6-13 0-18"/></svg><span>{{tr $.Language "允许临时端口映射"}}</span></span><span class="switch" aria-hidden="true"></span></button></form>
-{{if .TemporaryMapping}}<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .InitialMapping}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.InitialMapping}}" name="action" value="initial-mapping"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c6 5 6 13 0 18-6-5-6-13 0-18"/></svg><span>{{tr $.Language "首次直连也尝试映射"}}</span></span><span class="switch" aria-hidden="true"></span></button></form>{{end}}
-<p>{{tr $.Language "尝试直连时可向路由器申请一个临时 UDP 端口，停止共享时释放。请在不信任的网络上关闭此选项。"}}</p>
+<h2>{{tr $.Language "Sharkode Canvas"}}</h2>
+<div class="preference-group">
+<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasAllowed}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasAllowed}}" name="action" value="canvas-allowed"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v13H9l-6 4zM7 9h10M7 12h6"/></svg>{{tr $.Language "允许已配对手机访问 AI 会话"}}</span><span class="switch" aria-hidden="true"></span></button></form>
+<p>{{tr $.Language "允许查看本机 Codex 会话并追加消息。关闭后手机将无法继续访问。"}} </p>
+{{if .CanvasAllowed}}
+<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasExtra}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasExtra}}" name="action" value="canvas-extra"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h13v11H3zM8 18v2h13V9h-2"/></svg>{{tr $.Language "共享其他 AI 窗口与摘要"}}</span><span class="switch" aria-hidden="true"></span></button></form>
+<p>{{tr $.Language "已配对手机可只读查看本机 Antigravity 最近会话的摘要，以及 ChatGPT、Claude、Cursor、DeepSeek Harness 等窗口的可见文字，可能包含代码和私人信息。"}} </p>
+{{if .CanvasExtra}}<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasHistory}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasHistory}}" name="action" value="canvas-antigravity-history"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4zM8 8h8M8 12h8M8 16h5"/></svg>{{tr $.Language "共享 Antigravity 与 CLI 对话正文（只读）"}}</span><span class="switch" aria-hidden="true"></span></button></form>{{end}}
+<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasClaude}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasClaude}}" name="action" value="canvas-claude"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v11H9l-4 4zM10 8l-2 3 2 2m4-5 2 3-2 2"/></svg>{{tr $.Language "允许 Claude Code 续聊"}}</span><span class="switch" aria-hidden="true"></span></button></form>
+<p>{{tr $.Language "已配对手机可读取最近的本地 Claude Code 会话并在原项目目录运行文字请求。"}}</p>
+<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasACP}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasACP}}" name="action" value="canvas-acp-read"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v16H3zM7 9l3 3-3 3m6 0h4"/></svg>{{tr $.Language "启动本机 ACP 工具并共享会话"}}</span><span class="switch" aria-hidden="true"></span></button></form>
+{{if .CanvasACP}}<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasACPWrite}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasACPWrite}}" name="action" value="canvas-acp-write"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11L21 3l-7 18-3-7zM11 14L21 3"/></svg>{{tr $.Language "允许手机向 ACP 会话发送消息并批准单次工具操作"}}</span><span class="switch" aria-hidden="true"></span></button></form>{{end}}
+{{end}}
+</div>
 {{end}}
 <h2>{{tr $.Language "隐私屏"}}</h2>
 <div class="preference-group">
@@ -114,6 +201,12 @@ body:has(.preferences) .sea{opacity:.13}
 </div>
 <h2>{{tr $.Language "连接设置"}}</h2>
 <div class="preference-group">
+{{if and .User .Allowed}}
+
+<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .TemporaryMapping}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.TemporaryMapping}}" name="action" value="temporary-mapping"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c6 5 6 13 0 18-6-5-6-13 0-18"/></svg><span>{{tr $.Language "允许临时端口映射"}}</span></span><span class="switch" aria-hidden="true"></span></button></form>
+{{if .TemporaryMapping}}<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .InitialMapping}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.InitialMapping}}" name="action" value="initial-mapping"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2 4 14h7l-1 8 10-12h-7z"/></svg><span>{{tr $.Language "首次直连也尝试映射"}}</span></span><span class="switch" aria-hidden="true"></span></button></form>{{end}}
+<p>{{tr $.Language "尝试直连时可向路由器申请一个临时 UDP 端口，停止共享时释放。请在不信任的网络上关闭此选项。"}}</p>
+{{end}}
 <details id="vpn" class="preference"><summary><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 5a2 2 0 1 1 4 0 2 2 0 0 1-4 0ZM2 18a2 2 0 1 1 4 0 2 2 0 0 1-4 0ZM18 18a2 2 0 1 1 4 0 2 2 0 0 1-4 0ZM5 16l6-9m2 0 6 9M6 18h12"/></svg><span>{{tr $.Language "VPN 分流助手"}}</span></span></summary><p>在 VPN 的按应用分流中，将此程序设为直连。</p><code id="vpn-exe"></code><p>支持规则列表的客户端可复制域名和物理网卡 IPv4 网段，放在全局规则前。点对点连接也可能经过 VPN。</p><pre id="vpn-rules"></pre><button type="button" id="vpn-copy" disabled>复制直连规则</button> <button type="button" id="vpn-test">测试连接</button><p role="status" id="vpn-result">请在手机观看画面时测试，以确认实际传输方式。</p></details>
 </div>
 </section>
@@ -134,4 +227,15 @@ body:has(.preferences) .sea{opacity:.13}
 </section>
 </div>
 {{end}}
-</main><script src="{{.Script}}" defer></script></html>
+</main>
+{{if and .AskCanvas .CanvasAllowed}}
+<dialog id="canvas-consent" aria-labelledby="canvas-title">
+<form method="post">
+<input type="hidden" name="action" value="canvas-consent">
+<h3 id="canvas-title">{{tr $.Language "允许 Canvas 读取其他 AI 会话？"}}</h3>
+<p>{{tr $.Language "已配对手机可只读查看本机 Antigravity 最近会话的摘要，以及 ChatGPT、Claude、Cursor、DeepSeek Harness 等窗口的可见文字，可能包含代码和私人信息。"}} </p>
+<label><input type="checkbox" name="enabled" value="true" checked> {{tr $.Language "共享其他 AI 窗口与摘要"}}</label>
+<footer><button name="choice" value="deny" autofocus>{{tr $.Language "不允许"}}</button><button name="choice" value="allow">{{tr $.Language "确认选择"}}</button></footer>
+</form></dialog>
+{{end}}
+<script src="{{.Script}}" defer></script></html>

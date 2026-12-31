@@ -55,11 +55,48 @@ type adminRow struct {
 	Disabled, BenefitsPaused    bool
 }
 
+func countedMember(c customer, now int64) bool {
+	return !c.Disabled && !c.BenefitsPaused && c.expiry() > now
+}
+
+// Read the current population independently of the reporting window. In
+// particular, avoid reading every registration file or enumerating devices.
+func (g *gateway) overviewCounts(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	names, err := g.accountNames()
+	if err != nil {
+		w.WriteHeader(500)
+		return
+	}
+	now, members := time.Now().Unix(), 0
+	err = g.biz.db.View(func(t *bolt.Tx) error {
+		for _, u := range names {
+			if err := r.Context().Err(); err != nil {
+				return err
+			}
+			c, err := person(t, u)
+			if err != nil {
+				return err
+			}
+			if countedMember(c, now) {
+				members++
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		w.WriteHeader(500)
+		return
+	}
+	respond(w, map[string]int{"accounts": len(names), "members": members})
+}
+
 func (g *gateway) overview(span int, end time.Time) (any, error) {
 	names, e := g.accountNames()
 	if e != nil {
 		return nil, e
 	}
+	now := time.Now().Unix()
 	members, confirmed := 0, 0
 	boundDevices, boundAccounts, sendingAccounts := 0, 0, 0
 	logs := []auditLine{}
@@ -71,6 +108,8 @@ func (g *gateway) overview(span int, end time.Time) (any, error) {
 	active, priorActive, pending, late := 0, 0, 0, 0
 	first := end.AddDate(0, 0, 1-span).Format("2006-01-02")
 	priorFirst := end.AddDate(0, 0, 1-2*span).Format("2006-01-02")
+	last := end.Format(time.DateOnly)
+	priorLast := end.AddDate(0, 0, -span).Format(time.DateOnly)
 	registrations := map[string]int{}
 	before := 0
 	for _, u := range names {
@@ -157,7 +196,7 @@ func (g *gateway) overview(span int, end time.Time) (any, error) {
 			cur := bucket(t, "counts").Cursor()
 			for k, _ := cur.Seek([]byte(prefix + first)); k != nil && strings.HasPrefix(string(k), prefix); k, _ = cur.Next() {
 				day := string(k[len(prefix):])
-				if day > end.Format("2006-01-02") {
+				if day > last {
 					break
 				}
 				date, err := time.Parse("2006-01-02", day)
@@ -169,13 +208,13 @@ func (g *gateway) overview(span int, end time.Time) (any, error) {
 					days[index]["active"] = days[index]["active"].(int) + 1
 				}
 			}
-			if activeBetween(t, u, first, end.Format("2006-01-02")) {
+			if activeBetween(t, u, first, last) {
 				active++
 			}
-			if activeBetween(t, u, priorFirst, end.AddDate(0, 0, -span).Format("2006-01-02")) {
+			if activeBetween(t, u, priorFirst, priorLast) {
 				priorActive++
 			}
-			if !c.Disabled && !c.BenefitsPaused && c.expiry() > time.Now().Unix() {
+			if countedMember(c, now) {
 				members++
 			}
 		}
@@ -375,6 +414,8 @@ func (g *gateway) adminHandler() http.Handler {
 		contact := map[string]any{"Revision": a.Revision, "Text": a.Text, "ContactTitle": a.ContactTitle, "ContactValue": a.ContactValue, "Image": a.Image}
 		respond(w, map[string]any{"androidSale": sale, "appleSale": appleSale, "memberGroup": group, "permanentContact": contact, "policy": cfg, "storeReady": storeSalesOpen(), "storeVerificationConfigured": storeConfigured(), "offersReady": os.Getenv("SHARKODE_CONNECT_KEY") != "" && os.Getenv("SHARKODE_CONNECT_KID") != "" && os.Getenv("SHARKODE_CONNECT_ISSUER") != "", "storeEnvironment": environment()})
 	})
+	m.HandleFunc("GET /api/voice-usage", g.voiceReport)
+	m.HandleFunc("GET /api/overview/counts", g.overviewCounts)
 	m.HandleFunc("GET /api/overview/live", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		details := r.URL.Query().Get("details") == "1"
@@ -394,6 +435,11 @@ func (g *gateway) adminHandler() http.Handler {
 						return e
 					}
 					rows[i].Today = t
+					week, err := g.weekWatch(tx, rows[i].user)
+					if err != nil {
+						return err
+					}
+					rows[i].Week = &week
 				}
 				return enrichRelays(tx, rows)
 			}); err != nil {
@@ -476,7 +522,7 @@ func (g *gateway) adminHandler() http.Handler {
 			Previous *policy
 		}
 		p := &input.policy
-		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4000)).Decode(&input) != nil || (p.RelayMode != "" && p.RelayMode != "pro" && p.RelayMode != "off") || p.FileUploadDaily < 0 || p.FileUploadDaily > 1000000 || (p.FileUploadProOnly && p.FileUploadDaily != 0) || !p.Tasks.valid() || !validLimits(p.Free) || p.Member != unlimitedPro() {
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4000)).Decode(&input) != nil || !p.validPrivateLimits() || (p.RelayMode != "" && p.RelayMode != "pro" && p.RelayMode != "off") || p.FileUploadDaily < 0 || p.FileUploadDaily > 1000000 || (p.FileUploadProOnly && p.FileUploadDaily != 0) || !p.Tasks.valid() || !validLimits(p.Free) || p.Member != unlimitedPro() {
 			w.WriteHeader(400)
 			return
 		}
@@ -485,7 +531,7 @@ func (g *gateway) adminHandler() http.Handler {
 			if err != nil {
 				return err
 			}
-			if (input.Previous != nil && current != *input.Previous) || (input.Previous == nil && current.RelayMode != p.RelayMode) {
+			if (input.Previous != nil && current != *input.Previous) || (input.Previous == nil && (current.RelayMode != p.RelayMode || current.PrivateRelayMode != p.PrivateRelayMode || current.PrivateRelayFree != p.PrivateRelayFree || current.PrivateRelayPro != p.PrivateRelayPro)) {
 				return errConflict
 			}
 			if p.CustomTasks {
@@ -494,7 +540,7 @@ func (g *gateway) adminHandler() http.Handler {
 			if e := save(t, "settings", "policy", p); e != nil {
 				return e
 			}
-			return writeAudit(t, who(r).Name, "更新权益规则", "中转："+map[string]string{"": "所有账号", "pro": "仅 Pro", "off": "停用"}[p.RelayMode])
+			return writeAudit(t, who(r).Name, "更新权益规则", fmt.Sprintf("官方中转 %s，私有节点上限 免费 %d 台 / Pro %d 台", map[string]string{"": "所有账号", "pro": "仅 Pro", "off": "停用"}[p.RelayMode], p.privateLimit(false), p.privateLimit(true)))
 		})
 		if errors.Is(e, errConflict) {
 			http.Error(w, errConflict.Error(), 409)

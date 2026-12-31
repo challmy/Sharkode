@@ -8,6 +8,7 @@ const (
 	keepFocus voiceFocus = iota
 	focusGeneric
 	focusAgent
+	focusMuse
 )
 
 // A verified click identifies the window, but an Electron renderer can keep
@@ -18,6 +19,9 @@ func planVoiceFocus(ctx screenContext, app string, automatic bool, tappedTitle s
 			return keepFocus, errors.New("Antigravity 对话已变化，请重新点选消息框。")
 		}
 		return focusAgent, nil
+	}
+	if automatic && ctx.pinned != "" && agentName(app) == "Muse" {
+		return focusMuse, nil
 	}
 	if automatic {
 		return focusGeneric, nil

@@ -19,6 +19,10 @@ func TestVoiceFocusRouting(t *testing.T) {
 		{"Antigravity", "", "", false, keepFocus, false},
 		{"Antigravity Helper", "42/a1", "", true, focusGeneric, false},
 		{"Code", "42/a1", "Chat", false, keepFocus, false},
+		{"Muse", "42/a1", "", true, focusMuse, false},
+		{"Muse from Meta", "42/a1", "Chat", false, keepFocus, false},
+		{"MuseScore", "42/a1", "", true, focusGeneric, false},
+		{"Muse", "", "", true, focusGeneric, false},
 		{"Cursor", "42/a1", "", true, focusGeneric, false},
 	} {
 		got, err := planVoiceFocus(screenContext{pinned: tc.window, title: "Chat"}, tc.app, tc.auto, tc.previous)

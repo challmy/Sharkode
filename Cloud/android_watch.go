@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	bolt "go.etcd.io/bbolt"
 	"net/http"
@@ -65,7 +67,8 @@ type androidEvent struct {
 }
 type androidSubscription struct {
 	watchRecord
-	Events []androidEvent
+	Events  []androidEvent
+	Running *androidEvent `json:",omitempty"`
 }
 
 func androidEach(tx *bolt.Tx, prefix string, visit func(string, *androidSubscription) error) error {
@@ -91,6 +94,7 @@ func (g *gateway) androidWatch(w http.ResponseWriter, r *http.Request) {
 	var q struct {
 		Install, Task, Window, Source       string
 		After                               uint64
+		Progress                            *string
 		Approval, Input, Failure, Completed bool
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&q) != nil || !watchID.MatchString(q.Install) {
@@ -111,6 +115,8 @@ func (g *gateway) androidWatch(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			events := []androidEvent{}
+			running := []androidEvent{}
+			var version strings.Builder
 			active := false
 			now := time.Now().Unix()
 			err := g.biz.db.View(func(t *bolt.Tx) error {
@@ -120,6 +126,11 @@ func (g *gateway) androidWatch(w http.ResponseWriter, r *http.Request) {
 					}
 					if s.Expires > now {
 						active = true
+						if q.Progress != nil && s.Completed && s.Running != nil && s.Running.At > now-3600 {
+							running = append(running, *s.Running)
+							version.WriteString(s.Running.Task)
+							version.WriteString(s.Running.ID)
+						}
 					}
 					for _, e := range s.Events {
 						if e.Seq > q.After && e.At > now-300 {
@@ -135,7 +146,18 @@ func (g *gateway) androidWatch(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			result := map[string]any{"events": events, "active": active}
-			if !active || len(events) > 0 {
+			// A compact cursor covers additions and removals in stable bucket order.
+			changed := false
+			if q.Progress != nil {
+				cursor := ""
+				if len(running) > 0 {
+					digest := sha256.Sum256([]byte(version.String()))
+					cursor = hex.EncodeToString(digest[:])
+				}
+				result["progress"], result["running"] = cursor, running
+				changed = cursor != *q.Progress
+			}
+			if !active || len(events) > 0 || changed {
 				release()
 				respond(w, result)
 				return
@@ -201,6 +223,9 @@ func (g *gateway) androidWatch(w http.ResponseWriter, r *http.Request) {
 			if err := load(t, androidWatches, key, &sub); err != nil {
 				return err
 			}
+			if !q.Completed || sub.Expires <= now || sub.Window != q.Window {
+				sub.Running = nil
+			}
 			sub.watchRecord = watchRecord{Window: q.Window, Source: watchSource(q.Source), Expires: now + 86400, MuteInput: !q.Input, MuteApproval: !q.Approval, MuteFailure: !q.Failure, Completed: q.Completed, Last: sub.Last}
 			return save(t, androidWatches, key, sub)
 		})
@@ -243,14 +268,23 @@ func (g *gateway) androidWatchEvent(key, task, id, kind, source string, permitte
 					return nil
 				}
 			}
-			if permitted && s.enabled(kind) {
+			if kind == "running" && (!permitted || !s.Completed) {
+				return nil
+			}
+			if !permitted && s.Running == nil && kind != "failed" && kind != "finished" {
+				return nil
+			}
+			s.Running = nil
+			label := watchSource(source)
+			if label == "" {
+				label = s.Source
+			}
+			if kind == "running" {
+				s.Running = &androidEvent{ID: id, Task: task, Kind: kind, Window: s.Window, Source: label, At: now}
+			} else if permitted && s.enabled(kind) {
 				seq, err := bucket(t, androidWatches).NextSequence()
 				if err != nil {
 					return err
-				}
-				label := watchSource(source)
-				if label == "" {
-					label = s.Source
 				}
 				s.Events = append(s.Events, androidEvent{seq, id, task, kind, watchAlertTitle(kind, label), s.Window, label, now})
 				if len(s.Events) > 32 {

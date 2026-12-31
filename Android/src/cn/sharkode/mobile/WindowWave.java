@@ -18,10 +18,14 @@ final class WindowWave {
     WindowWave(Main app){this.app=app;}
 
     private PointF source;
-    void star(View button,Runnable update){
-        int[] point=new int[2];
-        button.getLocationInWindow(point);
-        PointF origin=new PointF(point[0]+button.getWidth()/2f,point[1]+button.getHeight()/2f);
+    static PointF centerInRoot(View mark,View root){
+        int[] point=new int[2],base=new int[2];
+        mark.getLocationOnScreen(point);
+        root.getLocationOnScreen(base);
+        return new PointF(point[0]-base[0]+mark.getWidth()/2f,point[1]-base[1]+mark.getHeight()/2f);
+    }
+    void star(View button,PointF badge,Runnable update){
+        PointF origin=badge!=null?badge:centerInRoot(button,app.root);
         transition(app.getPreferences(0).getBoolean("windowWave",true),update,false,origin);
     }
     void change(boolean enabled,Runnable update){

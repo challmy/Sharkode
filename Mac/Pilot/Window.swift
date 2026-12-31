@@ -51,9 +51,15 @@ struct WindowRef: Identifiable, Equatable {
   }
   // Follow only a window that did not exist immediately before our
   // navigation in this very process. Never jump to another open document.
-  func acceptsNewWindow(_ next: Self, existing: Set<CGWindowID>, elapsed: Duration) -> Bool {
-    next.pid == pid && next.bundle == bundle && next.id != id && !existing.contains(next.id)
-      && elapsed >= .zero && elapsed < .seconds(2) && Self.supported(next.bundle)
+  // New windows can appear after the first render or while a model is thinking.
+  // A delayed handoff needs an uninterrupted input epoch; a return also needs
+  // the previously verified parent and evidence that the child disappeared.
+  func follows(_ next: Self, existing: Set<CGWindowID>, elapsed: Duration,
+    uninterrupted: Bool, parent: Self?, childGone: Bool) -> Bool {
+    guard uninterrupted, elapsed >= .zero, elapsed < .seconds(8), next.pid == pid,
+      next.bundle == bundle, next.id != id, Self.supported(bundle) else { return false }
+    if existing.contains(next.id) { return childGone && parent?.sameWindow(as: next) == true }
+    return true
   }
   func sameWindow(as other: Self) -> Bool {
     id == other.id && pid == other.pid && bundle == other.bundle
@@ -61,12 +67,17 @@ struct WindowRef: Identifiable, Equatable {
   func unchanged() -> Bool { Self.list().contains(self) }
   static func point(_ raw: String, in bounds: CGRect) throws -> CGPoint {
     guard raw.utf8.count < 100,
-      let pair = try? JSONDecoder().decode([Int].self, from: Data(raw.utf8)), pair.count == 2,
-      pair.allSatisfy({ (1...999).contains($0) })
+      let pair = try? JSONDecoder().decode([Int].self, from: Data(raw.utf8)), pair.count == 2
     else { throw LabError("模型未能定位目标。没有执行点击。") }
+    return try point(pair[0], pair[1], in: bounds)
+  }
+  static func point(_ x: Int, _ y: Int, in bounds: CGRect) throws -> CGPoint {
+    guard (1...999).contains(x), (1...999).contains(y) else {
+      throw LabError("模型未能定位目标。没有执行点击。")
+    }
     return CGPoint(
-      x: bounds.minX + CGFloat(pair[0]) * bounds.width / 1000,
-      y: bounds.minY + CGFloat(pair[1]) * bounds.height / 1000)
+      x: bounds.minX + CGFloat(x) * bounds.width / 1000,
+      y: bounds.minY + CGFloat(y) * bounds.height / 1000)
   }
 }
 
@@ -116,34 +127,108 @@ struct WindowRef: Identifiable, Equatable {
     guard ref.unchanged(), let app = NSRunningApplication(processIdentifier: ref.pid),
       app.bundleIdentifier == ref.bundle
     else { throw LabError("窗口已变化，请重新选择。") }
-    self.ref = ref
     self.app = app
     let root = AXUIElementCreateApplication(ref.pid)
     AXUIElementSetMessagingTimeout(root, 0.2)
     self.root = root
     let wins = Self.attr(root, kAXWindowsAttribute) as? [AXUIElement] ?? []
+    // WindowServer can expose an attached sheet as its own topmost
+    // window. Keep the actual document as the binding in that case.
     let matches = wins.filter { (try? AX.frame($0, limit: 32768)) == ref.box }
+    let parents = matches.isEmpty || matches.contains(where: { Self.attr($0, kAXRoleAttribute) as? String == "AXSheet" })
+      ? wins.filter { parent in
+        Self.sheets(parent).contains { (try? AX.frame($0, limit: 32768)) == ref.box }
+      } : []
+    if parents.count == 1, let parent = parents.first,
+      let rect = try? AX.frame(parent, limit: 32768) {
+      let owners = WindowRef.list().filter { $0.pid == ref.pid && $0.box == rect }
+      if owners.count == 1, let owner = owners.first {
+        self.ref = owner
+        window = parent
+        return
+      }
+    }
+    self.ref = ref
     guard matches.count == 1, let win = matches.first else {
       throw LabError("未能唯一匹配窗口，请分开重叠的窗口或重新选择。")
     }
     window = win
   }
+  static func sheets(_ parent: AXUIElement) -> [AXUIElement] {
+    if let value = attr(parent, "AXSheets") as? [AXUIElement] { return value }
+    let children = attr(parent, kAXChildrenAttribute) as? [AXUIElement] ?? []
+    return children.prefix(32).filter { attr($0, kAXRoleAttribute) as? String == "AXSheet" }
+  }
+
+  // Only allow an explicit AX relationship to this document, never a
+  // similarly named, overlapping or cross-process panel.
+  func dialog() -> AXUIElement? {
+    guard app.isActive, !app.isTerminated, WindowRef.supported(ref.bundle),
+      let focused = Self.element(root, kAXFocusedWindowAttribute) else { return nil }
+    let sheets = Self.sheets(window)
+    let dialog: AXUIElement
+    if sheets.count == 1, let sheet = sheets.first {
+      dialog = sheet
+    } else if sheets.isEmpty, Self.attr(window, "AXModal") as? Bool == true,
+      Self.attr(window, kAXSubroleAttribute) as? String == "AXDialog" {
+      dialog = window
+    } else { return nil }
+    var pid: pid_t = 0
+    guard CFEqual(focused, window) || CFEqual(focused, dialog),
+      AXUIElementGetPid(dialog, &pid) == .success, pid == ref.pid,
+      let rect = try? AX.frame(dialog, limit: 32768),
+      let first = WindowRef.list(includingProtected: true).first(where: { $0.pid == ref.pid }),
+      first == ref || first.box == rect, ref.unchanged()
+    else { return nil }
+    return dialog
+  }
+
+  // Only realtime surfaces may use the single-window fallback. On some
+  // accessibility tree rebuilds AXFocusedWindow is briefly unavailable.
+  var realtimeBinding=false
+  // A background accessory can own activation while its parent owns the front window.
+  static func companionOwner(_ front:NSRunningApplication)->WindowRef? {
+    guard front.activationPolicy == .accessory,let helper=front.bundleIdentifier,
+          let top=WindowRef.list(includingProtected:true).first,WindowRef.supported(top.bundle),
+          helper.hasPrefix(top.bundle+"."), top.pid != front.processIdentifier else{return nil}
+    let rows=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],0) as? [[String:Any]] ?? []
+    guard let first=rows.first(where:{$0[kCGWindowLayer as String] as? Int == 0}),
+          first[kCGWindowNumber as String] as? CGWindowID == top.id else{return nil}
+    return top
+  }
+  var companionActive:Bool {
+    guard realtimeBinding,let front=NSWorkspace.shared.frontmostApplication else{return false}
+    return Self.companionOwner(front)==ref
+  }
+  func prepareLiveInput() async throws {
+    guard !app.isActive,companionActive else{return}
+    try Task.checkCancellation()
+    _ = app.activate(options:[])
+    for _ in 0..<10 where !app.isActive {try await Task.sleep(for:.milliseconds(30))}
+    guard app.isActive, valid() else {throw Reobserve(reason:"前台正在切换，请观察新图。")}
+  }
   func valid() -> Bool {
-    !app.isTerminated && app.isActive && (try? AX.frame(window, limit: 32768)) == ref.box
+    if realtimeBinding, app.isActive, !app.isTerminated, Self.sheets(window).isEmpty,
+       (try? AX.frame(window,limit:32768)) == ref.box,
+       Self.element(root,kAXFocusedWindowAttribute) == nil,
+       WindowRef.list().filter({$0.pid == ref.pid}) == [ref],
+       let wins=Self.attr(root,kAXWindowsAttribute) as? [AXUIElement],
+       wins.count==1,CFEqual(wins[0],window) {return true}
+    return !app.isTerminated && (app.isActive || companionActive) && (try? AX.frame(window, limit: 32768)) == ref.box
       && Self.element(root, kAXFocusedWindowAttribute).map { CFEqual($0, window) } == true
-      && (Self.attr(window, "AXSheets") as? [AXUIElement] ?? []).isEmpty
+      && Self.sheets(window).isEmpty
       && WindowRef.list().first(where: { $0.pid == ref.pid }) == ref
   }
   func activate() async throws {
     try Task.checkCancellation()
     guard ref.unchanged(), !app.isTerminated else { throw LabError("窗口已经变化，请重新选择。") }
-    if valid() { return }
+    if valid() || dialog() != nil { return }
     NSApp.yieldActivation(to: app)
     app.activate(options: [])
     AXUIElementPerformAction(window, kAXRaiseAction as CFString)
     for _ in 0..<12 {
       try await Task.sleep(for: .milliseconds(30))
-      if valid() { return }
+      if valid() || dialog() != nil { return }
     }
     throw LabError("无法锁定所选窗口。请关闭弹窗并重试。")
   }
@@ -238,14 +323,31 @@ struct WindowRef: Identifiable, Equatable {
     }
     return 0
   }
-  func exposed(_ p: CGPoint) -> Bool {
+  func exposed(_ p: CGPoint) -> Bool { visibleWindow(at: p) == Int(ref.id) }
+
+  func dialogExposed(at point: CGPoint, bounds: CGRect) -> Bool {
+    let top = visibleWindow(at: point)
+    if top == Int(ref.id) { return true }
+    // A sheet may be above layer zero. Verify this single window rather
+    // than broadening the app's normal list of controllable documents.
+    guard let number = CGWindowID(exactly: top), number != 0,
+      let rows = CGWindowListCopyWindowInfo([.optionIncludingWindow], number) as? [[String: Any]],
+      let item = rows.first, item[kCGWindowOwnerPID as String] as? pid_t == ref.pid,
+      item[kCGWindowNumber as String] as? CGWindowID == number,
+      let raw = item[kCGWindowBounds as String] as? NSDictionary,
+      let rect = CGRect(dictionaryRepresentation: raw)
+    else { return false }
+    return rect == bounds
+  }
+
+  func visibleWindow(at p: CGPoint) -> Int {
     let point = Self.screen(p)
     let top = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
     return Self.topTarget(first: top) { number in
       guard let panel = NSApp.window(withWindowNumber: number), panel.ignoresMouseEvents
       else { return nil }
       return NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: number)
-    } == Int(ref.id)
+    }
   }
   func hit(_ p: CGPoint) throws -> AXUIElement {
     guard valid() else { throw LabError("目标窗口已切换，请回到刚才的窗口。") }
@@ -273,7 +375,9 @@ struct WindowRef: Identifiable, Equatable {
         if CFEqual(owner, window) { return obj }
         break
       }
-      guard let parent = Self.element(node, kAXParentAttribute), !CFEqual(parent, node) else { break }
+      guard let parent = Self.element(node, kAXParentAttribute), !CFEqual(parent, node) else {
+        break
+      }
       node = parent
     }
     throw Reobserve(reason: "控件所属窗口尚未确定。")
@@ -290,19 +394,33 @@ struct WindowRef: Identifiable, Equatable {
     return try hit(p)
   }
   private var doubleBuffer = false
-  func capture(retry: Bool = true) async throws -> Data {
+  // Cache window metadata, never a pre-release image or a previous AX map.
+  private var captureSource: (SCWindow, ContinuousClock.Instant)?
+  private func source() async throws -> SCWindow {
+    if let (window, time) = captureSource, time.duration(to: .now) < .seconds(1),
+      window.frame == ref.box, window.windowID == ref.id, window.owningApplication?.processID == ref.pid {
+      return window
+    }
+    let windows = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true).windows
+    try Task.checkCancellation()
+    guard let window = windows.first(where: {
+      $0.windowID == ref.id && $0.owningApplication?.processID == ref.pid && $0.frame == ref.box
+    }), valid() else { throw LabError("无法读取目标窗口。") }
+    captureSource = (window, .now)
+    return window
+  }
+  func prepareCapture() async {
+    guard !Task.isCancelled, CGPreflightScreenCaptureAccess(), valid() else { return }
+    _ = try? await source()
+  }
+  func capture() async throws -> Data { try await snapshot().png }
+  func snapshot(retry: Bool = true) async throws -> PilotSnapshot {
     guard valid() else { throw LabError("窗口已改变。") }
     if let f = Self.element(root, kAXFocusedUIElementAttribute), Self.secure(f) {
       throw LabError("请离开密码框。")
     }
-    let windows = try await SCShareableContent.excludingDesktopWindows(
-      true, onScreenWindowsOnly: true
-    ).windows
-    guard
-      let w = windows.first(where: {
-        $0.windowID == ref.id && $0.owningApplication?.processID == ref.pid && $0.frame == ref.box
-      })
-    else { throw LabError("无法读取目标窗口。") }
+    let w = try await source()
+    try Task.checkCancellation()
     let config = SCStreamConfiguration()
     let filter = SCContentFilter(desktopIndependentWindow: w)
     let ratio = min(CGFloat(filter.pointPixelScale), 1.5, 1280 / max(ref.box.width, ref.box.height))
@@ -314,18 +432,30 @@ struct WindowRef: Identifiable, Equatable {
     config.height = Int(ref.box.height * ratio) * scale
     config.showsCursor = false
     config.ignoreShadowsSingleWindow = true
-    let raw = try await SCScreenshotManager.captureImage(
-      contentFilter: filter, configuration: config)
+    let stamp = PilotSnapshot.Stamp()
+    let raw: CGImage
+    do {
+      raw = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    } catch {
+      captureSource = nil
+      try Task.checkCancellation()
+      guard retry, valid() else { throw error }
+      return try await snapshot(retry: false)
+    }
+    try Task.checkCancellation()
+    if let f = Self.element(root, kAXFocusedUIElementAttribute), Self.secure(f) {
+      throw LabError("请离开密码框。")
+    }
     let img = Self.contentImage(raw)
     let cropped = img.width < raw.width
     if cropped != doubleBuffer {
       doubleBuffer = cropped
-      if retry { return try await capture(retry: false) }
+      if retry { return try await snapshot(retry: false) }
     }
     guard valid(),
       let png = NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])
     else { throw LabError("无法生成窗口预览。") }
-    return png
+    return PilotSnapshot(png: png, stamp: stamp)
   }
   // A display scale transition can leave a 1x surface anchored in the
   // bottom left of a 2x buffer. Only remove proven transparent padding,
@@ -381,6 +511,10 @@ struct WindowRef: Identifiable, Equatable {
   // pointer sequence at the unobscured front window in Quartz coordinates.
   // The overlay animation alone never changes a web view's hover target.
   func click(_ p: CGPoint, hit element: AXUIElement) async throws {
+    // Last guard for local pointer paths without a model action.
+    if PilotClickProbe.shared.enabled {
+      try await PilotClickProbe.shared.preview(.local(p, source: "本机定位"), driver: self)
+    }
     let role = Self.attr(element, kAXRoleAttribute) as? String ?? ""
     guard ["AXWindow", "AXGroup", "AXScrollArea", "AXWebArea", "AXUnknown"].contains(role) else {
       try mouse(p)
@@ -428,8 +562,79 @@ struct WindowRef: Identifiable, Equatable {
     try? await Task.sleep(for: .milliseconds(35))
     up.timestamp = DispatchTime.now().uptimeNanoseconds
     up.post(tap: .cghidEventTap)
+    PilotJournal.current?.clicked(p, driver: self)
     PilotEvent.log("click.surface")
     try Task.checkCancellation()
+  }
+  // The model owns the hit point. Check window ownership, never infer an AX control.
+  func livePointer(_ point:CGPoint,verb:String) async throws {
+    func validate() throws {
+      try Task.checkCancellation()
+      guard valid(),ref.box.contains(point),exposed(point),!IsSecureEventInputEnabled(),
+        NSEvent.pressedMouseButtons==0,
+        CGEventSource.flagsState(.hidSystemState).intersection([.maskCommand,.maskControl,.maskAlternate,.maskShift]).isEmpty
+      else {throw Reobserve(reason:"画面或输入状态已变化，请参考新图。")}
+    }
+    let right=verb=="right"
+    func event(_ type:CGEventType,_ count:Int) throws -> CGEvent {
+      guard let e=CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:point,mouseButton:right ? .right:.left)
+      else {throw LabError("未能创建鼠标事件")}
+      e.flags=[]
+      e.setIntegerValueField(.mouseEventClickState,value:Int64(count))
+      return e
+    }
+    try validate()
+    try event(.mouseMoved,0).post(tap:.cghidEventTap)
+    if verb=="move" {return}
+    for count in 1...(verb=="double" ? 2:1) {
+      try await Task.sleep(for:.milliseconds(count==1 ? 25:55))
+      try validate()
+      let up=try event(right ? .rightMouseUp:.leftMouseUp,count)
+      try event(right ? .rightMouseDown:.leftMouseDown,count).post(tap:.cghidEventTap)
+      try? await Task.sleep(for:.milliseconds(28))
+      up.timestamp=DispatchTime.now().uptimeNanoseconds
+      up.post(tap:.cghidEventTap)
+    }
+    try Task.checkCancellation()
+  }
+  func drag(_ start: CGPoint, _ end: CGPoint) async throws {
+    func validate(_ point: CGPoint) throws {
+      try Task.checkCancellation()
+      guard valid(), ref.unchanged(), exposed(point), !IsSecureEventInputEnabled(),
+        CGEventSource.flagsState(.hidSystemState).intersection([
+          .maskCommand, .maskControl, .maskAlternate, .maskShift,
+        ]).isEmpty
+      else { throw LabError("窗口或输入状态变化，已中止拖动") }
+    }
+    func event(_ kind: CGEventType, _ point: CGPoint) throws -> CGEvent {
+      guard
+        let e = CGEvent(
+          mouseEventSource: nil, mouseType: kind, mouseCursorPosition: point, mouseButton: .left)
+      else { throw LabError("无法生成拖动事件") }
+      e.flags = []
+      e.setIntegerValueField(.mouseEventClickState, value: 1)
+      return e
+    }
+    _ = try hit(start)
+    _ = try hit(end)
+    let up = try event(.leftMouseUp, start)
+    try validate(start)
+    guard NSEvent.pressedMouseButtons == 0, hypot(end.x - start.x, end.y - start.y) > 5 else {
+      throw LabError("请松开鼠标或调整拖动范围")
+    }
+    try event(.leftMouseDown, start).post(tap: .cghidEventTap)
+    defer {
+      up.timestamp = DispatchTime.now().uptimeNanoseconds
+      up.post(tap: .cghidEventTap)
+    }
+    for step in 1...16 {
+      try await Task.sleep(for: .milliseconds(15))
+      let t = CGFloat(step) / 16
+      let p = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+      try validate(p)
+      try event(.leftMouseDragged, p).post(tap: .cghidEventTap)
+      up.location = p
+    }
   }
   func selectSearchText() throws {
     try Task.checkCancellation()
@@ -471,6 +676,7 @@ struct WindowRef: Identifiable, Equatable {
     let up = try make(.leftMouseUp)
     down.postToPid(ref.pid)
     up.postToPid(ref.pid)
+    PilotJournal.current?.clicked(p, driver: self)
   }
   static func caret(_ field: AXUIElement) -> Int? {
     guard let raw = attr(field, kAXSelectedTextRangeAttribute),
@@ -561,7 +767,168 @@ struct WindowRef: Identifiable, Equatable {
 
 enum PilotEvent {
   static func log(_ event: StaticString) {
+    PilotJournal.current?.event("系统事件", String(describing: event))
     guard Bundle.main.bundleIdentifier == "org.example.community.host.pilotdev" else { return }
     FileHandle.standardOutput.write(Data("Pilot event=\(event)\n".utf8))
   }
+}
+
+// A local output tool. No model, shell, prompt-supplied path or upload.
+struct PilotCapture {
+  let window: Bool
+  let clipboard: Bool
+  static func parse(_ raw: String) -> Self? {
+    let text = Spoken.strip(Spoken.clean(raw), ["把","将","给","对","为"])
+      .replacingOccurrences(of: " ", with: "")
+    guard !Spoken.negated(raw), text.range(of:
+      #"^(?:(?:当前|这个|整个|整块|主|全)?(?:窗口|屏幕|桌面|页面)(?:的|上)?|全屏)?(?:截图|截屏|截(?:一)?(?:下|张|个)(?:图|屏)|截取)(?:一下|一张)?(?:(?:当前|这个|整个|整块|主|全)?(?:窗口|屏幕|桌面|页面)(?:截图)?)?[，,]?(?:(?:并|然后)?(?:复制|存|保存|放|拷贝)?(?:在|到|至)?(?:桌面|剪贴板|剪切板)(?:上)?)?$"#,
+      options: .regularExpression) != nil, !text.hasSuffix("截取") else { return nil }
+    return Self(window: text.contains("窗口") || text.contains("页面"), clipboard: text.contains("剪"))
+  }
+  @MainActor func save(on screen: NSScreen?, driver: WindowDriver?) async throws -> String {
+    guard CGPreflightScreenCaptureAccess(), !IsSecureEventInputEnabled() else {
+      throw LabError("请检查屏幕录制授权，并离开受保护的输入框")
+    }
+    let data: Data
+    if window {
+      guard let driver, driver.valid(), driver.dialog() == nil else { throw LabError("当前窗口不可用") }
+      data = try await driver.snapshot().png
+      guard driver.valid() else { throw LabError("窗口已变化，未保存") }
+    } else {
+      guard let id = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value,
+        let display = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true).displays.first(where: { $0.displayID == id })
+      else { throw LabError("没有找到要截取的显示器") }
+      let filter = SCContentFilter(display: display, excludingWindows: [])
+      let config = SCStreamConfiguration()
+      config.width = Int(CGFloat(display.width) * CGFloat(filter.pointPixelScale))
+      config.height = Int(CGFloat(display.height) * CGFloat(filter.pointPixelScale))
+      config.showsCursor = false
+      let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+      guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+      else { throw LabError("未能生成截图") }
+      data = png
+    }
+    try Task.checkCancellation()
+    guard !IsSecureEventInputEnabled() else { throw LabError("已进入受保护输入，未保存截图") }
+    if clipboard {
+      let board = NSPasteboard.general
+      board.clearContents()
+      guard board.setData(data, forType: .png) else { throw LabError("未能复制截图") }
+      return "截图已复制到剪贴板"
+    }
+    let desktop = try FileManager.default.url(for: .desktopDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
+    let url = try Self.write(data, to: desktop)
+    return "截图已保存到桌面 · " + url.lastPathComponent
+  }
+  static func write(_ data: Data, to folder: URL) throws -> URL {
+    let url = folder.appendingPathComponent("Pilot-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).png")
+    try data.write(to: url, options: .withoutOverwriting)
+    guard try Data(contentsOf: url) == data else { throw LabError("未能核对已保存的截图") }
+    return url
+  }
+}
+
+import ScreenCaptureKit
+import CoreImage
+import Carbon.HIToolbox
+
+final class PilotDisplayStream:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sendable {
+    private let ci=CIContext(options:[.cacheIntermediates:false])
+    private var stream:SCStream?
+    let frames:AsyncStream<Data>
+    private let sink:AsyncStream<Data>.Continuation
+    let display=CGMainDisplayID()
+    let bounds=CGDisplayBounds(CGMainDisplayID())
+    override init(){
+        (frames,sink)=AsyncStream.makeStream(bufferingPolicy:.bufferingNewest(1))
+        super.init()
+    }
+    func start() async throws {
+        let content=try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly:false)
+        guard let monitor=content.displays.first(where:{$0.displayID==display}) else{throw LabError("没有主屏幕")}
+        let skip=content.applications.filter{$0.processID==getpid() || !WindowRef.supported($0.bundleIdentifier)}
+        let filter=SCContentFilter(display:monitor,excludingApplications:skip,exceptingWindows:[])
+        let cfg=SCStreamConfiguration()
+        cfg.width=1280;cfg.height=Int((1280*bounds.height/bounds.width/2).rounded())*2
+        cfg.minimumFrameInterval=CMTime(value:1,timescale:4);cfg.queueDepth=3;cfg.showsCursor=true
+        let s=SCStream(filter:filter,configuration:cfg,delegate:self)
+        try s.addStreamOutput(self,type:.screen,sampleHandlerQueue:DispatchQueue(label:"shark.pilot.rtc.frame",qos:.userInitiated))
+        try await s.startCapture()
+        stream=s
+        if Task.isCancelled {stop();throw CancellationError()}
+    }
+    func stop(){sink.finish();if let s=stream{stream=nil;Task{try? await s.stopCapture()}}}
+    func stream(_ stream:SCStream,didStopWithError error:Error){sink.finish()}
+    func stream(_ stream:SCStream,didOutputSampleBuffer sample:CMSampleBuffer,of type:SCStreamOutputType){
+        guard type == .screen,sample.isValid,let pixel=sample.imageBuffer,
+              let meta=(CMSampleBufferGetSampleAttachmentsArray(sample,createIfNecessary:false) as? [[SCStreamFrameInfo:Any]])?.first,meta[.status] as? Int == SCFrameStatus.complete.rawValue else{return}
+        if display != CGMainDisplayID() || bounds != CGDisplayBounds(display){sink.finish();return}
+        autoreleasepool{
+            let image=CIImage(cvPixelBuffer:pixel)
+            if let bytes=ci.jpegRepresentation(of:image,colorSpace:CGColorSpace(name:CGColorSpace.sRGB)!,options:[kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption:0.82]){
+                sink.yield(bytes)
+            }
+        }
+    }
+}
+@MainActor enum PilotMainDisplay {
+    static func snapshot() async throws ->Data {
+        let list=try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly:false)
+        guard let screen=list.displays.first(where:{$0.displayID==CGMainDisplayID()}) else{throw LabError("主屏幕不可用")}
+        let skip=list.applications.filter{$0.processID==getpid() || !WindowRef.supported($0.bundleIdentifier)}
+        let filter=SCContentFilter(display:screen,excludingApplications:skip,exceptingWindows:[])
+        let cfg=SCStreamConfiguration();cfg.width=1280;cfg.height=Int((1280*screen.frame.height/screen.frame.width).rounded());cfg.showsCursor=true
+        let image=try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:cfg)
+        guard let data=NSBitmapImageRep(cgImage:image).representation(using:.png,properties:[:]) else{throw LabError("主屏幕截图失败")}
+        return data
+    }
+    static func pointer(_ verb:String,_ value:String,in bounds:CGRect) async throws {
+        try Task.checkCancellation()
+        guard bounds==CGDisplayBounds(CGMainDisplayID()),!IsSecureEventInputEnabled(),NSEvent.pressedMouseButtons==0,
+              CGEventSource.flagsState(.hidSystemState).intersection([.maskCommand,.maskControl,.maskAlternate,.maskShift]).isEmpty
+        else {throw Reobserve(reason:"显示器或键鼠状态已变化，请根据新画面继续")}
+        let args=value.split(separator:",").map{String($0).trimmingCharacters(in:.whitespaces)}
+        func point(_ input:String)throws->CGPoint{
+            guard let xy=LiveTools.coordinates(input) else{throw LabError("请用整屏千分比 x,y")}
+            return try WindowRef.point(xy[0],xy[1],in:bounds)
+        }
+        func allowed(_ p:CGPoint)throws {
+            try Task.checkCancellation()
+            guard bounds==CGDisplayBounds(CGMainDisplayID()),!IsSecureEventInputEnabled() else{throw CancellationError()}
+            if let w=WindowRef.list(includingProtected:true).first(where:{$0.box.contains(p)}),!WindowRef.supported(w.bundle){throw LabError("受保护窗口需要手动处理")}
+        }
+        if verb=="scroll" {
+            guard [1,4].contains(args.count),["up","down"].contains(args[0]) else{throw LabError("请给滚动方向")}
+            let p=try point(args.count==1 ? "500,500":args[1]+","+args[2])
+            try allowed(p)
+            let scale=args.count==4 ? Int(args[3]) ?? 40:40
+            try WindowDriver.wheel(at:p,delta:(args[0]=="up" ? 1:-1)*Int(bounds.height*CGFloat(min(100,max(1,scale)))/100)).post(tap:.cghidEventTap)
+            return
+        }
+        let drag=verb=="drag",right=verb=="right"
+        let start=try point(drag ? args.prefix(2).joined(separator:","):value)
+        let end=try drag ? point(args.dropFirst(2).joined(separator:",")):start
+        try allowed(start);try allowed(end)
+        func event(_ type:CGEventType,_ p:CGPoint,_ count:Int)throws->CGEvent {
+            guard let e=CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:p,mouseButton:right ? .right:.left) else{throw LabError("鼠标事件生成失败")}
+            e.flags=[];e.setIntegerValueField(.mouseEventClickState,value:Int64(count));return e
+        }
+        try event(.mouseMoved,start,0).post(tap:.cghidEventTap)
+        if verb=="move"{return}
+        for n in 1...(verb=="double" ? 2:1){
+            try await Task.sleep(for:.milliseconds(n==1 ? 24:55))
+            try allowed(start)
+            let up=try event(right ? .rightMouseUp:.leftMouseUp,start,n)
+            try event(right ? .rightMouseDown:.leftMouseDown,start,n).post(tap:.cghidEventTap)
+            defer {up.timestamp=DispatchTime.now().uptimeNanoseconds;up.post(tap:.cghidEventTap)}
+            if drag{
+                for i in 1...16{
+                    try await Task.sleep(for:.milliseconds(15))
+                    let t=CGFloat(i)/16,p=CGPoint(x:start.x+(end.x-start.x)*t,y:start.y+(end.y-start.y)*t)
+                    try allowed(p)
+                    try event(.leftMouseDragged,p,1).post(tap:.cghidEventTap);up.location=p
+                }
+            }else{try await Task.sleep(for:.milliseconds(26))}
+        }
+    }
 }

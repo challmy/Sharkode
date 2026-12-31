@@ -1,0 +1,32 @@
+// Keep in sync with voiceSilver in Phone/MembershipChrome.metal.
+uniform shader mark;
+uniform float size;
+uniform float density;
+uniform float tilt;
+half4 main(float2 p) {
+    half alpha=mark.eval(p).a;
+    // A small contact shadow plus a soft falloff on light desktops.
+    float shadow=0.0;
+    if(alpha<1.0){
+        float2 d=float2(density,0.0);
+        float2 q=p-d.yx;
+        shadow=.35*mark.eval(q).a+.14*(mark.eval(q+.5*d).a+mark.eval(q-.5*d).a);
+        q=p-2.5*d.yx;
+        shadow+=.055*(mark.eval(q+2.0*d).a+mark.eval(q-2.0*d).a+mark.eval(q).a);
+        shadow*=smoothstep(0.0,2.0*density,min(min(p.x,size-p.x),min(p.y,size-p.y)));
+    }
+    if(alpha==0.0)return half4(0,0,0,shadow);
+    float2 uv=p/size;
+    float slope=0.0;
+    for(int i=1;i<=3;i++){
+        float2 d=float2(.43,.7)*float(i)*density;
+        slope+=(mark.eval(p+d).a-mark.eval(p-d).a)/float(i);
+    }
+    float y=uv.y+.29*uv.x+.07*sin(uv.x*5.0)+.24*tilt-.065*slope;
+    float v=.72+.19*cos(13.0*y)+.09*sin(26.0*y);
+    v+=.38*exp2(-abs(y-.59)*45.0)-.33*exp2(-abs(y-.72)*35.0);
+    float3 h=fract(float3(floor(p*3.0/density).xyx)*.1031);
+    h+=dot(h,h.yzx+33.33);
+    v+=.18*slope+.024*(fract((h.x+h.y)*h.z)-.5);
+    return half4(clamp(float3(v*.97,v,v*1.04+.01),0.0,1.0)*alpha,alpha+shadow*(1.0-alpha));
+}

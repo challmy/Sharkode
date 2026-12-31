@@ -2,8 +2,8 @@ package cn.sharkode.mobile;
 
 import android.app.Dialog;
 import android.content.res.ColorStateList;
-import android.graphics.Color;
-import android.graphics.Typeface;
+import android.graphics.*;
+
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
@@ -214,26 +214,140 @@ final class StationSheet extends Dialog {
         if(message!=null){TextView detail=app.text(message,15);detail.setPadding(app.dp(6),0,app.dp(6),app.dp(14));dialog.body.addView(detail);}
         return dialog;
     }
-    static void voiceModes(Main app,Runnable sky,Runnable pilot){
-        StationSheet dialog=compact(app,"",null);
-        for(boolean first:new boolean[]{true,false}){
-            if(!first&&sky==null)continue;
-            TextView button=app.text(first?"Sharkode Pilot":"Skydive",17);
-            button.setTypeface(null,Typeface.BOLD);
-            button.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
-            button.setPadding(app.dp(18),0,app.dp(18),0);
-            int mark=app.getResources().getIdentifier(first?"pilot_mark":"skydive_mark","drawable",app.getPackageName());
-            button.setCompoundDrawablesRelativeWithIntrinsicBounds(mark,0,0,0);
-            button.setCompoundDrawablePadding(app.dp(14));
-            button.setBackground(chip(app,first?0xffebe4fe:0xffe0efff,20));
-            LinearLayout.LayoutParams size=new LinearLayout.LayoutParams(-1,app.dp(66));
-            size.bottomMargin=app.dp(9);
-            dialog.body.addView(button,size);
-            button.setOnClickListener(v->{dialog.dismiss();(first?pilot:sky).run();});
+    private static float ease(float t){
+        t=Math.min(1,Math.max(0,t));
+        return t*t*(3-2*t);
+    }
+    private static void dissolveChoice(View item,boolean selected,float t,float blur){
+        float haze=selected?ease((t-.52f)/.48f):ease(t/.69f);
+        float scale=selected?1-.14f*ease(t/.26f)+.23f*ease((t-.26f)/.38f):1;
+        item.setScaleX(scale);item.setScaleY(scale);item.setAlpha(1-haze);
+        if(Build.VERSION.SDK_INT>=31 && haze>0 && haze<1){
+            float radius=Math.max(.5f,haze*blur);
+            item.setRenderEffect(RenderEffect.createBlurEffect(radius,radius,Shader.TileMode.DECAL));
         }
-        TextView cancel=app.text("取消",16);
-        cancel.setGravity(Gravity.CENTER);cancel.setTextColor(0xff64646b);
-        dialog.body.addView(cancel,-1,app.dp(48));cancel.setOnClickListener(v->dialog.cancel());
+    }
+    static void voiceModes(Main app,View source,java.util.function.BiConsumer<Boolean,PointF> select,Runnable cancel){
+        Dialog dialog=new Dialog(app,android.R.style.Theme_Translucent_NoTitleBar);
+        Window window=dialog.getWindow();
+        window.setWindowAnimations(0);
+        window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(Color.TRANSPARENT);
+        if(Build.VERSION.SDK_INT>=29){
+            window.setNavigationBarContrastEnforced(false);
+            window.setStatusBarContrastEnforced(false);
+        }
+        window.getDecorView().setSystemUiVisibility(app.getWindow().getDecorView().getSystemUiVisibility());
+        FrameLayout stage=new FrameLayout(app);
+        int size=Math.min(app.dp(90),Math.min(app.getResources().getDisplayMetrics().widthPixels*235/1000,
+            app.getResources().getDisplayMetrics().heightPixels*23/100));
+        int span=Math.min(app.dp(170),app.getResources().getDisplayMetrics().widthPixels*43/100);
+        View halo=new View(app);
+        SheetMaterial mist=new SheetMaterial(app,halo,true);
+        mist.useVoiceMask();
+        halo.setBackground(mist);
+        dialog.setOnDismissListener(d->mist.clear());
+        dialog.setOnShowListener(d->mist.sample());
+        stage.addView(halo,new FrameLayout.LayoutParams(Math.round(span*3.2f),Math.round(size*3.65f),Gravity.CENTER));
+        dialog.setOnCancelListener(d->cancel.run());
+        stage.setOnClickListener(v->dialog.cancel());
+        LinearLayout row=new LinearLayout(app);
+        row.setGravity(Gravity.CENTER);
+        stage.addView(row,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER));
+        row.setClipChildren(false);
+        stage.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+            row.setTranslationY((b-t)*.13f);
+            halo.setTranslationY((b-t)*.13f);
+        });
+        for(boolean isPilot:new boolean[]{false,true}){
+            LinearLayout button=new LinearLayout(app);
+            button.setOrientation(LinearLayout.VERTICAL);button.setGravity(Gravity.CENTER);
+            VoiceMark medal=new VoiceMark(app,isPilot,size);
+            button.setOnClickListener(v->{
+                app.haptic(v,HapticFeedbackConstants.CLOCK_TICK);
+                // Capture the symbol, not the label, before the dialog window disappears.
+                PointF badge=WindowWave.centerInRoot(medal,app.root);
+                Runnable finish=()->{
+                    if(!dialog.isShowing())return;
+                    dialog.dismiss();
+                    select.accept(isPilot,badge);
+                };
+                if(!android.animation.ValueAnimator.areAnimatorsEnabled()){finish.run();return;}
+                long deadline=android.os.SystemClock.uptimeMillis()+160;
+                stage.setOnClickListener(null);
+                stage.setClickable(false);
+                dialog.setCancelable(false);
+                halo.animate().cancel();
+                for(int i=0;i<row.getChildCount();i++){
+                    View item=row.getChildAt(i);
+                    item.setClickable(false);
+                    item.setOnClickListener(null);
+                    item.animate().cancel();
+                }
+                android.animation.ValueAnimator exit=android.animation.ValueAnimator.ofFloat(0,1);
+                exit.setDuration(140);
+                exit.setInterpolator(new android.view.animation.LinearInterpolator());
+                exit.addUpdateListener(anim->{
+                    float t=anim.getAnimatedFraction();
+                    halo.setAlpha(1-t);
+                    for(int i=0;i<row.getChildCount();i++){
+                        View item=row.getChildAt(i);
+                        dissolveChoice(item,item==v,t,app.dp(12));
+                    }
+                });
+                exit.start();
+                app.main.postAtTime(finish,deadline);
+            });
+            medal.setCameraDistance(size/0.38f);
+            button.setClipChildren(false);
+            button.addView(medal,size,size);
+            TextView name=app.text(isPilot?"Pilot":"SkyDive",16);
+            name.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+            name.setTextColor(Color.WHITE);name.setPadding(0,app.dp(12),0,0);
+            name.setShadowLayer(app.dp(3),0,app.dp(1),0x77000000);
+            name.setSingleLine();name.setAutoSizeTextTypeUniformWithConfiguration(11,16,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+            name.setGravity(Gravity.CENTER);button.addView(name,-1,app.dp(34));
+            row.addView(button,span,-2);
+        }
+        if(android.animation.ValueAnimator.areAnimatorsEnabled()){
+            stage.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener(){
+                public boolean onPreDraw(){
+                    stage.getViewTreeObserver().removeOnPreDrawListener(this);
+                    int[] start=new int[2],end=new int[2];
+                    source.getLocationOnScreen(start);
+                    float x=start[0]+source.getWidth()*.5f,y=start[1]+source.getHeight()*.5f;
+                    android.view.animation.Interpolator ease=new android.view.animation.PathInterpolator(.18f,.61f,.28f,1.035f);
+                    halo.getLocationOnScreen(end);
+                    float baseline=halo.getTranslationY();
+                    halo.setTranslationX(x-end[0]-halo.getWidth()*.5f);
+                    halo.setTranslationY(baseline+y-end[1]-halo.getHeight()*.5f);
+                    halo.setScaleX(.21f);halo.setScaleY(.21f);halo.setAlpha(0);
+                    halo.animate().translationX(0).translationY(baseline).scaleX(1).scaleY(1).alpha(1)
+                        .setDuration(640).setInterpolator(ease);
+                    for(int i=0;i<2;i++){
+                        LinearLayout button=(LinearLayout)row.getChildAt(i);
+                        View logo=button.getChildAt(0),name=button.getChildAt(1);
+                        logo.getLocationOnScreen(end);
+                        button.setPivotX(button.getWidth()*.5f);button.setPivotY(size*.5f);
+                        button.setTranslationX(x-end[0]-size*.5f);button.setTranslationY(y-end[1]-size*.5f);
+                        button.setScaleX(.21f);button.setScaleY(.21f);
+                        button.animate().translationX(0).translationY(0).scaleX(1).scaleY(1).setDuration(640).setInterpolator(ease);
+                        VoiceMark mark=(VoiceMark)logo;
+                        float angle=i==0?360:-360;
+                        mark.turn(angle);
+                        android.animation.ValueAnimator rotation=android.animation.ValueAnimator.ofFloat(angle,0);
+                        rotation.setDuration(640);rotation.setInterpolator(ease);
+                        rotation.addUpdateListener(anim->mark.turn((float)anim.getAnimatedValue()));
+                        rotation.start();
+                        name.setAlpha(0);name.animate().alpha(1).setDuration(640).setInterpolator(ease);
+                    }
+                    return true;
+                }
+            });
+        }
+        dialog.setContentView(stage);
         dialog.show();
     }
     static void confirm(Main app,String title,String message,String accept,boolean destructive,Runnable action,Runnable cancel){

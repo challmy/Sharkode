@@ -17,6 +17,10 @@ enum WakeMode: String, CaseIterable, Identifiable {
     }
     @Published private(set) var note = ""
     @Published private(set) var lidStatus: String?
+    var canStartLidSession: Bool {
+        // The clamshell policy can change when a dock is disconnected.
+        lidStatus != nil && lidStatus != "当前系统已禁用睡眠"
+    }
     private func readLidStatus() -> String? {
         let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
         guard root != 0 else { return nil }
@@ -56,7 +60,7 @@ enum WakeMode: String, CaseIterable, Identifiable {
     func startLidSession(battery: Bool, minutes: Int) {
         guard (battery ? [10,15,30] : [30,60,120,240,480]).contains(minutes) else { return }
         update()
-        guard !lidSession, lidStatus == "当前系统设置会在合盖时睡眠" else { return }
+        guard !lidSession, canStartLidSession else { return }
         guard onAC != battery else { lidMessage = "供电方式已变化，请重新确认"; return }
         guard ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue else {
             lidMessage = "电脑温度较高，已暂停合盖不息屏"; return

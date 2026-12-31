@@ -32,15 +32,17 @@ private extension StationActivity.ContentState {
         case "turn_finished","finished":return "checkmark.circle.fill"
         case "input_required":return "ellipsis.message.fill"
         case "approval":return "hand.raised.fill"
-        case "failed":return "exclamationmark.triangle.fill"
+        case "failed","turn_failed":return "exclamationmark.triangle.fill"
         default:return nil
         }
     }
     var tint:Color {
         switch eventKind {
-        case "failed":return Color(red:1,green:0.47,blue:0.43)
-        case "approval","input_required":return Color(red:1,green:0.77,blue:0.34)
-        case "turn_finished","finished":return Color(red:0.55,green:0.84,blue:1)
+        case "failed","turn_failed":return Color(red:1,green:0.47,blue:0.43)
+        case "approval":return Color(red:1,green:0.56,blue:0.22)
+        case "input_required":return Color(red:1,green:0.77,blue:0.34)
+        case "running":return Color(red:0.54,green:0.79,blue:1)
+        case "turn_finished","finished":return Color(red:0.42,green:1,blue:0.72)
         default:return watchedCount == nil ? Color(red:0.46,green:0.78,blue:1) : Color(red:0.42,green:1,blue:0.81)
         }
     }
@@ -62,7 +64,7 @@ private struct ExpandedReceipt: View {
         case "running":return "任务中"
         case "turn_finished":return "本轮回复已完成"
         case "finished":return "任务已完成"
-        case "failed":return "任务失败"
+        case "failed","turn_failed":return "任务失败"
         case "input_required":return "需要你回答"
         case "approval":return "等你审批"
         default:return watching ? nil : "指令已送达"
@@ -242,8 +244,10 @@ struct ReceiptActivity: Widget {
             } compactLeading: { receiptFin }
               compactTrailing: {
                   if let symbol=context.state.symbol {
-                      Image(systemName:symbol).font(.caption.bold()).foregroundStyle(context.state.tint)
-                          .contentTransition(.symbolEffect(.replace))
+                      HStack(spacing:3) {
+                          Image(systemName:symbol).contentTransition(.symbolEffect(.replace))
+                          if let count=context.state.watchedCount,count>1 {Text(String(count)).monospacedDigit()}
+                      }.font(.caption.bold()).foregroundStyle(context.state.tint)
                   } else if let count=context.state.watchedCount {badge(count)}
                   else {Image(systemName:"checkmark.circle.fill").foregroundStyle(mint)}
               }

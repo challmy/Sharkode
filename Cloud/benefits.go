@@ -278,7 +278,7 @@ func taskClass(kind string) string {
 		return "input"
 	case "approval":
 		return "approval"
-	case "failed":
+	case "failed", "turn_failed":
 		return "failure"
 	case "finished", "turn_finished", "running":
 		return "completed"

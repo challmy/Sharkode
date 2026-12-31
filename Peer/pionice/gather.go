@@ -368,6 +368,30 @@ func (a *Agent) gatherCandidatesLocal(
 		delete(networks, udp)
 	}
 
+	// The application can supply private, endpoint-scoped UDP sockets. Keep
+	// them in the normal ICE lifecycle without advertising them in SDP.
+	if policy, ok := a.net.(interface {
+		GatherLocalOnlyUDP(string, func(net.PacketConn) bool)
+	}); ok && a.udpMux == nil && !a.shouldRewriteHostCandidates() {
+		policy.GatherLocalOnlyUDP(localUfrag, func(conn net.PacketConn) bool {
+			addr, ok := conn.LocalAddr().(*net.UDPAddr)
+			if !ok {
+				_ = conn.Close()
+				return false
+			}
+			c, err := NewCandidateHost(&CandidateHostConfig{
+				Network: udp, Address: addr.IP.String(), Port: addr.Port,
+				Component: ComponentRTP, IsLocationTracked: true,
+			})
+			if err != nil || !slices.Contains(configuredNetworkTypes(networkTypes), c.NetworkType()) ||
+				a.addCandidate(a.loop, c, conn, &generation, true) != nil {
+				_ = conn.Close()
+				return false
+			}
+			return true
+		})
+	}
+
 	_, localAddrs, err := localInterfaces(a.net, a.interfaceFilter, a.ipFilter, networkTypes, a.includeLoopback)
 	if err != nil {
 		a.log.Warnf("Failed to iterate local interfaces, host candidates will not be gathered %s", err)
@@ -471,6 +495,17 @@ func (a *Agent) gatherCandidatesLocal(
 					// Is there a way to verify that the listen address is even
 					// accessible from the current interface.
 				case udp:
+					if policy, ok := a.net.(interface {
+						AdditionalHostUDP(string, netip.Addr) net.PacketConn
+					}); ok && !a.shouldRewriteHostCandidates() {
+						if extra := policy.AdditionalHostUDP(localUfrag, addr); extra != nil {
+							if local, ok := extra.LocalAddr().(*net.UDPAddr); ok {
+								conns = append(conns, connAndPort{extra, local.Port})
+							} else {
+								_ = extra.Close()
+							}
+						}
+					}
 					conn, err := listenUDPInPortRange(a.net, a.log, int(a.portMax), int(a.portMin), network, &net.UDPAddr{
 						IP:   addr.AsSlice(),
 						Port: 0,
@@ -478,16 +513,11 @@ func (a *Agent) gatherCandidatesLocal(
 					})
 					if err != nil {
 						a.log.Warnf("Failed to listen %s %s", network, addr)
-
-						continue
-					}
-
-					if udpConn, ok := conn.LocalAddr().(*net.UDPAddr); ok {
+					} else if udpConn, ok := conn.LocalAddr().(*net.UDPAddr); ok {
 						conns = append(conns, connAndPort{conn, udpConn.Port})
 					} else {
 						a.log.Warnf("Failed to get port of UDPAddr from ListenUDPInPortRange: %s %s %s", network, addr, localUfrag)
-
-						continue
+						_ = conn.Close()
 					}
 				}
 

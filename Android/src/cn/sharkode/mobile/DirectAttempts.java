@@ -2,7 +2,7 @@ package cn.sharkode.mobile;
 
 /** One preview selection. Elapsed time can enable a retry, never a relay. */
 final class DirectAttempts {
-    private static final long[] BACKOFF_MS={180,1000,4000,9000,20000};
+    private static final long[] BACKOFF_MS={180,1000,2000,4000,8000,15000};
     private int failures;
     private long retryAt;
     private Boolean restriction;

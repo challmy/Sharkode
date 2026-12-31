@@ -175,6 +175,7 @@ func (g *gateway) livePreview(w http.ResponseWriter, r *http.Request) {
 				room.delivered.Store(true)
 			}
 			now := time.Now()
+			g.watchSample(user, r.PathValue("device"), false, false, now)
 			g.tallyRelay(user, r.PathValue("device"), n, false, now)
 			g.recordDelivery(&usage, user, bizDate(now).Format(time.DateOnly), n, now, room.receipt.Load())
 			g.routes.live.observe(user, r.PathValue("device"), "relay", n)

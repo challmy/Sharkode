@@ -15,7 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pion/transport/v5"
 	"golang.org/x/net/dns/dnsmessage"
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
@@ -36,29 +35,16 @@ const (
 	tailnetRoutesRefresh   = 2 * time.Second
 )
 
-// tailnetOverlay is the packet path and address set of the embedded node.
-// It is nil while the feature is off.
-type tailnetOverlay interface {
-	addresses() []netip.Addr
-	listenUDP(network string, addr *net.UDPAddr) (transport.UDPConn, error)
-}
-
 var (
-	tailnetOps     sync.Mutex // serializes StartTailnet / StopTailnet
-	tailnetStateMu sync.RWMutex
-	tailnetCurrent tailnetOverlay
+	tailnetOps sync.Mutex // serializes StartAndroidTailnet / StopAndroidTailnet
 )
 
 func currentTailnet() tailnetOverlay {
-	tailnetStateMu.RLock()
-	defer tailnetStateMu.RUnlock()
-	return tailnetCurrent
+	return currentOverlay()
 }
 
 func setCurrentTailnet(overlay tailnetOverlay) {
-	tailnetStateMu.Lock()
-	tailnetCurrent = overlay
-	tailnetStateMu.Unlock()
+	setOverlay(overlay)
 }
 
 // tailnetStatus is the JSON exposed to the UI. It never contains the auth key.
@@ -156,10 +142,10 @@ type tailnetNode struct {
 	errText         string
 }
 
-// StartTailnet joins the device to a tailnet with an embedded tsnet node.
+// StartAndroidTailnet joins the device to a tailnet with an embedded tsnet node.
 // It returns as soon as the node has started; progress is reported by
-// TailnetStatus. The auth key is only used for this start and is never stored.
-func StartTailnet(dir, hostname, controlURL, authKey string) error {
+// AndroidTailnetStatus. The auth key is only used for this start and is never stored.
+func StartAndroidTailnet(dir, hostname, controlURL, authKey string) error {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		return errors.New("tailnet: storage directory is required")
@@ -212,16 +198,16 @@ func StartTailnet(dir, hostname, controlURL, authKey string) error {
 	return nil
 }
 
-// StopTailnet disconnects the embedded node and releases its sockets.
-func StopTailnet() error {
+// StopAndroidTailnet disconnects the embedded node and releases its sockets.
+func StopAndroidTailnet() error {
 	tailnetOps.Lock()
 	defer tailnetOps.Unlock()
 	return stopTailnetLocked()
 }
 
-// LogoutTailnet logs the node out on the control server before stopping it.
+// LogoutAndroidTailnet logs the node out on the control server before stopping it.
 // Callers that want a clean re-login should also remove the state directory.
-func LogoutTailnet() error {
+func LogoutAndroidTailnet() error {
 	tailnetOps.Lock()
 	defer tailnetOps.Unlock()
 	node, _ := currentTailnet().(*tailnetNode)
@@ -255,8 +241,8 @@ func stopTailnetLocked() error {
 	return err
 }
 
-// TailnetStatus reports the embedded node state as JSON for the UI.
-func TailnetStatus() string {
+// AndroidTailnetStatus reports the embedded node state as JSON for the UI.
+func AndroidTailnetStatus() string {
 	status := tailnetStatus{State: "Off"}
 	if node, ok := currentTailnet().(*tailnetNode); ok && node != nil {
 		status.Enabled = true

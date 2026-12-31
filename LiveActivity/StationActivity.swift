@@ -11,6 +11,8 @@ struct StationActivity: ActivityAttributes {
         var eventKind: String?
         var eventID: String?
         var eventSource: String?
+        var eventTask: String?
+        var eventAt: Int?
     }
     var supportsUpdates: Bool? = nil
     var language: String? = nil

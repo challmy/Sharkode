@@ -207,6 +207,14 @@ struct WatchedWindow: Codable, Equatable, Identifiable, Sendable {
               let activity=Activity<StationActivity>.activities.first(where:{$0.content.state.watchedCount != nil && $0.activityState == .active}) else{return}
         var state=activity.content.state
         guard state.eventID != id else{return}
+        let now = Int(Date().timeIntervalSince1970)
+        let attention = ["approval","input_required"]
+        if let previous = state.eventTask, previous != item.id,
+           entries.contains(where: { $0.id == previous }),
+           attention.contains(state.eventKind ?? ""), !attention.contains(kind),
+           (state.eventAt ?? 0) > now - 900 { return }
+        state.eventTask = item.id
+        state.eventAt = now
         state.eventKind=kind
         state.eventID=id
         state.eventSource=source.isEmpty ? item.source : source
@@ -298,12 +306,13 @@ struct WatchedWindow: Codable, Equatable, Identifiable, Sendable {
                 if let name=names[item.device],!devices.contains(name) {devices.append(name)}
             }
             let previous=current?.content.state
-            let keepEvent=previous?.watchedCount==entries.count && previous?.eventID != nil
+            let keepEvent=previous?.watchedCount==entries.count && previous?.eventID != nil && (previous?.eventTask == nil || entries.contains { $0.id == previous?.eventTask })
             let state=StationActivity.ContentState(delivered:previous?.delivered ?? Date(),
                 watchedCount:entries.count,sources:apps.prefix(3).joined(separator:" · "),
                 devices:String(devices.joined(separator:" · ").prefix(64)), polished:previous?.polished,
                 eventKind:keepEvent ? previous?.eventKind : nil,eventID:keepEvent ? previous?.eventID : nil,
-                eventSource:keepEvent ? previous?.eventSource : nil)
+                eventSource:keepEvent ? previous?.eventSource : nil,
+                eventTask:keepEvent ? previous?.eventTask : nil,eventAt:keepEvent ? previous?.eventAt : nil)
             let content=ActivityContent(state:state,staleDate:nil)
             if let current {
                 if current.content.state != state {await current.update(content)}

@@ -107,3 +107,27 @@ func TestRouteIssueScope(t *testing.T) {
 		t.Fatal("expired")
 	}
 }
+
+func TestIssueRecoveryIsPictureScoped(t *testing.T) {
+	var m liveRoutes
+	before := time.Now()
+	m.relayIssue("a", "mac", "relay_disabled")
+	m.issue("a", "mac", "timeoutPair", false)
+	m.relayIssue("a", "pc", "roomTimeout")
+	m.record("a", "mac", "direct")
+	m.directPicture("other", "mac", time.Now())
+	m.directPicture("a", "mac", before)
+	if m.blocked[0].row.RecoveredAt != 0 {
+		t.Fatal("unrelated recovery")
+	}
+	now := time.Now()
+	m.directPicture("a", "mac", now)
+	m.directPicture("a", "mac", now.Add(time.Minute))
+	if m.blocked[0].row.RecoveredAt != now.Unix() || m.failed[0].row.RecoveredAt != now.Unix() || m.blocked[1].row.RecoveredAt != 0 {
+		t.Fatal("wrong first recovery")
+	}
+	m.relayIssue("a", "mac", "relay_disabled")
+	if m.blocked[1].row.RecoveredAt != 0 {
+		t.Fatal("new incident inherited recovery")
+	}
+}

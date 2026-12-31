@@ -7,16 +7,19 @@ import VisionKit
 import AVFoundation
 
 struct Scanner: UIViewControllerRepresentable {
+    var relayCode = false
     let failed: (String) -> Void
     let found: (String) -> Void
-    func makeCoordinator() -> Coordinator { Coordinator(found) }
+    func makeCoordinator() -> Coordinator { Coordinator(found, relayCode) }
     class Coordinator: NSObject, DataScannerViewControllerDelegate {
         let found: (String) -> Void
         var scanned = false
-        init(_ found: @escaping (String) -> Void) { self.found = found }
+        let relayCode: Bool
+        init(_ found: @escaping (String) -> Void, _ relayCode: Bool) { self.found = found; self.relayCode = relayCode }
         func dataScanner(_ scanner: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) {
             for case let .barcode(code) in items {
-                if !scanned, let value = code.payloadStringValue, (try? Pairing(link: value)) != nil {
+                if !scanned, let value = code.payloadStringValue,
+                   relayCode ? value.range(of:"^sharkode-relay:[a-f0-9]{24}$",options:.regularExpression) != nil : (try? Pairing(link: value)) != nil {
                     scanned = true
                     scanner.stopScanning()
                     found(value)
@@ -294,6 +297,14 @@ private struct DeviceActionStyle: ButtonStyle {
     }
 }
 
+private struct CoreSwitchStyle: ToggleStyle {
+    @Environment(\.colorScheme) private var scheme
+    func makeBody(configuration:Configuration) -> some View {
+        Toggle(configuration).toggleStyle(.switch)
+            .tint(scheme == .dark ? Color(red:0.25,green:0.49,blue:0.86) : .black)
+    }
+}
+
 struct PhoneSettings: View {
     @State private var scrolled=false
     @Environment(\.locale) private var locale
@@ -314,12 +325,20 @@ struct PhoneSettings: View {
     @State private var legacyLink = false
     @State private var signOutError: String?
     @State private var renew = false
+    @AppStorage("fullscreen.direct") private var directTouch=false
+    @AppStorage("preview.loupe") private var useLoupe=false
     @AppStorage("fullscreenLandscape") private var fullscreenLandscape = true
     @AppStorage("watchIsland") private var watchIsland = true
     @AppStorage("deliveryActivity") private var island = true
     @AppStorage("sendMotion") private var sendMotion = true
     @AppStorage("stationHaptics") private var haptics = true
     @State private var gainSheet=false
+    @State private var pointerSheet=false
+    @AppStorage("localPointerScale") private var pointerScale = 1.0
+    @AppStorage("localPointerStyle") private var pointerStyle = PointerStyle.black
+    @AppStorage(CoreAppearance.nightKey) private var night = CoreAppearance.nightDefault
+    @AppStorage(CoreAppearance.dayKey) private var day = CoreAppearance.dayDefault
+    @AppStorage(CoreAppearance.key) private var appearance = CoreAppearance.system
     @AppStorage("preferManualInput") private var preferManualInput=false
     @AppStorage(ConnectionPreference.key) private var connectionPreference = ConnectionPreference.auto
     @AppStorage(BackgroundConnection.key) private var backgroundConnection = BackgroundConnection.minute
@@ -329,7 +348,28 @@ struct PhoneSettings: View {
     @AppStorage("voiceLight") private var voiceLight = true
     @AppStorage("screenWaveEnabled") private var screenWaveEnabled = false
 
+    private enum ConnectionDetail { case tailnet, directAddress, privateRelay }
+    @State private var connectionDetail: ConnectionDetail = .tailnet
+    @State private var showingConnectionDetail = false
+
     var body: some View {
+        #if canImport(SharkPeer)
+        let selected = connectionDetail
+        MembershipPages(showing:$showingConnectionDetail) {
+            primaryPages
+        } detail: {
+            switch selected {
+            case .tailnet: TailnetSettings(model:model)
+            case .directAddress: DirectAddressSettings(model:model)
+            case .privateRelay: PrivateRelaySettings(model:model)
+            }
+        }.tint(.primary)
+        #else
+        primaryPages
+        #endif
+    }
+
+    private var primaryPages: some View {
         // Read the selection before the conditional detail builder runs.
         // The first push must not capture the initial membership selection.
         let selected = detail
@@ -343,6 +383,23 @@ struct PhoneSettings: View {
                 if let account=model.account { FriendPage(account:account,snapshot:$friendSnapshot) }
             case .preferences:
                 settingsForm("用户偏好") {
+                    Section("Core") {
+                        Picker(selection:$appearance) {
+                            ForEach(CoreAppearance.allCases,id:\.self) { option in
+                                Text(locale.interfaceText(option.name)).tag(option)
+                            }
+                        } label: {
+                            Label(locale.interfaceText("外观"),systemImage:"circle.lefthalf.filled")
+                        }.pickerStyle(.menu).accessibilityIdentifier("core-appearance")
+                        if appearance == .scheduled {
+                            appearanceTime("深色开始时间",$night)
+                            appearanceTime("浅色开始时间",$day)
+                            if night == day {
+                                Text(locale.interfaceText("两个时间相同时，全天使用深色。"))
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                     Section(locale.interfaceText("语言与输入")) {
                         InterfaceLanguagePicker()
                         Picker(selection:$preferManualInput) {
@@ -354,8 +411,24 @@ struct PhoneSettings: View {
                         Button {gainSheet=true} label:{
                             HStack{Label("触摸板灵敏度",systemImage:"cursorarrow.rays");Spacer();Text(pointerGain,format:.percent.precision(.fractionLength(0))).foregroundStyle(.secondary);Image(systemName:"chevron.right").font(.caption).foregroundStyle(.secondary)}
                         }.sheet(isPresented:$gainSheet){PointerGainPreview(gain:$pointerGain).presentationDetents([.height(290)]).presentationDragIndicator(.visible)}
+                        Button {pointerSheet=true} label:{
+                            HStack {
+                                Label("虚拟指针",systemImage:"cursorarrow")
+                                Spacer()
+                                Text(locale.interfaceText(pointerStyle.name)).foregroundStyle(.secondary)
+                                Text(pointerScale,format:.percent.precision(.fractionLength(0))).foregroundStyle(.secondary)
+                                Image(systemName:"chevron.right").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }.accessibilityIdentifier("pointer-appearance")
+                         .sheet(isPresented:$pointerSheet) {
+                             PointerStylePreview(scale:$pointerScale,style:$pointerStyle)
+                                .presentationDetents([.height(310),.large])
+                                .presentationDragIndicator(.visible)
+                         }
                     }
                     Section(locale.interfaceText("全屏")) {
+                        Toggle(isOn:$directTouch) { Label(locale.interfaceText("全屏直接触控"),systemImage:"hand.tap") }.accessibilityIdentifier("fullscreen-direct")
+                        Toggle(isOn:$useLoupe) { Label(locale.interfaceText("长按局部放大"),systemImage:"plus.magnifyingglass") }.accessibilityIdentifier("preview-loupe")
                         Toggle(isOn:$fullscreenLandscape) { Label(locale.interfaceText("全屏自动横屏"),systemImage:"rectangle.landscape.rotate") }.accessibilityIdentifier("fullscreen-landscape")
                     }
                     Section(locale.interfaceText("动效与反馈")) {
@@ -369,13 +442,6 @@ struct PhoneSettings: View {
             case .connection:
                 settingsForm("连接与画质") {
                     Section(locale.interfaceText("远程连接")) {
-                        Picker(selection: $connectionPreference) {
-                            ForEach(ConnectionPreference.allCases, id: \.self) { option in
-                                Text(locale.interfaceText(option.title)).tag(option)
-                            }
-                        } label: {
-                            Label(locale.interfaceText("连接方式"), systemImage: "network")
-                        }.pickerStyle(.menu).accessibilityIdentifier("connection-preference")
                         Picker(selection:$backgroundConnection) {
                             ForEach(BackgroundConnection.allCases,id:\.self) { option in
                                 Text(locale.interfaceText(option.title)).tag(option)
@@ -391,6 +457,51 @@ struct PhoneSettings: View {
                         if videoQuality == .original {
                             Text("优先保留原始分辨率，最长边 4096 像素。弱网时可能延迟或卡顿，流量消耗较高。需电脑端支持。").font(.footnote).foregroundStyle(.secondary)
                         }
+                    }
+                    Section(locale.interfaceText("连接线路")) {
+                        Picker(selection: $connectionPreference) {
+                            ForEach(ConnectionPreference.allCases, id: \.self) { option in
+                                Text(locale.interfaceText(option.title)).tag(option)
+                            }
+                        } label: {
+                            Label(locale.interfaceText("连接方式"), systemImage: "network")
+                        }.pickerStyle(.menu).accessibilityIdentifier("connection-preference")
+                        #if canImport(SharkPeer)
+                        Button {
+                            connectionDetail = .tailnet
+                            showingConnectionDetail = true
+                        } label: {
+                            HStack {
+                                Label("Tailscale 高级设置",systemImage:"slider.horizontal.3")
+                                Spacer()
+                                Image(systemName:"chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                            }.settingsRow()
+                        }
+                        .buttonStyle(SettingsPress()).listRowInsets(EdgeInsets())
+                        .accessibilityIdentifier("tailnet-settings")
+                        Button {
+                            connectionDetail = .directAddress
+                            showingConnectionDetail = true
+                        } label: {
+                            HStack {
+                                Label("高级直连设置",systemImage:"link")
+                                Spacer()
+                                Image(systemName:"chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                            }.settingsRow()
+                        }
+                        .buttonStyle(SettingsPress()).listRowInsets(EdgeInsets())
+                        .accessibilityIdentifier("direct-address-settings")
+                        Button {
+                            connectionDetail = .privateRelay
+                            showingConnectionDetail = true
+                        } label: {
+                            HStack {
+                                Label("私有中转",systemImage:"server.rack")
+                                Spacer()
+                                Image(systemName:"chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                            }.settingsRow()
+                        }.buttonStyle(SettingsPress()).listRowInsets(EdgeInsets())
+                        #endif
                     }
                 }
             case .notifications:
@@ -408,7 +519,15 @@ struct PhoneSettings: View {
                     }
                 }
             }
-        }.tint(.primary)
+        }.tint(.primary).toggleStyle(CoreSwitchStyle())
+    }
+    // Store wall-clock minutes, independent of today's date or daylight saving gaps.
+    private func appearanceTime(_ label:String, _ value:Binding<Int>) -> some View {
+        let time = Binding<Date>(get:{
+            Date(timeIntervalSinceReferenceDate:TimeInterval(value.wrappedValue * 60))
+        },set:{ value.wrappedValue = Int($0.timeIntervalSinceReferenceDate / 60) % 1440 })
+        return DatePicker(locale.interfaceText(label),selection:time,displayedComponents:.hourAndMinute)
+            .environment(\.timeZone,TimeZone(secondsFromGMT:0)!)
     }
     private func settingsForm<Content:View>(_ title:String, @ViewBuilder content:()->Content)->some View {
         Form { content() }
@@ -619,6 +738,33 @@ private struct PointerGainPreview:View {
                     pos=CGPoint(x:min(1,max(0,start.x+v.translation.width*gain/max(1,g.size.width))),y:min(1,max(0,start.y+v.translation.height*gain/max(160,g.size.height))))
                 }.onEnded{_ in start=nil})}
             Slider(value:$gain,in:0.25...1.25,step:0.05).accessibilityLabel("触摸板灵敏度")
+        }.padding(24)
+    }
+}
+
+private struct PointerStylePreview: View {
+    @Binding var scale:Double
+    @Binding var style:PointerStyle
+    @Environment(\.locale) private var locale
+    var body:some View {
+        VStack(spacing:16) {
+            HStack {
+                Text("虚拟指针").font(.headline)
+                Spacer()
+                Button("恢复默认") {scale=1;style = .black}.font(.subheadline)
+            }
+            ZStack {
+                RoundedRectangle(cornerRadius:16).fill(.primary.opacity(0.06))
+                Image(uiImage:style.icon("arrow",scale:scale)).accessibilityHidden(true)
+            }
+            HStack {
+                Text("大小")
+                Slider(value:$scale,in:0.65...2,step:0.05).accessibilityLabel("指针大小")
+                Text(scale,format:.percent.precision(.fractionLength(0))).monospacedDigit()
+            }
+            Picker("指针样式",selection:$style) {
+                ForEach(PointerStyle.allCases,id:\.self) { item in Text(locale.interfaceText(item.name)).tag(item) }
+            }.pickerStyle(.segmented)
         }.padding(24)
     }
 }

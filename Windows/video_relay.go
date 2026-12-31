@@ -70,9 +70,10 @@ func relayFilter(fps int) string {
 
 func (p profile) relayVideo(parent context.Context, h *host, s *peerSession, req json.RawMessage) object {
 	var args struct {
-		Quality string `json:"quality"`
-		Target  string `json:"_0"`
-		Session string `json:"_1"`
+		Quality      string `json:"quality"`
+		LocalPointer bool   `json:"localPointer"`
+		Target       string `json:"_0"`
+		Session      string `json:"_1"`
 	}
 	if json.Unmarshal(req, &args) != nil || len(args.Session) != 36 || strings.ContainsAny(args.Session, "/?#") {
 		return reject("无效请求。")
@@ -186,7 +187,8 @@ func (p profile) relayVideo(parent context.Context, h *host, s *peerSession, req
 				at, found := ids[strings.ToLower(a.Frame)]
 				mu.Unlock()
 				ack := object{"_0": a.ID}
-				if found && time.Since(at) < 5*time.Second && len(a.Gesture) == 1 && (a.Gesture["padRelative"] != nil || a.Gesture["pointerMove"] != nil || a.Gesture["click"] != nil || a.Gesture["scrollPixels"] != nil) {
+				projected := args.LocalPointer && (a.Gesture["secondaryClick"] != nil || a.Gesture["padDouble"] != nil || a.Gesture["padWheel"] != nil)
+				if found && time.Since(at) < 5*time.Second && len(a.Gesture) == 1 && (projected || a.Gesture["padRelative"] != nil || a.Gesture["pointerMove"] != nil || a.Gesture["click"] != nil || a.Gesture["scrollPixels"] != nil) {
 					out := h.handle(map[string]json.RawMessage{"control": data})
 					if r, ok := out["rejected"].(object); ok {
 						ack["_1"] = r["_0"]
@@ -205,7 +207,7 @@ func (p profile) relayVideo(parent context.Context, h *host, s *peerSession, req
 			economy := auto && handshake.Header.Get("X-Sharkode-Relay-Profile") == "economy"
 			low := economy || (auto && window.budget.low)
 			mu.Unlock()
-			video := (mediaRequest{Quality: args.Quality, CompactVideo: true, PaceVideo: true}).videoContext(context.WithValue(ctx, relayCaptureKey{}, true))
+			video := (mediaRequest{LocalPointer: args.LocalPointer, Quality: args.Quality, CompactVideo: true, PaceVideo: true}).videoContext(context.WithValue(ctx, relayCaptureKey{}, true))
 			if auto {
 				video = context.WithValue(video, qualityKey{}, "relay-auto")
 			}

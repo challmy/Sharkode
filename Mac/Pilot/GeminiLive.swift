@@ -198,7 +198,7 @@ struct GeminiProfile: Codable, Equatable {
               "video": ["mimeType": "image/jpeg", "data": jpeg.base64EncodedString()]
             ]
           ])
-          if version == self.tools.generation { self.tools.lastFrame = jpeg }
+          if version == self.tools.generation { self.tools.didSend(jpeg) }
         }
         try await Task.sleep(for: .seconds(self.activity.duration(to: .now) < .seconds(3) ? 1 : 3))
       }
@@ -280,6 +280,13 @@ struct GeminiProfile: Codable, Equatable {
         guard recentAudio else { throw LabError("未检测到语音请求，请等待用户发话。") }
         result = try await self.tools.call(name, args)
       } catch {
+        if PilotClickProbe.shared.enabled, name == "act",
+          let verb = args["action"] as? String, ["point", "click"].contains(verb) {
+          // The next queued action could type into an unfocused control.
+          // Don't feed a deliberately intercepted click back as a retry.
+          self.fail((error as? LabError) ?? LabError("点击诊断已停止本轮 Live 操作"))
+          return
+        }
         result = ["error": (error as? LabError)?.message ?? "无法核实操作，请重新观察。"]
       }
       guard !Task.isCancelled, !self.ended else { return }

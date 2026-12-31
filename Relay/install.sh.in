@@ -1,0 +1,86 @@
+#!/bin/sh
+# The installer is generated with pinned image IDs and archive checksums.
+set -eu
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+install_engine() {
+    command -v docker >/dev/null 2>&1 && return 0
+    echo '首次使用，正在从系统软件源安装 Docker…'
+    if command -v apt-get >/dev/null 2>&1; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq && apt-get install -y -qq docker.io ca-certificates curl || fail 'Docker 安装失败，请检查软件源或使用预装 Docker 的服务器。'
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y docker || fail '当前软件源没有 Docker，请先安装 Docker Engine。'
+    else
+        fail '请先安装 Docker，或使用 Ubuntu / Debian 服务器。'
+    fi
+    systemctl enable --now docker || fail 'Docker 服务无法启动。'
+}
+node() {
+    docker run --network host --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+        --tmpfs /tmp:mode=1777,size=16m --volume sharkode-relay-data:/relay "$@"
+}
+install_node() {
+    [ "$(uname -s)" = Linux ] || fail '请在 Linux 云服务器终端运行，不要在个人电脑上运行。'
+    case "$(uname -m)" in
+        x86_64|amd64) arch=amd64; sha=@amd64_sha@; image=@amd64_id@; classic=@amd64_classic@ ;;
+        aarch64|arm64) arch=arm64; sha=@arm64_sha@; image=@arm64_id@; classic=@arm64_classic@ ;;
+        *) fail '暂时只支持 x86_64 和 ARM64 服务器。' ;;
+    esac
+    [ "$(id -u)" = 0 ] || fail '请使用服务器管理员账号，或在 sh 前加 sudo。'
+    [ -z "${DOCKER_HOST:-}" ] || fail '请在目标服务器本机运行，勿使用远程 Docker。'
+    case "${1:-}" in
+        '') op=setup ;;
+        --reset) op=rotate ;;
+        *) fail '不支持的参数。重新绑定请使用 --reset。' ;;
+    esac
+    command -v flock >/dev/null || fail '请先安装 util-linux。'
+    exec 9>/run/sharkode-relay.lock
+    flock -n 9 || fail '已有安装任务正在运行，请稍后再试。'
+    echo '1/3  检查服务器环境'
+    install_engine
+    docker info >/dev/null 2>&1 || systemctl start docker || fail '请先启动 Docker。'
+    name=sharkode-relay
+    exists=no
+    if docker inspect --type container "$name" >/dev/null 2>&1; then
+        [ "$(docker inspect -f '{{index .Config.Labels "cn.sharkode.relay"}}' "$name")" = managed ] || fail '已有同名容器，已保留原服务。'
+        exists=yes
+        if [ "$op" = setup ]; then
+            docker start "$name" >/dev/null
+            docker exec "$name" python3 -B /node.py probe || fail '节点尚未就绪，请检查端口和服务器 IP。'
+            echo '节点已运行，已保留原绑定。若未扫码且绑定码过期，请使用重新绑定命令。'
+            return
+        fi
+    fi
+    echo '2/3  正在准备中转镜像'
+    if docker image inspect "$classic" >/dev/null 2>&1; then image=$classic; fi
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+        archive=$(mktemp)
+        trap 'if [ -f "$archive" ];then rm "$archive";fi' EXIT
+        if [ '@embedded@' = yes ]; then
+            tail -n +@line@ "$0" >"$archive"
+        else
+            curl -fL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --progress-bar \
+              "https://download.gateway.example.invalid/downloads/relay/$sha/Sharkode-Relay-$arch.tar.gz" -o "$archive" || fail '镜像下载失败，检查网络后重新运行即可。'
+        fi
+        printf '%s  %s\n' "$sha" "$archive" | sha256sum -c - >/dev/null || fail '镜像校验失败，未运行。'
+        docker load -i "$archive" >/dev/null
+        if docker image inspect "$classic" >/dev/null 2>&1; then image=$classic; fi
+        docker image inspect "$image" >/dev/null || fail '镜像版本不匹配。'
+    fi
+    echo '3/3  正在注册并启动节点'
+    result=$(node --rm --log-driver none "$image" "$op") || fail '未能注册，请按上面的提示处理。'
+    if [ "$exists" = yes ];then
+        docker restart "$name" >/dev/null
+    else
+        node -d --restart unless-stopped --name "$name" --label cn.sharkode.relay=managed "$image" serve >/dev/null
+    fi
+    if ! docker exec "$name" python3 -B /node.py probe;then
+        printf '%s\n' "$result"
+        fail '节点未通过本机检测，请先检查 3478 端口。'
+    fi
+    echo '✓ 节点本机检测通过。请确认云防火墙已放行 3478 TCP/UDP 和 49160–49260 UDP。'
+    printf '%s\n' "$result"
+    echo '绑定后直接连接电脑即可。默认直连优先，私有节点兜底。'
+}
+install_node "$@" </dev/null
+exit 0

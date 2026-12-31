@@ -93,10 +93,10 @@ struct AppleAccountButton: View {
             flow.start(account:current ?? CloudAccount(host:CloudAccount.service,port:443,username:"",token:""),done:done)
         } label:{
             LoginMethodLabel(method:.apple)
-                .background(Color.black)
+                .background(Color.primary)
                 .overlay(alignment:.trailing) {
                     if flow.phase == .challenge || flow.phase == .exchange {
-                        ProgressView().controlSize(.small).tint(.white).padding(.trailing,14).accessibilityHidden(true)
+                        ProgressView().controlSize(.small).tint(Station.onInk).padding(.trailing,14).accessibilityHidden(true)
                     }
                 }.clipShape(RoundedRectangle(cornerRadius:12,style:.continuous))
                 .contentShape(Rectangle())
@@ -122,8 +122,14 @@ struct LoginMethodLabel:View {
             Color.clear.frame(width:22*unit,height:24*unit).overlay {
                 if method == .apple {
                     // Keep the complete Apple-supplied image. Its mark sits slightly above the center of the file.
-                    Image("AppleLoginMark").resizable().scaledToFit()
-                        .frame(width:48*unit,height:48*unit).offset(y:2.4*unit)
+                    // The source is white on opaque black. Mask by brightness, not its solid alpha channel.
+                    Station.onInk
+                        .frame(width:48*unit,height:48*unit)
+                        .mask {
+                            Image("AppleLoginMark").renderingMode(.original).resizable().scaledToFit()
+                                .luminanceToAlpha()
+                        }
+                        .offset(y:2.4*unit)
                 } else {
                     RoundedEnvelopeMark().frame(width:18*unit,height:14*unit)
                 }
@@ -133,7 +139,7 @@ struct LoginMethodLabel:View {
                 Text(locale.interfaceText("使用邮箱继续")).hidden()
                 Text(title)
             }.font(.system(size:17*unit,weight:.medium)).lineLimit(1).minimumScaleFactor(0.82)
-        }.foregroundStyle(method == .apple ? Color.white : Color.primary)
+        }.foregroundStyle(method == .apple ? Station.onInk : Color.primary)
          .frame(maxWidth:.infinity,minHeight:max(44,30*unit))
          .accessibilityHidden(true)
     }

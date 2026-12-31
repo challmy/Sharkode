@@ -1,5 +1,6 @@
 package cn.sharkode.mobile;
 
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
@@ -16,6 +17,25 @@ final class RemoteStage extends ViewGroup {
     private final RecordingHalo halo;
 
     private final View screen, ocean, deck;
+    // While reading, a second finger may land on a key instead of on the picture.
+    // End the entire gesture before ViewGroup splits it between the two children.
+    private boolean discardUntilUp;
+    @Override public boolean dispatchTouchEvent(MotionEvent event){
+        int action=event.getActionMasked();
+        if(action==MotionEvent.ACTION_DOWN)discardUntilUp=false;
+        if(discardUntilUp){
+            if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL)discardUntilUp=false;
+            return true;
+        }
+        if(action==MotionEvent.ACTION_POINTER_DOWN&&app.display!=null&&app.display.reading()){
+            discardUntilUp=true;
+            MotionEvent cancel=MotionEvent.obtain(event);
+            cancel.setAction(MotionEvent.ACTION_CANCEL);
+            try{super.dispatchTouchEvent(cancel);}finally{cancel.recycle();}
+            return true;
+        }
+        return super.dispatchTouchEvent(event);
+    }
     private TranscriptBalloon balloon;
     void balloon(TranscriptBalloon next){
         if(balloon!=null)removeView(balloon);
@@ -45,8 +65,13 @@ final class RemoteStage extends ViewGroup {
         watch=app.iconButton(actions,"bell","需要我时提醒",()->TaskAlerts.configure(app));
         expand=app.iconButton(actions,"expand_view","全屏查看",app.fullscreen::request);
         attachment=app.iconButton(actions,"paperclip","添加附件",app::files);
-        skyButton=(android.widget.ImageButton)app.iconButton(trailing,"sky_sparkles","语音控制",this::toggleSky);
         speaker=app.iconButton(trailing,"output_off","收听电脑声音",app.speaker::toggle);
+        skyButton=(android.widget.ImageButton)app.iconButton(trailing,"sky_sparkles","语音控制",this::toggleSky);
+        skyButton.setBackground(null);
+        skyButton.setOnTouchListener((v,event)->{
+            if(event.getActionMasked()==android.view.MotionEvent.ACTION_DOWN)app.sky.primeChoice();
+            return false;
+        });
         FrameLayout grip=new FrameLayout(app);hit=grip;
         tools.addView(hit,new FrameLayout.LayoutParams(app.dp(72),-1,android.view.Gravity.CENTER));
         View glow=new View(app);
@@ -83,8 +108,10 @@ final class RemoteStage extends ViewGroup {
         updateSymbol(speaker,app.speaker.enabled()?"output_on":"output_off",app.speaker.enabled()?"关闭电脑声音":"收听电脑声音");
         ((android.widget.ImageButton)speaker).setColorFilter(!app.speaker.enabled()?0xff18181a:app.speaker.ready()?0xff5856d6:0xffb46f10);
         String label=app.sky.title();
-        if(!label.equals(skyButton.getTag())){
-            skyButton.setTag(label);skyButton.setContentDescription(label);
+        String symbol=(app.sky.enabled&&!app.sky.pilot)?"sky_sparkles":"pilot_outline";
+        if(!(label+symbol).equals(skyButton.getTag())){
+            skyButton.setImageResource(app.drawableId(symbol));
+            skyButton.setTag(label+symbol);skyButton.setContentDescription(label);
             skyButton.setColorFilter(app.sky.enabled?0xff5856d6:0xff18181a);
         }
         boolean watched=TaskAlerts.watched(app);
@@ -103,6 +130,16 @@ final class RemoteStage extends ViewGroup {
     private boolean editing,animatingIme,seenIme,snapped;
     private int inset;
     boolean editing(){return editing;}
+    // The preview starts at the stage origin. Only use space outside keys and tools.
+    int readingTop(float imageBottom,int height,int gap){
+        int y=(int)Math.ceil(imageBottom)+gap;
+        int bottom=full!=null?screen.getHeight():editing?editor.getTop():deckTop;
+        if(tools.isShown()&&y+height>tools.getTop())y=Math.max(y,tools.getBottom()+gap);
+        return y+height+gap<=bottom?y:-1;
+    }
+    int readingBottom(){
+        return horizontal&&tools.isShown()?tools.getTop():screen.getHeight();
+    }
     void resetTarget(){
         if(editing)finishEditing();
         if(draft!=null)draft.setText("");
@@ -284,9 +321,9 @@ final class RemoteStage extends ViewGroup {
         // Keep a central touch target even with keyboard, attachments and Skydive visible.
         int toolbarWidth=horizontal?width-deckWidth:width;
         int count=0;
-        for(View v:new View[]{ime,watch,expand,attachment,skyButton,speaker})if(v.getVisibility()==VISIBLE)count++;
+        for(View v:new View[]{ime,watch,expand,attachment,speaker,skyButton})if(v.getVisibility()==VISIBLE)count++;
         int item=Math.min(app.dp(44),Math.max(app.dp(30),(toolbarWidth-app.dp(56))/Math.max(1,count)));
-        for(View v:new View[]{ime,watch,expand,attachment,skyButton,speaker}){
+        for(View v:new View[]{ime,watch,expand,attachment,speaker,skyButton}){
             if(v.getLayoutParams().width!=item){v.getLayoutParams().width=item;v.requestLayout();}
         }
         hit.getLayoutParams().width=Math.max(app.dp(44),Math.min(app.dp(72),toolbarWidth-item*count));

@@ -37,3 +37,5 @@ func lidPlan(string, int, int) (int, string) { return -1, "" }
 func lidAC() bool                            { return false }
 
 func (s *peerSession) systemAudio(_ *host, _ *peer.Link) {}
+
+func openSky(bool) (skyOutput, byte) { return nil, 7 }

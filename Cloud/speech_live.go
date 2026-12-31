@@ -89,6 +89,11 @@ func (g *gateway) streamSpeech(w http.ResponseWriter, r *http.Request, mode spee
 		}
 		return
 	}
+	var sample *speechSample
+	if pilot {
+		sample = &speechSample{}
+		defer func() { g.speechStats(now, sample) }()
+	}
 	dial := websocket.Dialer{NetDialContext: dialSpeech, HandshakeTimeout: 5 * time.Second}
 	upstream, _, e := dial.DialContext(r.Context(), "wss://"+ws+".cn-beijing.maas.aliyuncs.com/api-ws/v1/inference", http.Header{"Authorization": {"Bearer " + key}})
 	if e != nil {
@@ -96,10 +101,13 @@ func (g *gateway) streamSpeech(w http.ResponseWriter, r *http.Request, mode spee
 		return
 	}
 	defer upstream.Close()
-	bridgeSpeech(client, upstream, pilot)
+	bridgeSpeechSample(client, upstream, pilot, sample)
 }
 
 func bridgeSpeech(c, u *websocket.Conn, pilot bool) {
+	bridgeSpeechSample(c, u, pilot, nil)
+}
+func bridgeSpeechSample(c, u *websocket.Conn, pilot bool, sample *speechSample) {
 	var id [16]byte
 	if _, e := io.ReadFull(rand.Reader, id[:]); e != nil {
 		return
@@ -160,6 +168,9 @@ func bridgeSpeech(c, u *websocket.Conn, pilot bool) {
 			if u.WriteMessage(kind, b) != nil {
 				break
 			}
+			if sample != nil {
+				sample.bytes.Add(int64(len(b)))
+			}
 		}
 		u.Close()
 	}()
@@ -190,6 +201,9 @@ func bridgeSpeech(c, u *websocket.Conn, pilot bool) {
 			}
 		case "task-finished":
 			done = true
+			if sample != nil {
+				sample.recognized = strings.TrimSpace(last) != ""
+			}
 		default:
 			return
 		}

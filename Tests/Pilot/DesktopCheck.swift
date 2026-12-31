@@ -244,6 +244,12 @@ import AppKit
     var reads = 0
     var moved = false
     var moveOnce = false
+    var changeScene = false
+    var samples = 0
+    func sceneChanged(since frame: PilotFrame) async throws -> Bool {
+      samples += 1
+      return changeScene
+    }
     var discoveries = 0
     func discover() async throws -> [String] {
       discoveries += 1
@@ -314,7 +320,54 @@ import AppKit
       layout.matches(actual, in: display)
     }
   }
+  @MainActor final class DragSurface: DesktopSurface {
+    let name = "隔离画板"
+    let image = DeltaTrial().initial
+    var actions = [DesktopStep]()
+    var navigation = false
+    var reads = 0
+    func read() async throws -> PilotFrame {
+      reads += 1
+      if navigation {
+        return PilotFrame(
+          items: actions.isEmpty
+            ? [.init(id: 7, role: "AXTab", label: "详情")]
+            : [.init(id: 13, role: "text", label: "可用额度二十元")], image: nil)
+      }
+      return PilotFrame(
+        items: [.init(id: reads, role: "text", label: actions.isEmpty ? "卡片" : "已归档")], image: image
+      )
+    }
+    func perform(_ step: DesktopStep, in frame: PilotFrame) async throws {
+      guard actions.isEmpty, step == (navigation ? .click(7) : .drag(100, 400, 700, 400)) else {
+        throw LabError("额外操作")
+      }
+      actions.append(step)
+    }
+  }
   static func verificationChecks(_ base: String) async throws {
+    for mode in ["drag", "observe", "navobserve"] {
+      let ui = DragSurface()
+      ui.navigation = mode == "navobserve"
+      let api = try Service(
+        address: base, model: "fixture-" + mode, key: "mock-credential", wire: .chat, stream: false)
+      var observed = false
+      let answer = try await DesktopLoop.run(
+        goal: ui.navigation ? "进入详情查看可用额度" : mode == "drag" ? "把卡片拖到归档区" : "这页有几张卡片", surface: ui,
+        service: api,
+        workspace: { first in
+          observed = first?.contains("observe") == true
+          return "读屏"
+        }, progress: { _ in })
+      if mode == "drag" {
+        precondition(!observed && ui.actions.count == 1 && ui.reads > 1 && answer.contains("已归档"))
+      } else if ui.navigation {
+        precondition(observed && ui.actions == [.click(7)] && ui.reads > 1 && answer == "读屏")
+      } else {
+        precondition(observed && ui.actions.isEmpty && answer == "读屏")
+      }
+    }
+    print("PASS: isolated drag, observe, and navigate then observe")
     precondition((try? DesktopStep.decode(#"{"action":"expect","value":"未执行"}"#)) == nil)
     for bad in [false, true] {
       let trial = LayoutTrial()
@@ -520,7 +573,7 @@ import AppKit
     }
   }
   static func searchChecks(_ base: String) async throws {
-    func sample(_ caret: Bool, _ lens: Bool = true) -> SearchField.Strip {
+    func sample(_ caret: Bool, _ lens: Bool = true, neighbor: Bool? = nil) -> SearchField.Strip {
       let bitmap = NSBitmapImageRep(
         bitmapDataPlanes: nil, pixelsWide: 340, pixelsHigh: 86, bitsPerSample: 8,
         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
@@ -532,7 +585,12 @@ import AppKit
           let ring = abs(hypot(Double(dx), Double(dy)) - 9) < 1.5
           let handle = dx >= 6 && dx <= 12 && abs(dx - dy) <= 1
           let mark = caret && (57...58).contains(x) && (32..<54).contains(y)
-          let value: UInt8 = mark || lens && (ring || handle) ? 210 : 28
+          let nx = x - 170
+          let circle = abs(hypot(Double(nx), Double(dy)) - 7) < 1.4
+          let stroke = (5...10).contains(nx) && abs(nx-dy) <= 1
+          let mirrored = (-10 ... -5).contains(nx) && abs(nx+dy) <= 1
+          let other = neighbor != nil && (circle || stroke || (neighbor == true && mirrored))
+          let value: UInt8 = mark || other || lens && (ring || handle) ? 210 : 28
           let px = bitmap.bitmapData!.advanced(by: y * 1360 + x * 4)
           px[0] = value
           px[1] = value
@@ -548,6 +606,9 @@ import AppKit
     precondition(abs(location.x - 61) <= 3 && abs(location.y - 42) <= 2)
     precondition(sample(false, false).toolbarInput() == nil)
     precondition(sample(true).toolbarInput() == location)
+    precondition(sample(false, true, neighbor:true).toolbarInput() == location)
+    precondition(sample(false, false, neighbor:true).toolbarInput() == nil)
+    precondition(sample(false, true, neighbor:false).toolbarInput() == nil)
     let ctx = CGContext(
       data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 1600,
       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
@@ -600,13 +661,54 @@ import AppKit
     precondition(!DesktopLoop.multipleGoals("输入「然后打开文件」"))
     for wire in [Wire.chat, .responses] {
       let test = Trail()
-      let model = try Service(address: base, model: "fixture-loop-compound", key: "mock-credential",
+      let model = try Service(
+        address: base, model: "fixture-loop-compound", key: "mock-credential",
         wire: wire, stream: wire == .chat)
-      let result = try await DesktopLoop.run(goal: "打开入口，然后进入合集，查看详情",
+      let result = try await DesktopLoop.run(
+        goal: "打开入口，然后进入合集，查看详情",
         surface: test, service: model, progress: { _ in })
       precondition(test.actions == 3 && result.contains("详情已载入"))
     }
-    print("PASS: passive layers, blocking window, compound route ignores premature completion on both transports")
+    print(
+      "PASS: passive layers, blocking window, compound route ignores premature completion on both transports"
+    )
+    let speculative = SpeechPreview<String>()
+    var warmups = 0
+    speculative.update("旧目标") { value in warmups += 1; return value }
+    speculative.update("新目标") { value in warmups += 1; return value }
+    try await Task.sleep(for:.milliseconds(210))
+    precondition(warmups == 1 && speculative.consume("新目标") == "新目标")
+    precondition(speculative.consume("新目标") == nil)
+    for i in 0..<3 {
+      speculative.update("新目标") { value in
+        try? await Task.sleep(for:.milliseconds(60))
+        return value
+      }
+      try await Task.sleep(for:.milliseconds(130))
+      if i == 0 { speculative.cancel() }
+      try await Task.sleep(for:.milliseconds(110))
+      precondition(speculative.consume(i == 1 ? "不同目标" : "新目标",
+        now: .now.advanced(by:.seconds(i == 2 ? 3 : 0))) == nil)
+    }
+    var trace = NavigationTrace()
+    for index in 0...4 {
+      let frame = PilotFrame(items:[.init(id:index+1, role:"AXButton", label:index % 2 == 0 ? "A" : "B")],image:nil)
+      let allowed = try trace.admit(.click(index+1),on:frame)
+      precondition(allowed == (index < 4))
+    }
+    let loading = Trail()
+    loading.changeScene = true
+    var plansDuringLoad = 0
+    let loaded = try await DesktopLoop.run(goal: "浏览合集详情", surface: loading,
+      service: try service("loading"), onPlan: { plansDuringLoad += 1 }, progress: { _ in })
+    precondition(loading.samples == 2 && loading.actions == 3 && plansDuringLoad == 2
+      && loaded.contains("详情已载入"))
+    print("PASS: sustained scene change cancels stale plan before first click")
+    let resumed = Trail()
+    let answer = try await DesktopLoop.run(goal:"浏览合集详情",surface:resumed,
+      service:try service("resume-nav"),progress:{ _ in })
+    precondition(resumed.actions == 3 && answer.contains("详情已载入"))
+    print("PASS: speculative cancellation, correction, expiry, cycle guard and stream recovery")
     let waiting = Trail()
     let job = Task {
       try await DesktopLoop.run(
@@ -679,10 +781,11 @@ import AppKit
     } catch is Reobserve {}
     try initial.guardPlayback(.click(song.id), goal: "打开夜航的详情")
     precondition(!PlaybackGlyph.requested("不要播放"))
-    for isMedia in [true, false] {
+    for mode in ["player", "player-wrong-id", "player-wrong-point", "select"] {
+      let isMedia = mode != "select"
       let trial = PilotModelProbe.TargetTrial(media: isMedia)
       let service = try Service(
-        address: base, model: isMedia ? "fixture-loop-player" : "fixture-loop-select",
+        address: base, model: "fixture-loop-" + mode,
         key: "mock-credential", wire: .chat)
       var plans = 0
       let answer = try await DesktopLoop.run(
@@ -784,12 +887,15 @@ import AppKit
     let outcome = try await DirectNavigation.navigate(steps, on: chain) { _ in performed += 1 }
     precondition(outcome.completed != nil && performed == 2)
     precondition(chain.touched == ["添加", "HTTP 接口"] && chain.sends == 0)
-    print("PASS: two local spoken clauses on native buttons, dynamic IDs, no model, elapsed=\(startedLocal.duration(to: .now))")
+    print(
+      "PASS: two local spoken clauses on native buttons, dynamic IDs, no model, elapsed=\(startedLocal.duration(to: .now))"
+    )
     let partial = TestEditor(base: base)
     defer { partial.host.orderOut(nil) }
     let suffix = DirectNavigation.sequence("先点添加再点新栏目")!
     let handoff = try await DirectNavigation.navigate(suffix, on: partial) { _ in }
-    precondition(handoff.completed == nil && handoff.remaining == "点新栏目" && partial.touched == ["添加"])
+    precondition(
+      handoff.completed == nil && handoff.remaining == "点新栏目" && partial.touched == ["添加"])
     print("PASS: ambiguous suffix handed off without replaying the first step")
     let miss = try await DirectNavigation("点击未找到")?.perform(on: local)
     precondition(miss == nil && local.touched.isEmpty)
@@ -996,7 +1102,8 @@ import AppKit
       }
       do {
         let value = try await pending.value
-        precondition(mode == "stop-tail" && value == "next" && started.duration(to: .now) < .seconds(2))
+        precondition(
+          mode == "stop-tail" && value == "next" && started.duration(to: .now) < .seconds(2))
         print("PASS: explicit stop with delayed proxy tail, elapsed=\(started.duration(to: .now))")
       } catch is CancellationError {
         precondition(mode == "cancel-pending" && started.duration(to: .now) < .seconds(2))
@@ -1005,7 +1112,9 @@ import AppKit
           let wait = started.duration(to: .now)
           precondition(error.message.contains("响应太慢") && wait >= .seconds(9) && wait < .seconds(12))
           print("PASS: bounded \(mode) without acting on partial JSON, elapsed=\(wait)")
-        } else { precondition(mode == "truncated" && error.message.contains("未完成")) }
+        } else {
+          precondition(mode == "truncated" && error.message.contains("未完成"))
+        }
       }
     }
     print(
@@ -1050,5 +1159,130 @@ import AppKit
     print(
       "PASS: invalid step, fabricated success, cancelled task, interrupted send, duplicate send, multi-display layout"
     )
+  }
+}
+
+@MainActor private final class ChangingPad: DesktopSurface {
+  let name = "Pad"
+  var entered = ""
+  var reads = 0
+  var interrupt = false
+  var delayPanel = false
+  var window: WindowRef {
+    WindowRef(id: interrupt && entered.count >= 3 ? 12 : 11, pid: 8, box: .zero, name: name, bundle:"test.pad")
+  }
+  func read() async throws -> PilotFrame {
+    reads += 1
+    var keys = "0123456789×".enumerated().map {
+      PilotFrame.Item(id: reads*100 + $0.offset, role: "AXButton", label: String($0.element))
+    }
+    keys.append(.init(id: 1, role: "text", label: entered.isEmpty ? "准备" : "已录入" + entered))
+    return PilotFrame(items: keys, image: nil, window: window)
+  }
+  func perform(_ step: DesktopStep, in frame: PilotFrame) async throws {
+    guard case .click(let id) = step, id / 100 == reads, frame.window == window else {
+      throw LabError("旧编号或窗口被复用")
+    }
+    entered += try frame.item(id).label
+  }
+  func checkWhilePlanning() throws {
+    if delayPanel {
+      delayPanel = false
+      throw Reobserve(reason: "新对话框")
+    }
+  }
+}
+
+extension DesktopCheck {
+  @MainActor static func adaptiveTools(_ base: String) async throws {
+    let shape = #"{"x":50,"y":50,"size":30,"paths":[{"color":"红","rect":[0,0,99,99]}]}"#
+    var mark = try SketchOrder.decode(shape)
+    mark.request = "帮我在屏幕上画一个爱心。"
+    for phrase in ["这是爱心吗？你好好给我画一个爱心。","呃帮我画一个五星红旗。","帮我在屏幕上直接画一个五星红旗。"] {
+      guard SketchOrder.wantsPaths(phrase) else { throw LabError(phrase) }
+    }
+    for phrase in ["帮我去掉这个爱心。","不，就是你在主屏幕上画的这个爱心，帮我去掉它。"] {
+      guard SketchOrder.removal(phrase,from:[mark]) == .one(mark.id) else { throw LabError(phrase) }
+    }
+    guard case .clear = SketchOrder.parse("去掉你这个涂鸦。",visible:true) else { throw LabError("overlay") }
+    for phrase in ["画画","我想画一个松鼠","请在主屏幕上画一艘船","帮我手绘一只小鹿","再画一个"] {
+      guard SketchOrder.wantsPaths(phrase) else { throw LabError(phrase) }
+    }
+    for phrase in ["清理","清理一下","清理掉刚才画的画","把所有画作清理掉","把你画的全部清理干净"] {
+      guard case .clear = SketchOrder.parse(phrase,visible:true) else { throw LabError(phrase) }
+    }
+    for phrase in ["清理文件","清理桌面","不要清理","清理缓存"] {
+      precondition(SketchOrder.parse(phrase,visible:true) == nil)
+    }
+    let longText = String(repeating:"绘图🪁done",count:420)
+    var reader = PilotReplyPages.Reader()
+    var decoded:String?
+    for _ in 0..<20 {
+      let packet = PilotReplyPages.encode(longText,kind:36,page:reader.next)
+      precondition(packet.count + 16 <= 700)
+      if let pair = reader.read(packet) { decoded = pair.1; break }
+      precondition(reader.read(packet) == nil)
+    }
+    precondition(decoded == longText)
+    let legacy = PilotReplyPages.encode(longText,kind:36,page:nil)
+    precondition(legacy.count <= 684 && String(data:legacy.dropFirst(),encoding:.utf8) != nil)
+    let intent = PilotItemIntent("工程图","预览",goal:"查找工程图并预览")!
+    let label = PilotFrame.Item(id:5,role:"AXRow",label:"工程图",center:[450,300],row:1)
+    let button = PilotFrame.Item(id:8,role:"AXButton",label:"预览",center:[780,300],row:1)
+    precondition(intent.button(in:PilotFrame(items:[label,button],image:nil))?.id == 8)
+    precondition(intent.button(in:PilotFrame(items:[label,label,button],image:nil)) == nil)
+    precondition(PilotItemIntent("工程图","发送",goal:"查找工程图并发送") == nil)
+    precondition(SketchOrder.removal("把你刚才画的这个爱心给我去掉。",from:[mark]) == .one(mark.id))
+    precondition(SketchOrder.removal("呃把页面中间的这个涂鸦给去掉。",from:[mark]) == .one(mark.id))
+    for text in ["你就把所有涂鸦都给我去掉。","都删掉","把这些画全都擦掉","全部删除"] {
+      guard case .clear = SketchOrder.parse(text,visible:true) else { throw LabError(text) }
+    }
+    for text in ["不要把所有涂鸦清除","把文件都删掉","把第一幅画删掉","输入删除涂鸦"] {
+      precondition(SketchOrder.parse(text, visible:true) == nil)
+    }
+    precondition(SystemOrder.parse("你能帮我把电脑静音了吗。") == SystemOrder(.sound,.mute(true)))
+    precondition(SystemOrder.parse("电脑静音了吗") == SystemOrder(.sound,.read))
+    precondition(Spoken.reportsPriorAttempt("刚才我让你输入，你一直在反复按同一个键"))
+    precondition(!Spoken.reportsPriorAttempt("刚才我让你输入失败了，现在帮我重新输入"))
+    precondition(!Spoken.reportsPriorAttempt("输入「刚才我让你输入失败了」"))
+    precondition(PilotCapture.parse("请帮我截个图")?.window == false)
+    precondition(PilotCapture.parse("把当前窗口截图复制到剪贴板")?.clipboard == true)
+    precondition(PilotCapture.parse("不要截图") == nil && PilotCapture.parse("输入截图") == nil)
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories:true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let png = try SketchOrder.preview(mark)
+    let file = try PilotCapture.write(png,to:folder)
+    let data = try Data(contentsOf:file)
+    precondition(data == png)
+    let parent = ChangingPad().window
+    var child = WindowRef(id:12,pid:8,box:.zero,name:"Panel",bundle:"test.pad")
+    precondition(parent.follows(child, existing:[11],elapsed:.seconds(4),uninterrupted:true,parent:nil,childGone:false))
+    precondition(!parent.follows(child,existing:[11],elapsed:.seconds(9),uninterrupted:true,parent:nil,childGone:false))
+    precondition(!parent.follows(child, existing:[11,12],elapsed:.seconds(1),uninterrupted:true,parent:nil,childGone:false))
+    precondition(!parent.follows(child, existing:[11],elapsed:.seconds(1),uninterrupted:false,parent:nil,childGone:false))
+    precondition(child.follows(parent,existing:[11,12],elapsed:.seconds(1),uninterrupted:true,parent:parent,childGone:true))
+    precondition(!child.follows(parent,existing:[11,12],elapsed:.seconds(1),uninterrupted:true,parent:parent,childGone:false))
+    child = WindowRef(id:12,pid:9,box:.zero,name:"Other",bundle:"test.pad")
+    precondition(!parent.follows(child,existing:[11],elapsed:.seconds(1),uninterrupted:true,parent:nil,childGone:false))
+    let service = try Service(address:base, model:"fixture-loop-keypad",key:"mock-credential",wire:.chat)
+    for interrupt in [true,false] {
+      let surface = ChangingPad()
+      surface.interrupt = interrupt
+      surface.delayPanel = !interrupt
+      let first = try await surface.read()
+      precondition(PilotKeypad(first,goal:"输入验证码7788") == nil)
+      precondition(PilotKeypad.permitsRepeat(.click(107),previous:.click(107),frame:first,old:first,goal:"输入7788",prefix:"7"))
+      precondition(!PilotKeypad.permitsRepeat(.click(107),previous:.click(107),frame:first,old:first,goal:"输入7788",prefix:"77"))
+      var calls = 0
+      do {
+        let result = try await DesktopLoop.run(goal:"按下 377×2211",surface:surface,service:service,
+          onPlan:{ calls += 1 },progress:{_ in})
+        precondition(!interrupt && surface.entered == "377×2211" && calls == 3 && result.contains("已录入"))
+      } catch let error as LabError {
+        if !interrupt || surface.entered != "377" || !error.message.contains("按键布局") { throw error }
+      }
+    }
+    print("PASS: local capture, overlays, modal ownership, stale plans, literal input and interrupted keypad")
   }
 }

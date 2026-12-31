@@ -9,7 +9,10 @@ final class FloatingPlacement {
         return limit((position-margin)/Math.max(1,length-item-2*margin),1);
     }
     static FloatingPlacement dock(float x,float y,int w,int h,int dw,int dh,int m){
-        return new FloatingPlacement(m+limit(x,1)*Math.max(0,w-dw-2*m),m+limit(y,1)*Math.max(0,h-dh-2*m),1);
+        return dock(x,y,w,h,dw,dh,m,0);
+    }
+    static FloatingPlacement dock(float x,float y,int w,int h,int dw,int dh,int m,int side){
+        return new FloatingPlacement(m+side+limit(x,1)*Math.max(0,w-dw-2*(m+side)),m+limit(y,1)*Math.max(0,h-dh-2*m),1);
     }
     FloatingPlacement panel(int w,int h,int dw,int dh,int pw,int ph,int m){
         float above=y-2*m,below=h-y-dh-2*m,left=x-2*m,right=w-x-dw-2*m;

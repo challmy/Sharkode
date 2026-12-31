@@ -49,3 +49,29 @@ func TestPullExitsOnExpiredCredential(t *testing.T) {
 		t.Fatal(expired)
 	}
 }
+
+func TestBrokenPullReconnectsBeforeOldBackoff(t *testing.T) {
+	hits := make(chan time.Time, 3)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/devices/test/pull" {
+			t.Error("unexpected replay", r.URL.Path)
+		}
+		hits <- time.Now()
+		if len(hits) == 1 {
+			panic(http.ErrAbortHandler)
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	expired := false
+	profile{Device: "test", Server: srv.URL}.work(ctx, nil, nil, func(bool) {}, func() { expired = true })
+	if !expired || len(hits) != 2 {
+		t.Fatal("expected one retry and credential stop", len(hits))
+	}
+	start := <-hits
+	if elapsed := (<-hits).Sub(start); elapsed < 200*time.Millisecond || elapsed >= 2*time.Second {
+		t.Fatal(elapsed)
+	}
+}

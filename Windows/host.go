@@ -37,9 +37,11 @@ type desktop interface {
 	control(map[string]json.RawMessage, screenContext) error
 }
 type host struct {
+	canvas      canvasClient
 	signalMu    sync.Mutex
 	signals     map[string]float64
 	privacy     privacySession
+	sky         skyGate
 	pathMu      sync.Mutex
 	videoPath   string
 	videoSeen   time.Time
@@ -50,6 +52,7 @@ type host struct {
 	instance, name       string
 	desktop              desktop
 	frames               map[string]screenContext
+	lastPointerInput     string
 	receipts             map[string]object
 	order                []string
 	focusID, focusWindow string
@@ -57,16 +60,18 @@ type host struct {
 
 func newHost(d desktop) *host {
 	name, _ := os.Hostname()
-	return &host{privacy: privacySession{exitKey: readPrivacyExitKey()}, instance: uuid(), name: name, desktop: d, frames: map[string]screenContext{}, receipts: map[string]object{}}
+	return &host{sky: skyGate{open: openSky}, privacy: privacySession{exitKey: readPrivacyExitKey()}, instance: uuid(), name: name, desktop: d, frames: map[string]screenContext{}, receipts: map[string]object{}}
 }
 func reject(s string) object { return object{"rejected": object{"_0": s}} }
 func (h *host) state(frame object) object {
-	s := object{"supportsAttachments": true, "hostPlatform": "windows", "supportsWindowsKeys": true, "instance": h.instance, "computer": h.name, "inputEnabled": true, "supportsPeer": true, "trickleV1": true, "supportsPointerPad": true, "supportsManualInput": true, "supportsLiveDrag": true, "supportsRelativePad": true, "relayRelativePad": true, "supportsFluidScroll": true}
+	s := object{"supportsAttachments": true, "hostPlatform": "windows", "supportsWindowsKeys": true, "instance": h.instance, "computer": h.name, "inputEnabled": true, "supportsPeer": true, "trickleV1": true, "supportsPointerPad": true, "supportsManualInput": true, "supportsRightDrag": true, "supportsLiveDrag": true, "supportsRelativePad": true, "relayRelativePad": true, "supportsFluidScroll": true}
 	if n, e := strconv.Atoi(releaseBuild); e == nil {
 		s["desktopBuild"] = n
 	}
 	if d, ok := h.desktop.(videoDesktop); ok && d.videoReady() {
 		s["mediaPush"] = true
+		s["remoteMicrophone"] = true
+		s["remotePilot"] = true
 		s["switchesVideoWindow"] = true
 		s["supportsVideo"] = true
 		s["supportsLivePreview"] = true
@@ -85,9 +90,12 @@ func (h *host) setAllowed(allowed bool) {
 	if allowed {
 		h.privacy.allowed = sharingPreference("privacy-allowed")
 	}
+	h.sky.set(false)
+	h.sky.pilot.disable()
 	h.paused = !allowed
 	h.instance = uuid()
 	h.frames = map[string]screenContext{}
+	h.lastPointerInput = ""
 	h.receipts = map[string]object{}
 	h.order = nil
 	h.focusID, h.focusWindow = "", ""
@@ -107,7 +115,7 @@ func (h *host) process(req map[string]json.RawMessage) object {
 	case req["attachment"] != nil:
 		return h.attachment(req["attachment"], nil)
 	case req["status"] != nil:
-		return h.state(nil)
+		return h.privacyState()
 	case req["windows"] != nil:
 		state := h.privacyState()
 		info := state["state"].(object)["_0"].(object)
@@ -210,6 +218,9 @@ func (h *host) process(req map[string]json.RawMessage) object {
 		if err := h.desktop.control(a.Gesture, ctx); err != nil {
 			r = reject(err.Error())
 		} else {
+			if a.Gesture["pointerMove"] != nil || relative.Kind == "dragMoveTo" {
+				h.lastPointerInput = a.ID
+			}
 			if primaryClick {
 				h.focusID, h.focusWindow = a.ID, ctx.pinned
 			}

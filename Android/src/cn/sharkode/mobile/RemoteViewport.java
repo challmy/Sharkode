@@ -9,7 +9,8 @@ import android.widget.ImageView;
 /** Stable video surface. The frame, touch mapping and edge wash share this rectangle. */
 final class RemoteViewport extends FrameLayout {
     private final Main app;
-    private static final java.util.concurrent.Executor edgeSampler=java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final ScreenTouch touch;
+    static final java.util.concurrent.Executor edgeSampler=java.util.concurrent.Executors.newSingleThreadExecutor();
     final RectF image=new RectF();
     private final Matrix matrix=new Matrix();
     private final Paint light=new Paint(Paint.FILTER_BITMAP_FLAG);
@@ -35,13 +36,27 @@ final class RemoteViewport extends FrameLayout {
         for(View v:new View[]{video,still}){
             v.setPivotX(0);v.setPivotY(0);addView(v);
         }
-        setOnTouchListener(new ScreenTouch(app));
+        touch=new ScreenTouch(app);
+        setOnTouchListener(touch);
+    }
+    boolean reading(){return touch.reading();}
+    @Override public void onWindowFocusChanged(boolean focused){
+        if(!focused)touch.cancel();
+        super.onWindowFocusChanged(focused);
+    }
+    @Override protected void onDetachedFromWindow(){
+        touch.cancel();super.onDetachedFromWindow();
+    }
+    @Override protected void onSizeChanged(int w,int h,int oldW,int oldH){
+        touch.cancel();super.onSizeChanged(w,h,oldW,oldH);
     }
     void reset(){
+        touch.cancel();
         revision++;sample=null;sampled=0;zoom=1;cx=cy=.5f;manual=false;
         light.setShader(null);requestLayout();invalidate();
     }
     void resizing(boolean enabled){manual=enabled;}
+    boolean zoomed(){return zoom>1.015f;}
     void panZoom(float fromX,float fromY,float x,float y,float ratio){
         if(image.isEmpty())return;
         float current=zoom;
@@ -69,11 +84,13 @@ final class RemoteViewport extends FrameLayout {
     void fit(){
         int w=getWidth(),h=getHeight();
         if(w<=0||h<=0||app.w<=0||app.h<=0||video.getWidth()==0)return;
-        float scale=(manual?h/(float)app.h:Math.min(w/(float)app.w,h/(float)app.h))*zoom;
+        int reserved=full?app.fullscreen.sideRail(w,h):0;
+        float scale=(manual?h/(float)app.h:Math.min((w-2*reserved)/(float)app.w,h/(float)app.h))*zoom;
         float iw=app.w*scale,ih=app.h*scale;
         float x=position(iw,w,cx),y=position(ih,h,cy);
         cx=(w*.5f-x)/iw;cy=(h*.5f-y)/ih;
         image.set(x,y,x+iw,y+ih);
+        if(full)app.fullscreen.fitPointer();
         for(View v:new View[]{video,still}){
             v.setScaleX(iw/v.getWidth());v.setScaleY(ih/v.getHeight());
             v.setTranslationX(x);v.setTranslationY(y);
@@ -96,6 +113,7 @@ final class RemoteViewport extends FrameLayout {
         invalidate();
     }
     void refresh(){
+        if(full)app.fullscreen.refreshLens();else touch.frameAvailable();
         if(full||image.isEmpty()||Math.max(image.left,image.top)<=1||copying||!isAttachedToWindow())return;
         long now=android.os.SystemClock.uptimeMillis();
         if(sample!=null&&now-sampled<220)return;
@@ -137,6 +155,73 @@ final class RemoteViewport extends FrameLayout {
         sample=Bitmap.createBitmap(pixels,w,h,Bitmap.Config.ARGB_8888);
         light.setShader(new BitmapShader(sample,Shader.TileMode.CLAMP,Shader.TileMode.CLAMP));
         invalidate();
+    }
+    private final LocalPointer pointer=new LocalPointer();
+    private final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path glyph=new Path();
+    private String lastGlyph="";
+    void receivePointer(org.json.JSONObject sample,boolean first){
+        boolean visible=pointer.visible;
+        double x=pointer.x,y=pointer.y;
+        String shape=pointer.shape;
+        if(first||sample==null)pointer.clear();
+        if(sample!=null)pointer.receive(sample.optDouble("x"),sample.optDouble("y"),
+            sample.optString("shape","arrow"),sample.optString("applied"),android.os.SystemClock.uptimeMillis());
+        if(visible!=pointer.visible||x!=pointer.x||y!=pointer.y||!shape.equals(pointer.shape))invalidate();
+    }
+    void pointAt(double u,double v){
+        pointer.pointAt(u,v,android.os.SystemClock.uptimeMillis());
+        invalidate();
+    }
+    PointerQueue.Entry project(Object[] args){
+        PointerQueue.Entry e=pointer.project(args,android.os.SystemClock.uptimeMillis());
+        if(pointer.visible)invalidate();
+        return e;
+    }
+    private void arrow(){
+        glyph.moveTo(-10,0);glyph.lineTo(10,0);
+        for(int i:new int[]{-1,1}){
+            glyph.moveTo(i*6,-4);glyph.lineTo(i*10,0);glyph.lineTo(i*6,4);
+        }
+    }
+    private void glyph(String shape){
+        if(shape.equals(lastGlyph))return;
+        lastGlyph=shape;glyph.reset();
+        switch(shape){
+            case "text":
+                glyph.moveTo(0,-9);glyph.lineTo(0,9);
+                for(int i:new int[]{-9,9}){glyph.moveTo(-4,i);glyph.lineTo(4,i);}
+                break;
+            case "cross":case "grab":
+                glyph.moveTo(0,-9);glyph.lineTo(0,9);glyph.moveTo(-9,0);glyph.lineTo(9,0);break;
+            case "wait":glyph.addCircle(0,0,7,Path.Direction.CW);break;
+            case "horizontal":case "vertical":case "nwse":case "nesw":arrow();break;
+            case "hand":
+                glyph.moveTo(-2,12);glyph.lineTo(-2,2);glyph.quadTo(0,-2,2,2);
+                glyph.lineTo(2,8);glyph.lineTo(9,10);glyph.lineTo(8,20);
+                glyph.lineTo(-2,20);glyph.lineTo(-7,12);glyph.lineTo(-2,14);glyph.close();break;
+            default:
+                glyph.moveTo(0,0);glyph.lineTo(0,18);glyph.lineTo(5,13);
+                glyph.lineTo(9,21);glyph.lineTo(12,19);glyph.lineTo(8,12);glyph.lineTo(15,12);glyph.close();
+        }
+    }
+    @Override protected void dispatchDraw(Canvas c){
+        super.dispatchDraw(c);
+        if(!pointer.visible||image.isEmpty()||"hidden".equals(pointer.shape))return;
+        c.save();c.clipRect(image);
+        c.translate(image.left+(float)pointer.x*image.width(),image.top+(float)pointer.y*image.height());
+        float scale=getResources().getDisplayMetrics().density;
+        c.scale(scale,scale);
+        String shape=pointer.shape;
+        glyph(shape);
+        if("vertical".equals(shape))c.rotate(90);
+        if("nwse".equals(shape))c.rotate(45);
+        if("nesw".equals(shape))c.rotate(-45);
+        ink.setStrokeJoin(Paint.Join.ROUND);
+        ink.setStyle("arrow".equals(shape)||"hand".equals(shape)?Paint.Style.FILL_AND_STROKE:Paint.Style.STROKE);
+        ink.setColor(Color.WHITE);ink.setStrokeWidth(3.5f);c.drawPath(glyph,ink);
+        ink.setColor(Color.BLACK);ink.setStrokeWidth(1.5f);c.drawPath(glyph,ink);
+        c.restore();
     }
     @Override protected void onDraw(Canvas c){
         super.onDraw(c);

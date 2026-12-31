@@ -41,7 +41,7 @@ func videoHelper() string            { return localEncoder.ready(time.Now(), ver
 func (*winDesktop) videoReady() bool { return videoHelper() != "" }
 func (d *winDesktop) runVideo(parent context.Context, target string, emit func(screenContext, []byte, [][]byte) error) error {
 	wakeDisplayForView()
-	return followPrimary(parent, target, func() error {
+	return followCapture(parent, target, func() error {
 		return d.captureVideo(parent, target, emit, false, parent.Value(relayCaptureKey{}) == true)
 	})
 }
@@ -140,7 +140,11 @@ func (d *winDesktop) captureVideo(parent context.Context, target string, emit fu
 	if watchBlack {
 		format += windowBlackFilter
 	}
-	filter := fmt.Sprintf("gfxcapture=%s:display_border=1:capture_cursor=1:max_framerate=%d:width=%d:height=%d:resize_mode=scale_aspect,hwdownload,format=bgra,%s", selector, fps, w, h, format)
+	drawMouse := "1"
+	if parent.Value(localPointerKey{}) == true {
+		drawMouse = "0"
+	}
+	filter := fmt.Sprintf("gfxcapture=%s:display_border=1:capture_cursor=%s:max_framerate=%d:width=%d:height=%d:resize_mode=scale_aspect,hwdownload,format=bgra,%s", selector, drawMouse, fps, w, h, format)
 	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error"}
 	var black windowBlack
 	if watchBlack {
@@ -153,10 +157,11 @@ func (d *winDesktop) captureVideo(parent context.Context, target string, emit fu
 		if !valid {
 			return invalidVideo
 		}
+		args = append(args, "-draw_mouse", drawMouse)
 		args = append(args, input...)
 		args = append(args, "-vf", fmt.Sprintf("scale=%d:%d,%s", w, h, format))
 	} else if compat {
-		args = append(args, "-f", "gdigrab", "-framerate", "30", "-i", fmt.Sprintf("hwnd=%d", hwnd), "-vf", fmt.Sprintf("scale=%d:%d,%s", w, h, format))
+		args = append(args, "-f", "gdigrab", "-draw_mouse", drawMouse, "-framerate", "30", "-i", fmt.Sprintf("hwnd=%d", hwnd), "-vf", fmt.Sprintf("scale=%d:%d,%s", w, h, format))
 	} else {
 		args = append(args, "-filter_complex", filter)
 	}
@@ -179,7 +184,7 @@ func (d *winDesktop) captureVideo(parent context.Context, target string, emit fu
 		}
 		return e
 	}
-	var changed, switchWindow, printWindow atomic.Bool
+	var changed, resized, switchWindow, printWindow atomic.Bool
 	var startup captureStart
 	timer := time.AfterFunc(lastCapture.budget(target, compat, time.Now()), func() {
 		if startup.expire() {
@@ -195,10 +200,14 @@ func (d *winDesktop) captureVideo(parent context.Context, target string, emit fu
 			case <-ctx.Done():
 				return
 			case now := <-ticker.C:
-				if _, e := geometryNow(); e != nil {
+				if current, e := geometryNow(); e != nil {
 					if errors.Is(e, errDisplayTransition) {
 						changed.Store(true)
 					}
+					cancel()
+					return
+				} else if hwnd != 0 && (current.width != initial.width || current.height != initial.height) {
+					resized.Store(true)
 					cancel()
 					return
 				}
@@ -238,7 +247,7 @@ func (d *winDesktop) captureVideo(parent context.Context, target string, emit fu
 			return e
 		}
 		if sc.width != initial.width || sc.height != initial.height {
-			return errors.New("窗口发生变化，请等待下一帧。")
+			return errWindowResize
 		}
 		if !startup.accept() {
 			return context.Canceled
@@ -252,6 +261,9 @@ func (d *winDesktop) captureVideo(parent context.Context, target string, emit fu
 	})
 	cancel()
 	_ = cmd.Wait()
+	if resized.Load() || errors.Is(e, errWindowResize) {
+		return errWindowResize
+	}
 	if switchWindow.Load() && parent.Err() == nil && windowAllowsProbe(hwnd) {
 		if sc, err := geometryNow(); err == nil && sc.width == initial.width && sc.height == initial.height {
 			if printWindow.Load() {
@@ -359,10 +371,15 @@ func (d *winDesktop) streamPrinted(parent context.Context, helper string, initia
 	if err = cmd.Start(); err != nil {
 		return err
 	}
+	var resized atomic.Bool
 	valid := func() (screenContext, error) {
 		sc, err := windowGeometry(initial.window, initial.pinned)
-		if err != nil || sc.width != initial.width || sc.height != initial.height || !windowAllowsProbe(initial.window) || captureDesktopAccess() != nil {
+		if err != nil || !windowAllowsProbe(initial.window) || captureDesktopAccess() != nil {
 			return sc, invalidVideo
+		}
+		if sc.width != initial.width || sc.height != initial.height {
+			resized.Store(true)
+			return sc, errWindowResize
 		}
 		return sc, ctx.Err()
 	}
@@ -375,7 +392,7 @@ func (d *winDesktop) streamPrinted(parent context.Context, helper string, initia
 			if err != nil {
 				return
 			}
-			data, _, _, err := d.captureBounded(sc, w, h, true)
+			data, _, _, err := d.captureBounded(sc, w, h, parent.Value(localPointerKey{}) != true)
 			if err != nil || ctx.Err() != nil || len(data) != 4*w*h {
 				return
 			}
@@ -408,5 +425,8 @@ func (d *winDesktop) streamPrinted(parent context.Context, helper string, initia
 	})
 	cancel()
 	_ = cmd.Wait()
+	if resized.Load() {
+		return errWindowResize
+	}
 	return err
 }

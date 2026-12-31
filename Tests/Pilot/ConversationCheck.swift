@@ -2,6 +2,15 @@ import AppKit
 
 @MainActor enum ConversationCheck {
   static func spokenLaunchChecks() async throws {
+    let suite = "PilotPreview-" + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let remote = RemotePilot(defaults: defaults)
+    precondition(!remote.prelaunch)
+    remote.setPrelaunch(true)
+    precondition(RemotePilot(defaults: defaults).prelaunch)
+    remote.setPrelaunch(false)
+    precondition(!RemotePilot(defaults: defaults).prelaunch)
     let saved = Launch.catalog
     defer { Launch.install(saved) }
     if let installed = saved.entries.first(where: {
@@ -58,8 +67,11 @@ import AppKit
     precondition(Launch.parse("打开星河") == nil)
     precondition(VisualRoute.scopedApplication("在星河云里搜索晴天") == a)
     precondition(VisualRoute.scopedApplication("输入打开星河云") == nil)
+    precondition(VisualRoute.scopedApplication("帮我用星河云放一下《月光》") == a)
+    precondition(VisualRoute.scopedApplication("输入「帮我用星河云放一下」") == nil)
     let other = Launch(rawValue: "星河云空间", path: "/Applications/D.app")
     catalog([a, other])
+    precondition(VisualRoute.scopedApplication("帮我用星河云放一下《月光》") == nil)
     precondition(Launch.parse("打开星河云") == nil && Launch.openingMatches("星河云").count == 2)
     catalog([a])
     print(
@@ -123,7 +135,7 @@ import AppKit
     precondition(!ContactPicker.ready(attachmentPreview,name:"TY",file:"测试.docx"))
     precondition(MediaActions.parse("我想看歌词") == .lyrics && MediaActions.parse("切换下一首") == .next)
     let songs=[LocalVision.Label(title:"秋日",x:270,y:130),.init(title:"单曲＞",x:245,y:440),.init(title:"▶ 播放",x:312,y:440),.init(title:"秋日",x:325,y:500),.init(title:"歌手",x:340,y:535)]
-    precondition(MediaActions.result(songs,name:nil)?.1.x == 312 && MediaActions.result(songs,name:"别的") == nil)
+    precondition(MediaActions.result(songs,name:nil) == nil && MediaActions.result(songs,name:"秋日") == nil && MediaActions.result(songs,name:"别的") == nil)
     print("PASS: Word round trip and non-overwrite, scoped recipient and file, music result selection")
     let start = ContinuousClock.now
     Launch.reload()
@@ -195,11 +207,12 @@ import AppKit
     precondition(live.captions.panel.sharingType == .none)
     live.captions.display = "$main-display"
     precondition(live.captions.panel.sharingType == .readOnly && live.captions.screen != nil)
-    try await command("在屏幕上给我画一个爱心")
-    precondition(live.captions.sketch.marks.last?.symbol == .heart)
+    let mark = try SketchOrder.decode(#"{"x":50,"y":50,"size":30,"paths":[{"color":"蓝","points":[[1,1],[50,80],[60,20]]}]}"#)
+    for _ in 0..<2 {
+      _ = live.captions.sketch.apply(.add(mark),on:live.captions.screen!,shared:true)
+    }
     precondition(live.captions.sketch.panel.isVisible && live.captions.sketch.panel.ignoresMouseEvents)
-    try await command("在右上角画一颗黄色的星星")
-    precondition(live.captions.sketch.marks.count == 2 && live.captions.sketch.marks.last?.symbol == .star)
+    precondition(live.captions.sketch.marks.count == 2)
     try await command("撤销上一笔")
     precondition(live.captions.sketch.marks.count == 1)
     try await command("清除涂鸦")

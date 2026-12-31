@@ -60,8 +60,10 @@ final class DirectPreview {
         volatile peer.Link viewer;
         private boolean handedOff;
         private final String scope;
-        Pending(Context context,String preference){
-            scope=cellularInterface(context,preference);
+        private final DirectAddressSettings.Target target;
+        Pending(Context context,String preference,HostClient host){
+            target=host.directTarget;
+            scope=target==null?cellularInterface(context,preference):"";
         }
         private CompletableFuture<peer.Link> preparation;
         synchronized void discardPreparation(){
@@ -93,9 +95,29 @@ final class DirectPreview {
             viewer=peer;
             try{
                 check();
+                if(target!=null)peer.setDirectTarget(target.address,target.port);
                 peer.enableVideoReceiver();
                 return peer;
             }catch(Exception failed){peer.close();throw failed;}
+        }
+        peer.Link configured(HostClient host,String preference,boolean retry,OpeningTrace trace)throws Exception{
+            String policy=host.privateRoute;
+            if(policy.equals("off")||(!retry&&policy.startsWith("auto")))return takeOrCreate(preference,retry,trace);
+            JSONObject ticket;
+            try{ticket=host.relayConfig("ticket",new JSONObject());}
+            catch(Exception unavailable){
+                if(policy.equals("only"))throw unavailable;
+                return takeOrCreate(preference,retry,trace);
+            }
+            if(preparation!=null){
+                peer.Link old=preparation.get();
+                if(old!=null)old.close();
+            }
+            check();
+            peer.Link fresh=Peer.newPrivateViewerLink("stun:gateway.example.invalid:443","",preference,retry,ticket.toString());
+            viewer=fresh;
+            try{check();fresh.enableVideoReceiver();return fresh;}
+            catch(Exception e){fresh.close();throw e;}
         }
         peer.Link takeOrCreate(String preference,boolean retry,OpeningTrace trace)throws Exception{
             peer.Link local=preparation==null?null:preparation.get();
@@ -143,7 +165,7 @@ final class DirectPreview {
             report=CompletableFuture.runAsync(()->sendMetric("attempt"),signalling);
             android.net.ConnectivityManager network=ctx.getSystemService(android.net.ConnectivityManager.class);
             compact=network!=null&&network.isActiveNetworkMetered();
-            try{peer=pending.takeOrCreate(preference,retry,trace);}
+            try{peer=pending.configured(host,preference,retry,trace);}
             catch(Exception failed){
                 if(!pending.cancelled)result("gather");
                 throw failed;
@@ -205,9 +227,9 @@ final class DirectPreview {
                 checking=false;
                 if(card!=null&&card.valid(sampleId))card.sample(sampleId,peer.connectionProgress(),false);
                 if(trace!=null){trace.mark("pair",peer.firstPairAge());trace.mark("channel");}
-                if("macos".equals(platform)&&state.optBoolean("remoteMicrophone")){
+                if(("macos".equals(platform)||"windows".equals(platform))&&state.optBoolean("remoteMicrophone")){
                     try{
-                        peer.openMic();mic=true;
+                        if(state.optBoolean("remotePilot"))peer.openVoiceMic();else peer.openMic();mic=true;
                         signalling.execute(()->{
                             try{
                                 for(int i=0;i<50&&!peer.micReady();i++)Thread.sleep(60);
@@ -319,7 +341,7 @@ final class DirectPreview {
         boolean recent=hint!=null&&hint.matches(host,path,start);
         Pending local=null;
         if(!recent&&!device.isEmpty()&&channel==null&&negotiating==null&&!attempts.retry()&&attempts.due(start)){
-            local=new Pending(ctx,preference);
+            local=new Pending(ctx,preference,host);
             preview.onCancel(local::discardPreparation);
             local.gather(preference);
         }
@@ -334,7 +356,7 @@ final class DirectPreview {
                         &&(!Main.isDisplay(win)||caps.optBoolean("displayVideo")));
             if(use&&local!=null&&SystemClock.elapsedRealtime()-start<10000
                     &&preference.equals(ConnectionPreference.selected(ctx).value)
-                    &&local.scope.equals(cellularInterface(ctx,preference))&&local.claim()){
+                    &&local.target==host.directTarget&&local.scope.equals(local.target==null?cellularInterface(ctx,preference):"")&&local.claim()){
                 negotiate(ctx,host,false,local);
             }
             return use;
@@ -368,7 +390,7 @@ final class DirectPreview {
         boolean retry=replacing||attempts.retry(), trickle=trickleHost==host;
         OpeningTrace trace=replacing?null:context.opening;
         if(trace!=null)trace.attempt();
-        Pending attempt=local!=null?local:new Pending(ctx,preference);
+        Pending attempt=local!=null?local:new Pending(ctx,preference,host);
         pending=attempt;
         negotiating=CompletableFuture.supplyAsync(()->{
             try{return new Link(ctx,host,retry,preference,trickle,trace,attempt);}catch(Exception e){throw new CompletionException(e);}
@@ -383,12 +405,12 @@ final class DirectPreview {
     }
     private long leaseAt,renewAt,renewDeadline,frameDeadline;
     private boolean push,switchable,inputStarted;
-    private boolean awaitingRepair;
+    private int repairsLeft;
     private String window,selection;
     boolean negotiating(){return negotiating!=null;}
     boolean stillPeer(){return channel!=null&&!push;}
     boolean lastRelay(){return "服务器转发".equals(path);}
-    boolean lastDirect(){return channel!=null&&path.startsWith("P2P");}
+    boolean lastDirect(){return channel!=null&&(path.startsWith("P2P")||path.equals("私有中转"));}
     long packetAge(){return channel==null?-1:channel.firstPacketAge();}
     boolean meshActive(){
         Link link=active;
@@ -427,19 +449,19 @@ final class DirectPreview {
             boolean compact=quality.equals("smooth")||adapted||automatic&&active.compact;
             String wireQuality=windows&&adapted&&(responsive||active.compact)?"relay-low":
                     responsive?"smooth":quality;
-            JSONObject pick=Main.obj("mediaWindow",target,"compactVideo",compact,"quality",wireQuality);
+            JSONObject pick=Main.obj("mediaWindow",target,"localPointer",true,"compactVideo",compact,"quality",wireQuality);
             if(responsive||automatic&&adapted)pick.put("prioritizeFrames",true);
             chosenQuality=quality;
             if(selection!=null)pick.put("selection",selection);
             if(inbox!=null)inbox.select(selection);
             else inbox=new LiveFrames(channel,selection,meter);
             channel.send(pick.toString().getBytes(UTF_8));
-            awaitingRepair=false;
+            repairsLeft=0;
             window=target;frameDeadline=SystemClock.elapsedRealtime()+5000;
         }
         JSONObject state=inbox.next();
         if(state!=null){
-            awaitingRepair=true;
+            repairsLeft=2;
             frameDeadline=SystemClock.elapsedRealtime()+4000;
             return state;
         }
@@ -447,7 +469,7 @@ final class DirectPreview {
         long remaining=frameDeadline-SystemClock.elapsedRealtime();
         if(remaining<=0)throw new IOException("等待视频帧超时");
         // Match iOS. Leave static captures alone for the first 2.3 seconds.
-        if(awaitingRepair&&remaining<=1700&&channel.requestRefresh())awaitingRepair=false;
+        if(repairsLeft>0&&remaining<=(repairsLeft==2?1700:850)&&channel.requestRefresh())repairsLeft--;
         return Main.obj("unchanged",true,"supportsVideo",true,"displayVideo",true);
     }
     private volatile String holdTicket;
@@ -600,19 +622,23 @@ final class DirectPreview {
             }
             if(state.has("frame")){
                 mode.receivedFrame();
-                active.result("direct");
+                boolean viaNode=channel.usingPrivateRelay();
+                if(ctx.opening!=null)ctx.opening.viaNode=viaNode;
+                active.result(viaNode?"private":"direct");
                 canHandover=push&&switchable&&trickleHost==host;
                 if(push&&switchable&&active.rpc&&!rpcRegistered){
                     host.rpcLink=channel;rpcRegistered=true;
                 }
                 attempts.reset();
-                path=push?"P2P 直连 · 视频流":"P2P 直连 · 逐帧";
+                path=viaNode?"私有中转":push?"P2P 直连 · 视频流":"P2P 直连 · 逐帧";
                 // Never reuse a channel with an ambiguous or late input acknowledgement.
                 if(active.independent&&!inputStarted){
                     inputRoute=new InputRoute(host,channel);inputStarted=true;
                 }
             }
-            return state;
+            if(state.has("frame")||!push||!lastRelay()||!attempts.allowRelay()||attempts.lastProbe())return state;
+            // The data channel can open seconds before a video keyframe.
+            // Keep an existing relay usable, without starting a new fallback.
         }catch(HostClient.AccessDenied denied){close();throw denied;}
         catch(HostClient.UpgradeRequired required){close();throw required;}
         catch(HostClient.Rejected denied){
@@ -646,13 +672,21 @@ final class DirectPreview {
             path=!attempts.retry()?"正在尝试直连":"正在重试直连";
             return Main.obj("unchanged",true,"supportsVideo",true,"displayVideo",true);
         }
+        if(!host.allowOfficial())throw new HostClient.RelayDenied(false);
         path="服务器转发";
         if(ctx.opening!=null)ctx.opening.card.relay(2);
         JSONObject read=ctx.relayIdle.slow(SystemClock.elapsedRealtime())?snapshot(request.getJSONObject("videoWindow").getString("_0")):ordinary(request,mode);
         if(read.has("screen")||read.has("window"))ctx.relayIdle.hint(read);
         try{
-            if(pending==null)return host.handle("remote",read,preview);
-            JSONObject frame=preview.whileConnecting(pending.interruptRelay,signalling,
+            CompletableFuture<Void> wake;
+            if(channel!=null&&push&&inbox!=null){
+                wake=new CompletableFuture<>();
+                inbox.wakeOnPicture(wake);
+                // Bound this read so media failure and lease renewal still run.
+                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(()->wake.complete(null),600);
+            }else if(pending!=null)wake=pending.interruptRelay;
+            else return host.handle("remote",read,preview);
+            JSONObject frame=preview.whileConnecting(wake,signalling,
                     scope->host.handle("remote",read,scope));
             if(frame!=null)return frame;
         }catch(HostClient.RelayDenied denied){

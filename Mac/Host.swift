@@ -246,6 +246,7 @@ final class Host: ObservableObject {
     @Published var hasViewer = false
     private let authorized: () -> Bool
     private let desktop: DesktopIO
+    private var lastPointerInput: String?
     private var frames = [UUID: FrameContext]()
     private var receipts = [UUID: Reply]()
     private var receiptOrder = [UUID]()
@@ -263,8 +264,121 @@ final class Host: ObservableObject {
         self.legacyKey = legacyKey
         self.account = account
         self.desktop = desktop ?? MacDesktop()
+        if desktop == nil {
+            Task { [weak self] in
+                try? await Task.sleep(for:.seconds(2))
+                self?.prepareCanvasAccess()
+            }
+        }
+    }
+    private var canvasWindows = [String:WindowTarget]()
+    private var windowReceipts = [UUID:String]()
+    private func canvasWindowList() async -> [ChatThread] {
+        guard agentAuto,agentPaths("excluded").isEmpty, let rows = try? await desktop.windows() else {return []}
+        let names:Set<String> = ["cursor","claude","chatgpt","codex","豆包","豆包工作","豆包工作浏览器","doubao","doubaowork","doubao work","千问","千问办公","qwen","qwen work","qwenwork","workbuddy","workbody","扣子","扣子编程","扣子空间","coze","coze space","trae","trae cn","kiro","windsurf","antigravity","opencode","kimi","deepseek","cherry studio","chatbox","perplexity","grok","gemini","codebuddy","qoder","visual studio code","openclaw","openwork","通义千问","腾讯元宝","元宝","文心一言","智谱清言","腾讯 codebuddy","飞书妙记"]
+        var current = [String:WindowTarget]()
+        var result = [ChatThread]()
+        for var window in rows where !window.isDisplay && !window.title.isEmpty &&
+            (window.watchHandle != nil || AgentControls.agentName(window.app) != nil || names.contains(window.app.lowercased())) {
+            let key = "live/" + ChatCall.watch(window.id+"|"+window.app+"|"+window.title)
+            window.icon = nil
+            current[key] = window
+            result.append(ChatThread(id:key,title:String(window.title.prefix(80)),preview:"当前窗口 · 可访问文字",updated:0,
+                provider:window.app,liveID:window.id))
+            if result.count == 32 {break}
+        }
+        canvasWindows = current
+        return result
+    }
+    private func canvasWindow(_ q:ChatCall) throws -> ChatPage {
+        guard agentAuto,agentPaths("excluded").isEmpty,let mac = desktop as? MacDesktop,
+              let target = canvasWindows[q.thread] else {throw LinkError("窗口已变化，请返回列表刷新。")}
+        if q.op == .receipt {return ChatPage(receipt:windowReceipts[q.id] ?? "unknown")}
+        guard q.op == .read || q.op == .send, q.chatOptions == nil, q.timeline != true,
+              q.macIDs == nil, q.fileIDs == nil else {throw LinkError("当前窗口仅支持文字。")}
+        if q.op == .send {
+            if let receipt = windowReceipts[q.id] {return ChatPage(receipt:receipt)}
+            guard let revision = q.revision, !revision.isEmpty,
+                  ChatCall.watch(try mac.canvasText(target,message:nil)) == revision else {
+                throw LinkError("窗口内容有变化，请核对后再发送。")
+            }
+            if windowReceipts.count >= 500 {windowReceipts.removeAll()}
+            windowReceipts[q.id]="unknown"
+            _ = try mac.canvasText(target,message:q.text)
+            windowReceipts[q.id] = "accepted"
+            return ChatPage(receipt:"accepted")
+        }
+        let text = try mac.canvasText(target,message:nil)
+        let revision = ChatCall.watch(text)
+        let lines = text.isEmpty ? [] : [ChatLine(id:"visible",role:"window",text:text)]
+        return ChatPage(lines:lines,revision:revision,note:text.isEmpty ? "没有可读取的窗口文字，请使用 Core。":nil)
     }
     private var savingFiles = Set<UUID>()
+    private let agentHost=AgentHost()
+    private var agentKey:String? { savedPairing?.device.map{"agent.chat."+($0.uuidString)} }
+    var agentFolder:String {agentKey.flatMap{UserDefaults.standard.string(forKey:$0)} ?? ""}
+    var agentGravity:Bool {agentKey.map{UserDefaults.standard.bool(forKey:$0+".gravity")} ?? false}
+    var agentAuto:Bool {agentKey.map{(UserDefaults.standard.object(forKey:$0+".discover") as? Bool) ?? true} ?? false}
+    func agentPaths(_ kind:String)->[String]{
+        guard let key=agentKey else{return []}
+        var items=UserDefaults.standard.stringArray(forKey:key+"."+kind) ?? []
+        if kind=="folders",!agentFolder.isEmpty,!items.contains(agentFolder){items.append(agentFolder)}
+        return items
+    }
+    @Published private(set) var canvasAccessIssues = [String]()
+    private var checkingCanvasAccess = false
+    func prepareCanvasAccess(recheck:Bool = false) {
+        guard !checkingCanvasAccess, agentKey != nil else {return}
+        let fm = FileManager.default
+        let manual = agentPaths("folders")
+        let excluded = agentPaths("excluded")
+        let auto = agentAuto
+        let marker = "canvas.folderAccess.v1."
+        let pairs:[(String,FileManager.SearchPathDirectory)] = [("桌面",.desktopDirectory),("文稿",.documentDirectory),("下载",.downloadsDirectory)]
+        let requests = pairs.compactMap { title,dir -> (String,URL)? in
+            guard let url = fm.urls(for:dir,in:.userDomainMask).first,
+                  !excluded.contains(where:{ url.path == $0 || url.path.hasPrefix($0 + "/") }),
+                  auto || manual.contains(where:{ $0 == url.path || $0.hasPrefix(url.path + "/") }),
+                  recheck || !UserDefaults.standard.bool(forKey:marker + url.lastPathComponent)
+            else {return nil}
+            return (title,url)
+        }
+        guard !requests.isEmpty else {return}
+        checkingCanvasAccess = true
+        Task {
+            var denied = [String]()
+            for (title,url) in requests {
+                guard agentAuto || agentPaths("folders").contains(where:{$0 == url.path || $0.hasPrefix(url.path + "/")}) else {continue}
+                let status = await Task.detached(priority:.utility) {
+                    // Opening the directory requests the corresponding macOS TCC permission.
+                    // No directory entries or file contents are read.
+                    guard let handle = opendir(url.path) else {return errno}
+                    closedir(handle)
+                    return Int32(0)
+                }.value
+                if status == EACCES || status == EPERM { denied.append(title) }
+                if status == 0 || status == EACCES || status == EPERM {
+                    UserDefaults.standard.set(true, forKey:marker + url.lastPathComponent)
+                }
+            }
+            canvasAccessIssues = denied
+            checkingCanvasAccess = false
+        }
+    }
+    func updateAgentAccess(_ kind:String,paths:[String]=[],enabled:Bool=false) {
+        guard let key=agentKey else{return}
+        agentHost.reset()
+        objectWillChange.send()
+        let prefs=UserDefaults.standard
+        if kind=="gravity"{prefs.set(enabled,forKey:key+".gravity");return}
+        if kind=="discover"{prefs.set(enabled,forKey:key+".discover");if enabled{prepareCanvasAccess()};return}
+        if kind=="folders" || kind=="clear"{prefs.removeObject(forKey:key)}
+        if kind=="clear"{
+            prefs.set(false,forKey:key+".discover")
+            for k in ["folders","excluded","imports","adapters","gravity"]{prefs.removeObject(forKey:key+"."+k)}
+        }else{prefs.set(Array(Set(paths)).sorted(),forKey:key+"."+kind)}
+        if kind=="folders" || kind=="excluded" {prepareCanvasAccess()}
+    }
     private var watchWorker:Task<Void,Never>?
     private func monitorEvents(_ account:CloudAccount,_ device:UUID){
         watchWorker?.cancel()
@@ -275,7 +389,10 @@ final class Host: ObservableObject {
             var refresh=Date.distantPast
             while !Task.isCancelled {
                 if Date()>=refresh{
-                    if let data=try? await account.post("watch/"+device.uuidString.lowercased()+"/windows",timeout:4), let list=try? JSONDecoder().decode([String:String].self,from:data){watched=list}
+                    if let data=try? await account.post("watch/"+device.uuidString.lowercased()+"/windows",timeout:4), let list=try? JSONDecoder().decode([String:String].self,from:data){
+                        watched=list
+                        agentHost.follow(Set(list.compactMap{ $0.value=="chat/"+$0.key ? $0.key:nil }))
+                    }
                     inTurn=inTurn.filter{watched[$0] != nil}
                     states=states.filter{watched[$0.key] != nil};pending=pending.filter{watched[$0.key] != nil};candidates=candidates.filter{watched[$0.key] != nil}
                     refresh=Date().addingTimeInterval(watched.isEmpty ? 4:6)
@@ -283,15 +400,24 @@ final class Host: ObservableObject {
                 if let mac=desktop as? MacDesktop{
                     for (handle,id) in watched {
                         guard !Task.isCancelled else{return}
+                        if id=="chat/"+handle, pending[handle]==nil {
+                            await agentHost.observe(handle)
+                            guard let event=agentHost.next(handle) else{continue}
+                            pending[handle]=event
+                        }
                         if pending[handle]==nil {
                             guard let observed=await mac.observeWatch(id,handle:handle) else{candidates[handle]=nil;continue}
-                            if observed=="failed" { inTurn.remove(handle); states[handle]=observed; candidates[handle]=nil; continue }
                             let active = ["running","input_required","approval"].contains(observed)
                             if active { inTurn.insert(handle) }
-                            guard active || candidates[handle]==observed else{candidates[handle]=observed;continue}
+                            guard active || observed=="failed" || candidates[handle]==observed else{candidates[handle]=observed;continue}
                             candidates[handle]=observed
                             let old=states.updateValue(observed,forKey:handle)
-                            let kind = active && old != observed ? observed : (observed=="idle" && inTurn.remove(handle) != nil ? "turn_finished":nil)
+                            let kind: String?
+                            if observed == "failed" {
+                                kind = inTurn.remove(handle) != nil ? "turn_failed" : nil
+                            } else {
+                                kind = active && old != observed ? observed : (observed=="idle" && inTurn.remove(handle) != nil ? "turn_finished":nil)
+                            }
                             if let kind {
                                 pending[handle] = ["kind": kind, "id": UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
                                                    "source": mac.watchSource(id, handle: handle) ?? ""]
@@ -316,6 +442,7 @@ final class Host: ObservableObject {
     func start() {
         guard authorized() else { note = HostAccess.explanation; return }
         guard !unlinking, !online, account != nil else { return }
+        prepareCanvasAccess()
         note = ""
         online = true
         #if SHARKODE_LID
@@ -356,7 +483,6 @@ final class Host: ObservableObject {
         privacyExitKey = key
         UserDefaults.standard.set(key, forKey: deviceKey + ".privacyExitKey")
     }
-    private var curtainTimeout: Task<Void, Never>?
     private var exitMonitors: [Any] = []
     private var configurationObserver: NSObjectProtocol?
 
@@ -372,8 +498,6 @@ final class Host: ObservableObject {
     }
 
     private func closeCurtain() {
-        curtainTimeout?.cancel()
-        curtainTimeout = nil
         emergencyExit?.cancel()
         emergencyExit = nil
         curtainLease = nil
@@ -401,6 +525,49 @@ final class Host: ObservableObject {
         return true
     }
 
+    // Cover the new display layout before retiring any existing panels.
+    private func refreshCurtain(_ mac: MacDesktop) -> Reply? {
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { return .rejected("未检测到显示器。") }
+        var next: [NSPanel] = []
+        for screen in screens {
+            let panel = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.hidesOnDeactivate = false
+            panel.ignoresMouseEvents = true
+            panel.hasShadow = false
+            panel.backgroundColor = .black
+            panel.level = .screenSaver
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            panel.setFrame(screen.frame, display: true)
+            let center = CGPoint(x: screen.frame.width / 2, y: screen.frame.height / 2)
+            guard let brand = NSImage(named: "SharkodeWordmark")?.copy() as? NSImage else {
+                next.forEach { $0.orderOut(nil) }
+                return .rejected("无法显示隐私屏标识。")
+            }
+            brand.isTemplate = true
+            let label = NSImageView(image: brand)
+            label.contentTintColor = .white
+            label.frame = CGRect(x: center.x - 75, y: center.y - 15, width: 150, height: 30)
+            label.setAccessibilityLabel("Sharkode")
+            panel.contentView?.addSubview(label)
+            let status = NSImageView(frame: CGRect(x: center.x - 13, y: center.y - 53, width: 26, height: 24))
+            status.image = Self.sharingGlyph
+            status.setAccessibilityLabel("屏幕共享中，按 \(privacyExitKey) 退出隐私屏")
+            panel.contentView?.addSubview(status)
+            panel.orderFrontRegardless()
+            next.append(panel)
+            guard panel.isVisible, panel.windowNumber > 0 else {
+                next.forEach { $0.orderOut(nil) }
+                return .rejected("无法在所有显示器上开启隐私屏。")
+            }
+        }
+        let previous = curtain
+        curtain = next
+        previous.forEach { $0.orderOut(nil) }
+        mac.setCurtainWindows(Set(next.map { CGWindowID($0.windowNumber) }))
+        return nil
+    }
+
     private func privacy(_ lease: UUID, _ mode: String) -> Reply {
         guard privacyAllowed, let mac = desktop as? MacDesktop else { return .rejected("请在电脑端 Sharkode 设置中打开「允许手机开启隐私屏」。") }
         switch mode {
@@ -409,38 +576,7 @@ final class Host: ObservableObject {
             return privacyState()
         case "on":
             guard curtainLease == nil, !NSScreen.screens.isEmpty else { return .rejected("无法开启隐私屏，请刷新列表。") }
-            for screen in NSScreen.screens {
-                let panel = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-                panel.hidesOnDeactivate = false
-                panel.ignoresMouseEvents = true
-                panel.hasShadow = false
-                panel.backgroundColor = .black
-                panel.level = .screenSaver
-                panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-                panel.setFrame(screen.frame, display: true)
-                let center = CGPoint(x: screen.frame.width / 2, y: screen.frame.height / 2)
-                guard let brand = NSImage(named: "SharkodeWordmark")?.copy() as? NSImage else {
-                    closeCurtain()
-                    return .rejected("无法显示隐私屏标识。")
-                }
-                brand.isTemplate = true
-                let label = NSImageView(image: brand)
-                label.contentTintColor = .white
-                label.frame = CGRect(x: center.x - 75, y: center.y - 15, width: 150, height: 30)
-                label.setAccessibilityLabel("Sharkode")
-                panel.contentView?.addSubview(label)
-                let status = NSImageView(frame: CGRect(x: center.x - 13, y: center.y - 53, width: 26, height: 24))
-                status.image = Self.sharingGlyph
-                status.setAccessibilityLabel("屏幕共享中，按 \(privacyExitKey) 退出隐私屏")
-                panel.contentView?.addSubview(status)
-                panel.orderFrontRegardless()
-                curtain.append(panel)
-                guard panel.isVisible, panel.windowNumber > 0 else {
-                    closeCurtain()
-                    return .rejected("无法在所有显示器上开启隐私屏。")
-                }
-            }
-            mac.setCurtainWindows(Set(curtain.map { CGWindowID($0.windowNumber) }))
+            if let failure = refreshCurtain(mac) { return failure }
             curtainLease = lease
             let check: (NSEvent) -> Void = { [weak self] event in
                 guard let self, self.curtainLease == lease, !event.isARepeat,
@@ -469,16 +605,16 @@ final class Host: ObservableObject {
                 }
             }
             configurationObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.revokePrivacyForSession() }
+                Task { @MainActor in
+                    guard let self, self.curtainLease == lease, let mac = self.desktop as? MacDesktop else { return }
+                    _ = self.refreshCurtain(mac)
+                }
             }
         case "renew":
+            // Older phones still poll. Connection liveness never controls the curtain.
             guard curtainLease == lease else { return .rejected("隐私屏已退出。") }
-        default: return .rejected("无效操作。")
-        }
-        curtainTimeout?.cancel()
-        curtainTimeout = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(9)) } catch { return }
-            self?.closeCurtain()
+        default:
+            return .rejected("无效操作。")
         }
         return privacyState()
     }
@@ -488,6 +624,7 @@ final class Host: ObservableObject {
         result.windows = windows
         result.privacyAllowed = privacyAllowed
         result.privacyActive = curtainLease != nil
+        result.privacyManualOff = true
         result.privacyExitKey = privacyExitKey
         return .state(result)
     }
@@ -500,18 +637,22 @@ final class Host: ObservableObject {
         SkyReceiver.sharing = false
         applyMicrophone(false)
         revokePrivacyForSession()
+        agentHost.reset();agentHost.follow([])
         watchWorker?.cancel();watchWorker=nil
         cloudWorker?.cancel(); cloudWorker = nil; cloudNote = ""
         (desktop as? MacDesktop)?.cancelChatFocus()
         (desktop as? MacDesktop)?.releaseCommand()
         desktop.stopReading()
         activeAction?.cancel()
+        canvasWindows.removeAll()
+        windowReceipts.removeAll()
         attachments.clear()
         generation = UUID()
         online = false
         hasViewer = false
         focus = nil
         frames.removeAll()
+        lastPointerInput = nil
         receipts.removeAll()
         receiptOrder.removeAll()
         note = ""
@@ -519,7 +660,7 @@ final class Host: ObservableObject {
     private let displayWake = DisplayWakeOnView()
     private let attachments = AttachmentInbox()
     private func state(_ frame: DesktopFrame? = nil) -> Reply {
-        .state(Snapshot(instance: generation, computer: ProcessInfo.processInfo.hostName, inputEnabled: desktop.inputEnabled, frame: frame, supportsLivePreview: true, displayVideo:true, mediaPush:true, switchesVideoWindow:true, supportsAttachments:true, hostPlatform:"macos", supportsPeer: true, trickleV1:true, desktopBuild:Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""), supportsVideo: true, supportsMotionFrames: true, supportsMacGestures:true, supportsPointerPad: true, supportsManualInput: true, supportsCommandHold:desktop is MacDesktop, supportsLiveDrag:true, supportsRelativePad:true, supportsFluidScroll: true))
+        .state(Snapshot(instance: generation, computer: ProcessInfo.processInfo.hostName, inputEnabled: desktop.inputEnabled, frame: frame, supportsLivePreview: true, displayVideo:true, mediaPush:true, switchesVideoWindow:true, supportsAttachments:true, hostPlatform:"macos", supportsPeer: true, trickleV1:true, desktopBuild:Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""), supportsVideo: true, supportsMotionFrames: true, supportsMacGestures:true, supportsPointerPad: true, supportsManualInput: true, supportsCommandHold:desktop is MacDesktop, supportsRightDrag:true, supportsLiveDrag:true, supportsRelativePad:true, supportsFluidScroll: true))
     }
     func handle(_ request: Request) async -> Reply {
         guard authorized() else { if online { stop() }; return .rejected(HostAccess.explanation) }
@@ -531,6 +672,27 @@ final class Host: ObservableObject {
         default: break
         }
         switch request {
+        case .chat(let call):
+            guard desktop.inputEnabled,account != nil else{return .rejected("请先在 Mac 上允许远程输入。")}
+            if call.op != .list && call.session != epoch {return .rejected("共享已变化，请重新打开 AI 对话。")}
+            do {
+                if call.thread.hasPrefix("live/") {
+                    let page = try canvasWindow(call)
+                    return .state(Snapshot(instance:epoch,computer:ProcessInfo.processInfo.hostName,inputEnabled:true,agentPage:page))
+                }
+                let urls = try attachments.chatURLs(call)
+                var page=try await agentHost.perform(call,folder:agentPaths("folders").first ?? "",auto:agentAuto,gravityHistory:agentGravity,manual:agentPaths("folders"),hidden:agentPaths("excluded"),adapters:agentPaths("adapters"),imports:agentPaths("imports"), files:urls, claudeWindow:{ [weak self] id in
+                    guard let self,self.online,self.generation==epoch,let mac=self.desktop as? MacDesktop else{return false}
+                    return mac.canvasTargets("Claude Code",id).count == 1
+                }, deliver:{ [weak self] provider,id,text in
+                    guard let self,self.online,self.generation==epoch,self.account != nil,
+                          self.desktop.inputEnabled,let mac=self.desktop as? MacDesktop else {throw CancellationError()}
+                    return try mac.deliverCanvas(provider,id,text)
+                })
+                if call.op == .list && call.cursor == nil && call.chatOptions == "includeWindows" {page.liveWindows = await canvasWindowList()}
+                guard online,generation==epoch,desktop.inputEnabled else{return .rejected("共享已结束。")}
+                return .state(Snapshot(instance:epoch,computer:ProcessInfo.processInfo.hostName,inputEnabled:true,agentPage:page))
+            }catch{return .rejected(error.localizedDescription)}
         case .privacyScreen(let instance, let lease, let mode):
             guard instance == epoch else { return .rejected("共享已变更。") }
             if mode == "on" {
@@ -566,7 +728,7 @@ final class Host: ObservableObject {
                 if let debit, !(error is RemoteRejection) { Task { try? await debit("refund") } }
                 return .rejected(error.localizedDescription)
             }
-        case .status: return state()
+        case .status: return privacyState()
         case .detailedWindow,.peerOffer,.peerCandidates,.peerLease,.openPreview: return .rejected("请通过已配对的公网连接打开窗口。")
         case .windows:
             do {
@@ -597,6 +759,7 @@ final class Host: ObservableObject {
                 frames = frames.filter { ProcessInfo.processInfo.systemUptime - $0.value.captured < 6 }
                 var pictures = samples.map { sample, context in
                     var frame=sample
+                    frame.pointer?.applied = lastPointerInput
                     // A rapid A → B → A can reuse the capture buffer, but an
                     // input token from the earlier selection must stay invalid.
                     if PeerCapture.selection != nil {frame.id=UUID()}
@@ -653,6 +816,7 @@ final class Host: ObservableObject {
             let reply: Reply
             do {
                 try await task.value
+                if generation == epoch, action.gesture.isProjectedMotion { lastPointerInput = action.id.uuidString }
                 if generation == epoch, action.gesture.isPrimaryClick, let id = frame.pinned { focus = (action.id, id) }
                 if case .type = action.gesture, case .state(var result) = state() {
                     result.inputReadBack = (desktop as? MacDesktop)?.inputReadBack
@@ -707,6 +871,18 @@ final class AttachmentInbox {
         entries.removeAll()
     }
 
+    func chatURLs(_ q: ChatCall) throws -> [URL] {
+        guard let ids = q.fileIDs else { return [] }
+        guard q.op == .send, ids.count <= 8, Set(ids).count == ids.count else { throw LinkError("附件列表无效。") }
+        return try ids.map { id in
+            guard let entry = entries[id], entry.packet.instance == q.session,
+                  entry.packet.window == "chat/" + ChatCall.watch(q.thread),
+                  let file = entry.completed, file.resolvingSymlinksInPath().standardizedFileURL == file.standardizedFileURL,
+                  try file.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile == true
+            else { throw LinkError("附件已过期或会话已变化，请重新添加。") }
+            return file
+        }
+    }
     func pendingSave(_ packet: AttachmentPacket) -> String? {
         guard let entry=entries[packet.id], entry.completed == nil else { return nil }
         return entry.folder.lastPathComponent

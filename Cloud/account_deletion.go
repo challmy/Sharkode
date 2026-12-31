@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Separate files are retry markers, never credentials. Write the marker before removing data.
@@ -60,6 +61,20 @@ func (g *gateway) resumeDeletions() error {
 	return nil
 }
 func (g *gateway) eraseMarked(u string) error {
+	// Serialize with the route writer so an already queued sample cannot
+	// recreate a removed daily key after the deletion transaction.
+	g.routes.writer.Lock()
+	defer g.routes.writer.Unlock()
+	g.routes.Lock()
+	for i := 0; i < 7; i++ {
+		delete(g.routes.usage, g.watchKey(bizDate(time.Now()).AddDate(0, 0, -i).Format(time.DateOnly), u))
+	}
+	for k := range g.routes.watch {
+		if strings.HasPrefix(k, u+"/") {
+			delete(g.routes.watch, k)
+		}
+	}
+	g.routes.Unlock()
 	subID := encode.EncodeToString(g.mailMAC("subscriber", u))
 	g.mu.Lock()
 	for k, i := range g.grants {
@@ -76,7 +91,7 @@ func (g *gateway) eraseMarked(u string) error {
 			if e := detachAppleToken(tx, u); e != nil {
 				return e
 			}
-			for _, name := range []string{"tokens", "devices", "counts", "meters", "transactions", "audit", "email-proofs", "mail-outbox", "support", "task-watch", androidWatches, "notice-subs"} {
+			for _, name := range []string{voiceTable, "tokens", "devices", "counts", "meters", "transactions", "audit", "email-proofs", "mail-outbox", "support", "task-watch", androidWatches, "notice-subs"} {
 				bkt := bucket(tx, name)
 				keys := [][]byte{}
 				err := bkt.ForEach(func(k, v []byte) error {
@@ -149,6 +164,15 @@ func (g *gateway) eraseMarked(u string) error {
 			}
 			if e := removeFriends(tx, u); e != nil {
 				return e
+			}
+			today := bizDate(time.Now())
+			for i := 0; i < 7; i++ {
+				if err := bucket(tx, "counts").Delete([]byte(g.watchKey(today.AddDate(0, 0, -i).Format(time.DateOnly), u))); err != nil {
+					return err
+				}
+			}
+			if err := bucket(tx, "settings").Delete([]byte("private-turn/" + u)); err != nil {
+				return err
 			}
 			return bucket(tx, "accounts").Delete([]byte(u))
 		}); e != nil {

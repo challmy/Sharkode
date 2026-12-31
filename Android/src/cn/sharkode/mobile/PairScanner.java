@@ -107,10 +107,10 @@ public final class PairScanner extends Activity implements SurfaceHolder.Callbac
                 final String result=scanned;
                 runOnUiThread(()->{
                     if(camera!=source||!active||isFinishing())return;
-                    if(result!=null&&(result.startsWith("sharkode://")||result.startsWith("pulselink://"))){
+                    if(result!=null&&(getIntent().getBooleanExtra("relay",false)?result.startsWith("sharkode-relay:"):result.startsWith("sharkode://")||result.startsWith("pulselink://"))){
                         setResult(RESULT_OK,new Intent().putExtra("pair",result));finish();
                     }else{
-                        if(result!=null)status.setText("请扫描 Sharkode 电脑端的绑定二维码");
+                        if(result!=null)status.setText("请扫描对应的 Sharkode 绑定二维码");
                         preview.postDelayed(this::scan,120);
                     }
                 });

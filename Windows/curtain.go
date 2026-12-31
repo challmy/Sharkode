@@ -61,11 +61,12 @@ func (h *host) privacySettings() privacySettings {
 	return privacySettings{h.privacy.allowed, h.privacy.stop != nil, h.privacy.exitKey}
 }
 
-// Caller holds the host lock. Only window and curtain requests need these fields.
+// Caller holds the host lock. Include these fields on status and window requests, never on each frame.
 func (h *host) privacyState() object {
 	state := h.state(nil)
 	info := state["state"].(object)["_0"].(object)
 	info["privacyAllowed"] = h.privacy.allowed
+	info["privacyManualOff"] = true
 	info["privacyActive"] = h.privacy.stop != nil
 	info["privacyExitKey"] = h.privacy.exitKey
 	return state
@@ -109,15 +110,10 @@ type privacySession struct {
 	allowed bool
 	lease   string
 	stop    chan struct{}
-	timeout *time.Timer
 }
 
 func (h *host) endPrivacy(revoke bool) {
 	p := &h.privacy
-	if p.timeout != nil {
-		p.timeout.Stop()
-		p.timeout = nil
-	}
 	if p.stop != nil {
 		close(p.stop)
 		p.stop = nil
@@ -170,23 +166,12 @@ func (h *host) privacyRequest(raw json.RawMessage) object {
 		p.stop = stop
 		p.lease = req.Lease
 	case "renew":
+		// Compatibility heartbeat only. A lost phone must not expose the desktop.
 		if p.stop == nil || !equalID(req.Lease, p.lease) {
 			return reject("隐私屏已退出。")
 		}
 	default:
 		return reject("无效操作。")
 	}
-	if p.timeout != nil {
-		p.timeout.Stop()
-	}
-	var timer *time.Timer
-	timer = time.AfterFunc(9*time.Second, func() {
-		h.Lock()
-		defer h.Unlock()
-		if p.timeout == timer {
-			h.endPrivacy(false)
-		}
-	})
-	p.timeout = timer
 	return h.privacyState()
 }

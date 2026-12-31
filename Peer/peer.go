@@ -1,5 +1,5 @@
 // Package peer carries bounded, ordered preview messages over direct ICE/DTLS/SCTP.
-// No TURN servers are configured. An underlying VPN may have its own relay.
+// Private TURN is enabled only by an authenticated ticket.
 package peer
 
 import (
@@ -23,9 +23,13 @@ const maxMessage = 6 << 20
 const label = "sharkode-preview-1"
 
 type Link struct {
+	node         string
+	privateOnly  bool
 	passive      *tcpBackup
 	speaker      speakerLane
 	network      *routeNet
+	manual       tailnetTarget
+	direct       directTarget
 	wire         wireStats
 	updates      exchangeState
 	gatherOnce   sync.Once
@@ -65,8 +69,22 @@ func NewAnswerLink(stun, offer string) (*Link, error) {
 	if err != nil {
 		return nil, err
 	}
-	full := len(offer) <= 48000 && strings.Contains(offer, "\r\n"+retryAttribute)
-	return configuredLink(stun, "", "auto", full, screenNetwork(base), answerTCP(offer, full && builtInPrimary(stun)), len(offer) <= 48000 && (full || builtInPrimary(stun)) && strings.Contains(offer, "\r\n"+trickleAttribute))
+	return answerLinkOnNetwork(stun, offer, screenNetwork(base))
+}
+
+func answerLinkOnNetwork(stun, offer string, base transport.Net, relay ...*relayOption) (*Link, error) {
+	bounded := len(offer) <= 48000
+	full := bounded && strings.Contains(offer, "\r\n"+retryAttribute)
+	p, err := configuredLink(stun, "", "auto", full, base, answerTCP(offer, full && builtInPrimary(stun)), bounded && (full || builtInPrimary(stun)) && strings.Contains(offer, "\r\n"+trickleAttribute), relay...)
+	if err == nil && bounded {
+		fixed := strings.Contains(offer, "\r\n"+directPortAttribute)
+		if fixed || strings.Contains(offer, "\r\n"+directLoopbackAttribute) {
+			p.network.directHost = &directHostLease{
+				sockets: make(map[netip.Addr]*directHostSocket), onlyLoopback: !fixed,
+			}
+		}
+	}
+	return p, err
 }
 
 const primaryDNS = "gateway.example.invalid:443"
@@ -115,8 +133,14 @@ func linkOnNetwork(stun, ifacePrefix, preference string, thorough bool, base tra
 func newLinkOnNetwork(stun, ifacePrefix, preference string, thorough bool, base transport.Net, mayMap bool) (*Link, error) {
 	return configuredLink(stun, ifacePrefix, preference, thorough, base, noTCP, mayMap)
 }
-func configuredLink(stun, ifacePrefix, preference string, thorough bool, base transport.Net, role tcpRole, mayMap bool) (*Link, error) {
+func configuredLink(stun, ifacePrefix, preference string, thorough bool, base transport.Net, role tcpRole, mayMap bool, relay ...*relayOption) (*Link, error) {
 	var s w.SettingEngine
+	only := len(relay) > 0 && relay[0].only
+	if only {
+		role = noTCP
+		mayMap = false
+		stun = ""
+	}
 	planner := newPathPlanner()
 	network, err := networkForLink(base, ifacePrefix, planner)
 	if err != nil {
@@ -139,24 +163,27 @@ func configuredLink(stun, ifacePrefix, preference string, thorough bool, base tr
 	}
 	s.SetICETimeouts(5*time.Second, 25*time.Second, time.Second)
 	if network.primary != "" {
-		s.SetICEMaxBindingRequests(18)
+		s.SetICEMaxBindingRequests(20)
 	} else {
 		s.SetICEMaxBindingRequests(12)
 	}
 	s.SetSrflxAcceptanceMinWait(100 * time.Millisecond)
 	s.SetPrflxAcceptanceMinWait(150 * time.Millisecond)
-	// Full discovery allows a fifth first-party request at 1.65 s.
+	// Full discovery allows a fifth first-party request at 1.50 s.
 	// Third-party endpoints keep the standard RTO and three sends.
 	gather := 1200 * time.Millisecond
 	if thorough {
 		gather = 2100 * time.Millisecond
 	}
 	s.SetSTUNGatherTimeout(gather)
-	// Trickle-capable answering desktops race the existing alternate STUN
-	// endpoint immediately. Don't wait for a full viewer retry to advertise it.
-	cfg := w.Configuration{ICEServers: discoveryServers(stun, thorough || mayMap)}
+	// Mobile NAT may block one STUN destination. Race the existing alternate
+	// on the first scoped cellular offer without starting relay or opening TCP.
+	cfg := w.Configuration{ICEServers: discoveryServers(stun, thorough || mayMap || network.cellular && preference != "tailscale")}
 	// An idle desktop may not advance the NACK history for seconds.
 	// Never repeat a request for an obsolete frame indefinitely.
+	if len(relay) > 0 {
+		relay[0].apply(&s, &cfg)
+	}
 	media := new(w.MediaEngine)
 	if err = media.RegisterDefaultCodecs(); err != nil {
 		return nil, err
@@ -177,6 +204,10 @@ func configuredLink(stun, ifacePrefix, preference string, thorough bool, base tr
 		network.lease = newPortSession(!thorough)
 	}
 	p := &Link{passive: passive, network: network, planner: planner, thorough: thorough, micQ: make(chan []byte, 48), inputQ: make(chan inputPacket, 64), pc: pc, opened: make(chan struct{}), done: make(chan struct{}), incoming: make(chan []byte, 2)}
+	if len(relay) > 0 {
+		p.node = relay[0].id
+		p.privateOnly = only
+	}
 	p.wire.origin = time.Now()
 	p.vid.packets = make(chan receivedVideo, videoQueueSize)
 	// Ask the host encoder for a clean frame on a path change. The initial
@@ -335,7 +366,7 @@ func (p *Link) beginLocal(d w.SessionDescription) (*localGather, error) {
 	// a public mapping is already available. Keep gathering for slower NICs.
 	mapped := make(chan time.Time, 1)
 	p.pc.OnICECandidate(func(c *w.ICECandidate) {
-		if !p.thorough && usableMapping(c) {
+		if (!p.thorough || p.network.cellular) && usableMapping(c) {
 			select {
 			case mapped <- time.Now():
 			default:
@@ -356,8 +387,17 @@ func (p *Link) finishLocal(g *localGather) (string, error) {
 	grace, limit := 250*time.Millisecond, 2500*time.Millisecond
 	if p.updates.requested {
 		grace, limit = 0, 42*time.Millisecond
+		// Give a cold mobile offer a chance to carry its public mapping.
+		// Warm preparation time is already deducted below. Never hold answers.
+		if g.kind == w.SDPTypeOffer && p.network.cellular && p.network.preference != "tailscale" {
+			limit = 140 * time.Millisecond
+		}
 	}
-	if !awaitCandidates(g.ready, g.mapped, p.done, grace, limit-time.Since(g.started)) {
+	mapped := g.mapped
+	if p.thorough && !p.updates.requested {
+		mapped = nil
+	}
+	if !awaitCandidates(g.ready, mapped, p.done, grace, limit-time.Since(g.started)) {
 		return "", errors.New("closed")
 	}
 	select {
@@ -366,12 +406,17 @@ func (p *Link) finishLocal(g *localGather) (string, error) {
 	default:
 	}
 	l := p.pc.LocalDescription()
-	if l == nil || (!p.updates.requested && !strings.Contains(l.SDP, "a=candidate:")) {
+	// A registered loopback listener can receive checks without publishing its address.
+	loopbackAnswer := g.kind == w.SDPTypeAnswer && p.network.directLoopbackReady.Load()
+	if l == nil || (!p.updates.requested && !loopbackAnswer && !strings.Contains(l.SDP, "a=candidate:")) {
 		return "", errors.New("no ICE candidates")
 	}
 	hints := ""
 	if p.thorough && g.kind == w.SDPTypeOffer {
 		hints = retryAttribute
+	}
+	if p.node != "" && g.kind == w.SDPTypeOffer {
+		hints += nodeAttribute + p.node + "\r\n"
 	}
 	if p.updates.requested {
 		p.startUpdates()
@@ -382,6 +427,11 @@ func (p *Link) finishLocal(g *localGather) (string, error) {
 	}
 	if g.kind == w.SDPTypeOffer || p.planner.enabled.Load() {
 		hints += routingAttribute
+	}
+	if g.kind == w.SDPTypeOffer {
+		hints += p.direct.listenerRequest(p.network)
+	} else if loopbackAnswer {
+		hints += directLoopbackAttribute
 	}
 	if len(l.SDP)+len(hints) <= 48000 {
 		return strings.Replace(l.SDP, "\r\nm=", "\r\n"+hints+"m=", 1), nil
@@ -444,6 +494,7 @@ func (p *Link) Offer() (string, error) {
 	if !p.offered.CompareAndSwap(false, true) {
 		return "", errors.New("offer already consumed")
 	}
+	p.startDirectLookup()
 	if e := p.PrepareOffer(); e != nil {
 		return "", e
 	}
@@ -477,11 +528,34 @@ func (p *Link) Accept(answer string) error {
 	if len(answer) > 48000 {
 		return errors.New("invalid answer")
 	}
+	lines := snapshotLines(answer, nil, true)
+	p.finishDirectLookup()
+	resolved := p.direct.hasResolvedAddress()
+	trickle := p.updates.requested && strings.Contains(answer, "\r\n"+trickleAttribute)
+	// ICE can start as soon as the answer is set. Give accepted direct
+	// candidates time to enter the checklist without recording rejected ones.
+	if resolved {
+		p.network.setDirectPending(true)
+		if pending := p.holdDirectRoutes(); pending != nil {
+			defer p.network.installingDirect.CompareAndSwap(pending, nil)
+		}
+	}
 	// Commit negotiated capabilities only after Pion accepts this answer.
 	if err := p.pc.SetRemoteDescription(w.SessionDescription{Type: w.SDPTypeAnswer, SDP: answer}); err != nil {
+		if resolved {
+			p.network.setDirectPending(false)
+		}
 		return err
 	}
-	if p.updates.requested && !strings.Contains(answer, "\r\n"+trickleAttribute) {
+	p.addTailnetCandidates(lines)
+	if strings.Contains(answer, "\r\n"+directLoopbackAttribute) {
+		p.network.peerLoopbackReady.Store(true)
+	}
+	p.addDirectCandidates(p.direct.candidates(p.network, lines))
+	if resolved && (!trickle || p.direct.usesManualPort()) {
+		p.network.setDirectPending(false)
+	}
+	if p.updates.requested && !trickle {
 		p.updates.Lock()
 		p.updates.enabled = false
 		p.updates.Unlock()
@@ -489,7 +563,7 @@ func (p *Link) Accept(answer string) error {
 	if p.network != nil && p.network.tcp != nil {
 		s := p.network.tcp
 		s.mu.Lock()
-		s.confirmed = p.updates.requested && strings.Contains(answer, "\r\n"+tcpAttribute) && strings.Contains(answer, "\r\n"+trickleAttribute)
+		s.confirmed = trickle && strings.Contains(answer, "\r\n"+tcpAttribute)
 		s.mu.Unlock()
 	}
 	p.planner.enabled.Store(strings.Contains(answer, "\r\n"+routingAttribute))
@@ -604,6 +678,9 @@ func (p *Link) Close() {
 			p.network.lease.cancel()
 		}
 		_ = p.pc.Close()
+		if p.network != nil {
+			p.network.releaseDirectHost()
+		}
 		if p.passive != nil {
 			_ = p.passive.Close()
 		}

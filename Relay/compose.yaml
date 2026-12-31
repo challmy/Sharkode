@@ -1,0 +1,15 @@
+services:
+  relay:
+    build: .
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:mode=1777,size=16m
+    volumes:
+      - state:/relay
+      - ./tls:/tls:ro
+volumes:
+  state:

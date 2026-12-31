@@ -115,3 +115,21 @@ func TestPublicMappingEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestFirstMobileDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		scope, preference string
+		servers           int
+	}{
+		{"pdp_ip0", "auto", 4}, {"=rmnet_data0", "auto", 4}, {"", "auto", 3}, {"en", "auto", 3}, {"=rmnet_data0", "tailscale", 3},
+	} {
+		p, err := NewViewerLink("stun:"+primaryDNS, tc.scope, tc.preference, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		if got := len(p.pc.GetConfiguration().ICEServers); got != tc.servers || p.thorough || p.network.tcp != nil {
+			t.Fatal(tc, got)
+		}
+	}
+}

@@ -1,7 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 
-@MainActor final class MacSurface: DesktopSurface {
+@MainActor final class MacSurface: DesktopSurface, PilotInAppSurface {
   private(set) var driver: WindowDriver
   var name: String { driver.ref.name }
   let withImage: Bool
@@ -14,6 +14,89 @@ import Carbon.HIToolbox
     let input: [UInt32]
     var query: String?
   }
+  private struct Dialog {
+    let root: AXUIElement
+    let labels: [PilotFrame.Item]
+    let buttons: [Int: AXUIElement]
+  }
+  private var dialog: Dialog?
+  private var confirmedDialog: AXUIElement?
+
+  private func inspectDialog(_ root: AXUIElement) throws -> Dialog {
+    var queue = [root]
+    var labels = [PilotFrame.Item]()
+    var buttons = [Int: AXUIElement]()
+    var seen = Set<AXUIElement>()
+    let limit = ContinuousClock.now.advanced(by: .milliseconds(500))
+    while !queue.isEmpty {
+      try Task.checkCancellation()
+      guard queue.count + seen.count <= 140, ContinuousClock.now < limit else {
+        throw LabError("弹窗内容仍在变化，未点击")
+      }
+      let element = queue.removeFirst()
+      guard seen.insert(element).inserted else { continue }
+      guard !AX.secure(element) else { throw LabError("请手动处理受保护的弹窗") }
+      let role = AX.attr(element, kAXRoleAttribute) as? String ?? ""
+      let isButton = role == "AXButton"
+      if isButton || role == "AXStaticText" || CFEqual(element, root) {
+        var label = AX.name(element)
+        if role == "AXStaticText", let value = AX.attr(element, kAXValueAttribute) as? String {
+          label = value
+        }
+        guard label.count < 600 else { throw LabError("未能完整核对弹窗内容") }
+        if !label.isEmpty {
+          let id = labels.count + 1
+          let enabled = isButton && AX.attr(element, kAXEnabledAttribute) as? Bool == true
+          labels.append(.init(id: id, role: enabled ? "AXButton" : "text", label: label))
+          if enabled { buttons[id] = element }
+        }
+      }
+      if !isButton {
+        let nodes = AX.attr(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        queue.append(contentsOf: nodes.prefix(141))
+      }
+    }
+    guard !buttons.isEmpty else { throw LabError("无法确认弹窗中的可用按钮") }
+    return Dialog(root: root, labels: labels, buttons: buttons)
+  }
+
+  private func pressDialog(_ step: DesktopStep, in frame: PilotFrame) async throws {
+    try Task.checkCancellation()
+    guard case .click(let id) = step, frame.window == driver.ref, let observed = dialog,
+      frame.items == observed.labels, let button = observed.buttons[id],
+      let root = driver.dialog(), CFEqual(root, observed.root),
+      confirmedDialog.map({ !CFEqual($0, root) }) ?? true,
+      !IsSecureEventInputEnabled(), NSEvent.pressedMouseButtons == 0
+    else { throw LabError("确认框或焦点已变化，未执行") }
+    let fresh = try inspectDialog(root)
+    let item = try frame.item(id)
+    let details = fresh.labels.filter { $0.role == "text" }.map(\.label).joined(separator: "\n")
+    guard fresh.labels == observed.labels, fresh.buttons[id].map({ CFEqual(button, $0) }) == true,
+      fresh.labels.filter({ $0.role == "AXButton" && $0.label == item.label }).count == 1,
+      ContinuationPolicy.allowsDialog(item.label, details: details, goal: userGoal)
+    else { throw LabError("未核对到与你指令一致的弹窗操作，未点击") }
+    let rect = try PilotAX.frame(button, limit: 32768)
+    let bounds = try PilotAX.frame(root, limit: 32768)
+    let point = CGPoint(x: rect.midX, y: rect.midY)
+    var pid: pid_t = 0
+    guard bounds.contains(point), AXUIElementGetPid(button, &pid) == .success, pid == driver.ref.pid,
+      driver.dialogExposed(at: point, bounds: bounds), driver.dialog().map({ CFEqual(root, $0) }) == true
+    else { throw LabError("确认框被其他窗口覆盖或已变化，未点击") }
+    try Task.checkCancellation()
+    // Never send a coordinate click or Return to a document behind a sheet.
+    beginNavigation()
+    confirmedDialog = root
+    guard AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else {
+      throw LabError("应用未确认接收弹窗操作，未重试")
+    }
+    for _ in 0..<10 {
+      try await Task.sleep(for: .milliseconds(60))
+      guard driver.dialog().map({ CFEqual(root, $0) }) == true else { return }
+    }
+    throw LabError("已点击确认，窗口还在处理，未重复操作")
+  }
+
+  private var searchGoal:String {userGoal}
   private var search: SearchFocus?
   private var searchWritten = false
   private static func activity() -> [UInt32] {
@@ -30,7 +113,7 @@ import Carbon.HIToolbox
     else { throw LabError("搜索框焦点已变化，已停止。") }
   }
   private func enterSearch(_ text: String, focus: SearchFocus) async throws {
-    guard !searchWritten, SearchField.permits(text, goal: userGoal) else {
+    guard !searchWritten, SearchField.permits(text, goal: searchGoal) else {
       throw LabError("未能核对原指令中的搜索词，未输入。")
     }
     try checkSearch(focus)
@@ -56,7 +139,7 @@ import Carbon.HIToolbox
     return ["搜索", "搜索框", "查找", "search", "find"].contains(name)
   }
   private func replaceNativeSearch(_ text: String) async throws -> Bool {
-    guard SearchField.permits(text, goal: userGoal), !searchWritten, !IsSecureEventInputEnabled(),
+    guard SearchField.permits(text, goal: searchGoal), !searchWritten, !IsSecureEventInputEnabled(),
       let field = AX.element(driver.root, kAXFocusedUIElementAttribute), Self.searchEditor(field),
       let parent = AX.element(field, kAXWindowAttribute), CFEqual(parent, driver.window),
       let prior = AX.attr(field, kAXValueAttribute) as? String
@@ -96,10 +179,34 @@ import Carbon.HIToolbox
     }
     throw LabError("未能核对搜索框内容，未按回车。")
   }
+  func reveal(_ item: PilotFrame.Item, in frame: PilotFrame) async throws {
+    try ready()
+    guard frame.window == driver.ref, driver.ref.unchanged(), driver.dialog() == nil,
+      item.center?.count == 2, !IsSecureEventInputEnabled(), NSEvent.pressedMouseButtons == 0
+    else { throw LabError("窗口或输入状态已变化，未悬停") }
+    let p = try WindowRef.point(item.cx,item.cy,in:driver.ref.box)
+    _ = try await driver.readyHit(p)
+    try Task.checkCancellation()
+    guard driver.valid(), driver.ref.unchanged(), driver.exposed(p), NSEvent.pressedMouseButtons == 0,
+      let move = CGEvent(mouseEventSource:nil,mouseType:.mouseMoved,mouseCursorPosition:p,mouseButton:.left)
+    else { throw LabError("目标不可见，未悬停") }
+    move.flags = []
+    move.post(tap:.cghidEventTap)
+    PilotEvent.log("item.hover")
+    try await Task.sleep(for:.milliseconds(180))
+  }
+
+  func submitLocal(_ query: String, in frame: PilotFrame) async throws -> Bool {
+    guard frame.window == driver.ref, driver.ref.unchanged(), driver.dialog() == nil,
+      !searchWritten, menuRoot == nil else { return false }
+    return try await searchOnce(query) != nil
+  }
+
   func searchOnce(_ query: String) async throws -> String? {
-    guard withImage, SearchField.permits(query, goal: userGoal), !IsSecureEventInputEnabled() else {
+    guard withImage, SearchField.permits(query, goal: searchGoal), !IsSecureEventInputEnabled() else {
       return nil
     }
+    guard !searchWritten else { return nil }
     // Only scan native controls, then inspect a single toolbar crop when needed.
     // No full-window OCR, model upload or caret sampling for a literal search.
     _ = try await readOnce(nativeOnly: true)
@@ -109,14 +216,22 @@ import Carbon.HIToolbox
       guard let hit = try? driver.hit(p),
         CFEqual(hit, field.obj) || Self.belongs(hit, to: field.obj)
       else { return nil }
-      try await click(p)
-      try await Task.sleep(for: .milliseconds(70))
+      if PilotClickProbe.shared.enabled {
+        try await previewClick(.local(p, source: "系统控件", label: field.name, window: driver.ref))
+      }
+      try await click(p, expected: field)
+      for delay in [40, 70, 120, 180] {
+        try await Task.sleep(for: .milliseconds(delay))
+        try ready()
+        if let now = AX.element(driver.root, kAXFocusedUIElementAttribute), CFEqual(field.obj,now) { break }
+      }
       guard let now = AX.element(driver.root, kAXFocusedUIElementAttribute),
         CFEqual(field.obj, now), try await replaceNativeSearch(query)
       else { throw LabError("未能确认搜索框焦点。") }
     } else {
-      guard inputs.isEmpty, let unit = try await SearchField.toolbar(driver.capture())
-      else {
+      guard inputs.isEmpty else { return nil }
+      let image = try await driver.snapshot()
+      guard let unit = try await SearchField.toolbar(image.png) else {
         PilotEvent.log("search.noUniqueLens")
         return nil
       }
@@ -125,12 +240,26 @@ import Carbon.HIToolbox
       guard let hit = try? driver.hit(p), let role = AX.attr(hit, kAXRoleAttribute) as? String,
         ["AXWindow", "AXGroup", "AXWebArea", "AXScrollArea"].contains(role)
       else { return nil }
-      try await click(p, toolbarSearch: true)
-      guard let focus = search else { throw LabError("搜索框未取得焦点。") }
-      try await enterSearch(query, focus: focus)
-      guard let confirmed = search, confirmed.query == query else { throw LabError("未确认搜索词。") }
-      try checkSearch(confirmed)
-      search = nil
+      if PilotClickProbe.shared.enabled {
+        try await previewClick(.local(p, source: "本机图标识别", label: "搜索框",
+          window: driver.ref, snapshot: image))
+      }
+      try await click(p, toolbarSearch: true, original: image.png)
+      // A custom toolbar may mount a native editor only after the first click.
+      try await Task.sleep(for: .milliseconds(70))
+      try ready()
+      if let field = AX.element(driver.root,kAXFocusedUIElementAttribute) {
+        search = nil
+        guard Self.searchEditor(field), let rect = try? PilotAX.frame(field,limit:32768),
+          rect.insetBy(dx:-12,dy:-8).contains(p), try await replaceNativeSearch(query)
+        else { throw LabError("未能确认点击位置的搜索框，未提交。") }
+      } else {
+        guard let focus = search else { throw LabError("搜索框未取得焦点。") }
+        try await enterSearch(query, focus: focus)
+        guard let confirmed = search, confirmed.query == query else { throw LabError("未确认搜索词。") }
+        try checkSearch(confirmed)
+        search = nil
+      }
     }
     try ready()
     try driver.navigationKey("return")
@@ -144,10 +273,11 @@ import Carbon.HIToolbox
     let name: String
   }
   private let followsNewWindows: Bool
-  private var transition: (known: Set<CGWindowID>, time: ContinuousClock.Instant)?
+  private var parents = [WindowRef]()
+  private var transition: (known: Set<CGWindowID>, time: ContinuousClock.Instant, input: [UInt32])?
   private func beginNavigation() {
     guard followsNewWindows else { return }
-    transition = driver.ref.windowIDs().map { ($0, .now) }
+    transition = driver.ref.windowIDs().map { ($0, .now, Self.activity()) }
   }
   private var completeScan = false
   private var lastEntry: (AXUIElement, String, Int?)?
@@ -161,15 +291,209 @@ import Carbon.HIToolbox
     }
     return false
   }
+  func verifyForm(_ values: [String: String], in frame: PilotFrame) throws -> Bool {
+    try ready()
+    let result = Self.matchesForm(values, in: frame) { nodes[$0]?.obj }
+    try ready()
+    return result
+  }
+  static func matchesForm(
+    _ values: [String: String], in frame: PilotFrame, node: (Int) -> AXUIElement?
+  ) -> Bool {
+    for (label, value) in values {
+      let matches = frame.items.filter { $0.isFormEditor && $0.label == label }
+      guard matches.count == 1, let item = matches.first, let field = node(item.id),
+        !AX.secure(field), AX.isEditor(field), Self.title(field) == label,
+        AX.attr(field, kAXValueAttribute) as? String == value
+      else { return false }
+    }
+    return !values.isEmpty
+  }
+  // WebKit may expose the same cells via rows, columns and the header group.
+  // Deduplicate the AX references before the traversal budget is charged.
+  static func appendChildren(
+    _ obj: AXUIElement, to queue: inout [AXUIElement], seen: inout Set<AXUIElement>
+  ) -> Bool {
+    guard let children = AX.attr(obj, kAXChildrenAttribute) as? [AXUIElement] else { return true }
+    for child in children {
+      if !seen.insert(child).inserted { continue }
+      guard queue.count < 1000 else { return false }
+      queue.append(child)
+    }
+    return true
+  }
+
+  private static func headerText(_ cell: AXUIElement) -> String? {
+    guard AX.attr(cell, kAXRoleAttribute) as? String == "AXCell",
+      let texts = AX.attr(cell, kAXChildrenAttribute) as? [AXUIElement],
+      texts.count == 1, let label = texts.first,
+      AX.attr(label, kAXRoleAttribute) as? String == "AXStaticText",
+      let text = AX.attr(label, kAXValueAttribute) as? String,
+      !text.isEmpty, text.count <= 48
+    else { return nil }
+    return text
+  }
+
+  private static func columnTitle(_ element: AXUIElement, fallback: String) -> String {
+    guard fallback.isEmpty || ParameterGrid.column(fallback) != nil,
+      let cell = AX.element(element, kAXParentAttribute),
+      AX.attr(cell, kAXRoleAttribute) as? String == "AXCell",
+      let headers = AX.attr(cell, "AXColumnHeaderUIElements") as? [AXUIElement],
+      !headers.isEmpty
+    else { return fallback }
+    guard headers.count == 1, let header = headers.first,
+      let title = headerText(header), let kind = ParameterGrid.column(title),
+      fallback.isEmpty || ParameterGrid.column(fallback) == kind
+    else { return "" }
+    return fallback.isEmpty ? title : fallback
+  }
+
+  static func allRows(_ rows: [AXUIElement], in table: AXUIElement) -> Bool {
+    guard let all = AX.attr(table, kAXRowsAttribute) as? [AXUIElement],
+      rows.allSatisfy({ r in all.contains(where: { CFEqual($0, r) }) })
+    else { return false }
+    if all.count == rows.count { return true }
+    // A missing data row, including a virtualized offscreen row, is never
+    // equivalent to a header. Only discount an explicitly linked static row.
+    guard all.count == rows.count + 1, let first = all.first,
+      !rows.contains(where: { CFEqual($0, first) }),
+      let headers = AX.attr(table, "AXColumnHeaderUIElements") as? [AXUIElement],
+      let cells = AX.attr(first, kAXChildrenAttribute) as? [AXUIElement],
+      cells.count == headers.count, (2...12).contains(cells.count),
+      cells.allSatisfy({ cell in
+        headerText(cell) != nil && headers.contains(where: { CFEqual($0, cell) })
+      })
+    else { return false }
+    return true
+  }
+
+  // Only pair fields with a common AXRow in the same named table. Never
+  // derive row membership from the onscreen order of repeated labels.
+  static func parameters(_ items: [PilotFrame.Item], node: (Int) -> AXUIElement?) -> ParameterGrid?
+  {
+    var table: AXUIElement?
+    var rows = [AXUIElement]()
+    var keys = [Int: (Int, String)]()
+    var values = [Int: (Int, String)]()
+    for item in items where item.isFormEditor {
+      if ParameterGrid.named(item.label) { return nil }
+      guard let column = ParameterGrid.column(item.label) else { continue }
+      guard let element = node(item.id), !AX.secure(element), AX.isEditor(element),
+        title(element) == item.label
+      else { return nil }
+      var parent = element
+      var row: AXUIElement?
+      var owner: AXUIElement?
+      for _ in 0..<7 {
+        guard let ancestor = AX.element(parent, kAXParentAttribute) else { break }
+        parent = ancestor
+        let role = AX.attr(parent, kAXRoleAttribute) as? String
+        if role == "AXRow" {
+          if row != nil { return nil }
+          row = parent
+        }
+        if role == "AXTable" {
+          owner = parent
+          break
+        }
+        if role == "AXWindow" { break }
+      }
+      guard let row, let owner, ParameterGrid.named(AX.name(owner)),
+        table.map({ CFEqual($0, owner) }) ?? true,
+        let text = AX.attr(element, kAXValueAttribute) as? String
+      else { return nil }
+      table = owner
+      let index = rows.firstIndex(where: { CFEqual($0, row) }) ?? rows.count
+      if index == rows.count { rows.append(row) }
+      if column == .key {
+        guard keys[index] == nil else { return nil }
+        keys[index] = (item.id, text)
+      } else {
+        guard values[index] == nil else { return nil }
+        values[index] = (item.id, text)
+      }
+    }
+    guard let table, (1...12).contains(rows.count),
+      allRows(rows, in: table)
+    else { return nil }
+    var result = [ParameterGrid.Row]()
+    for i in rows.indices {
+      guard let k = keys[i], let v = values[i] else { return nil }
+      result.append(.init(keyID: k.0, valueID: v.0, key: k.1, value: v.1))
+    }
+    return ParameterGrid(rows: result)
+  }
+
   func newTurn() {
+    dialog = nil
     transition = nil
     lastEntry = nil
     search = nil
     searchWritten = false
   }
+  // Only the host can rebind a surface, after verifying the application the
+  // user named. Discard every object whose identity belonged to the old view.
+  func replaceDriver(_ next: WindowDriver) throws {
+    try Task.checkCancellation()
+    guard followsNewWindows, next.valid() || next.dialog() != nil, WindowRef.supported(next.ref.bundle) else {
+      throw LabError("没有确认新的前台窗口，已停止")
+    }
+    parents.removeAll()
+    newTurn()
+    nodes.removeAll()
+    menus.removeAll()
+    menuRoot = nil
+    visualTargets.removeAll()
+    navigationGroups.removeAll()
+    cachedVisual = nil
+    lastEncoded = nil
+    completeScan = false
+    driver = next
+  }
+
+  func selectedText() throws -> String {
+    try ready()
+    guard !IsSecureEventInputEnabled(),
+      let field = AX.element(driver.root, kAXFocusedUIElementAttribute), !AX.secure(field),
+      let parent = AX.element(field, kAXWindowAttribute), CFEqual(parent, driver.window),
+      let selection = AX.attr(field, kAXSelectedTextAttribute) as? String, !selection.isEmpty
+    else { throw LabError("无法取得这个窗口中的选中文字") }
+    try ready()
+    return selection
+  }
+
+  func insertMaterial(_ text: String, in frame: PilotFrame) async throws {
+    try ready()
+    let focused = frame.items.filter { $0.role.hasSuffix(" focused") }
+    guard frame.window == driver.ref, menuRoot == nil, !IsSecureEventInputEnabled(),
+      focused.count == 1, let item = focused.first, let node = nodes[item.id],
+      item.isWorkbenchEditor,
+      let field = try driver.focusedEditor(), CFEqual(node.obj, field),
+      AX.caret(field) != nil, Self.title(field) == node.name,
+      try PilotAX.frame(field, limit: 32768) == node.rect,
+      AX.attr(field, kAXRoleAttribute) as? String == "AXTextArea" || Command.allowedTyping(text)
+    else { throw Reobserve(reason: "请先聚焦一个普通编辑区，未粘贴内容") }
+    let caret = AX.caret(field)
+    lastEntry = (field, text, caret)
+    // Paste multiline data atomically. Never turn line breaks into key events.
+    if !Command.allowedTyping(text) {
+      guard CFEqual(try driver.field(), field), AX.caret(field) == caret else {
+        throw LabError("输入位置变化，未写入")
+      }
+      try await driver.paste([text as NSString])
+    } else {
+      try await driver.type(text, into: field)
+    }
+    try Task.checkCancellation()
+    guard try await verifyInsertion(text) else {
+      throw LabError("已尝试写入，未能核对完整正文，不会重试或提交")
+    }
+  }
   private var nodes = [Int: Node]()
   private var visualTargets = [Int: LocalVision.Label]()
-  private var cachedVisual: (Data, [LocalVision.Label])?
+  private var cachedVisual: (Data, PilotLocator.Scan, [LocalVision.Label])?
+  private(set) var ocrFailures = 0
+  private(set) var emptyScans = 0
   private var lastEncoded: (png: Data, jpeg: Data?)?
   private var navigationGroups = [String]()
   static func menuHint(group: String, item: String) -> String? {
@@ -181,14 +505,34 @@ import Carbon.HIToolbox
     return group + " → " + item
   }
   // Never invalidate the executor's AX map while it is waiting for a token.
-  // This check reads focus only. Pixel capture happens at action boundaries.
+  // Sample only the authorized window. Samples remain local and never become action targets.
+  func sceneChanged(since frame: PilotFrame) async throws -> Bool {
+    guard let original = frame.image, frame.window == driver.ref, menuRoot == nil,
+      dialog == nil, let fresh = try? await driver.snapshot(retry: false) else { return false }
+    try checkWhilePlanning()
+    return await Task.detached(priority: .utility) {
+      PilotClickPlan.sceneChanged(original, fresh.png)
+    }.value
+  }
+
   func checkWhilePlanning() throws {
     try Task.checkCancellation()
+    if let dialog {
+      guard driver.dialog().map({ CFEqual($0, dialog.root) }) == true,
+        !IsSecureEventInputEnabled() else { throw LabError("确认框已变化，已停止") }
+      return
+    }
+    if driver.dialog() != nil {
+      throw Reobserve(reason: "当前文稿已弹出对话框，重新读取弹窗")
+    }
     guard driver.app.isActive, !driver.app.isTerminated,
       let focused = AX.element(driver.root, kAXFocusedWindowAttribute),
       CFEqual(focused, driver.window),
       (AX.attr(driver.window, "AXSheets") as? [AXUIElement] ?? []).isEmpty
-    else { throw LabError("已切换窗口，之前的操作已停下。") }
+    else {
+      if try refreshGeometry() { throw Reobserve(reason: "同应用目标窗口已变化，重新读取") }
+      throw LabError("已切换窗口，之前的操作已停下。")
+    }
     if let input = AX.element(driver.root, kAXFocusedUIElementAttribute), AX.secure(input) {
       throw LabError("当前是受保护的输入框，已停下。")
     }
@@ -235,11 +579,48 @@ import Carbon.HIToolbox
     self.cursor = cursor
   }
   typealias AX = WindowDriver
-  static func title(_ obj: AXUIElement) -> String {
+  // Native forms often expose a separate static label instead of naming
+  // the editor. Do not derive names from user-entered values or proximity.
+  static func title(_ obj: AXUIElement, role knownRole: String? = nil) -> String {
     let name = AX.name(obj)
+    let role = knownRole ?? AX.attr(obj, kAXRoleAttribute) as? String
+    if role == "AXTextField" || role == "AXTextArea" {
+      guard !AX.secure(obj) else { return "" }
+      let hint = AX.attr(obj, kAXPlaceholderValueAttribute) as? String ?? ""
+      let fallback = name.isEmpty ? hint : name
+      guard let label = AX.element(obj, kAXTitleUIElementAttribute) else {
+        return columnTitle(obj, fallback: fallback)
+      }
+      // Don't mask a sensitive direct name or a search field with a caption.
+      guard
+        [name, hint].allSatisfy({
+          $0.isEmpty || $0 == "输入框"
+            || PilotFrame.Item(id: 0, role: "AXTextField", label: $0).isFormEditor
+        })
+      else { return "" }
+      var fieldPID: pid_t = 0
+      var labelPID: pid_t = 0
+      guard AXUIElementGetPid(obj, &fieldPID) == .success,
+        AXUIElementGetPid(label, &labelPID) == .success,
+        fieldPID > 0, fieldPID == labelPID, !AX.secure(label),
+        AX.attr(label, kAXRoleAttribute) as? String == "AXStaticText"
+      else { return "" }
+      if let linked = AX.attr(label, kAXServesAsTitleForUIElementsAttribute) {
+        guard let fields = linked as? [AXUIElement], fields.count == 1, CFEqual(fields[0], obj)
+        else { return "" }
+      }
+      let raw = AX.attr(label, kAXValueAttribute) as? String ?? AX.name(label)
+      let caption = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        .trimmingCharacters(in: CharacterSet(charactersIn: "*＊:： "))
+      guard (1...48).contains(caption.count), Command.allowedTyping(caption) else { return "" }
+      if !name.isEmpty && name != "输入框" && name != hint && Launch.key(name) != Launch.key(caption) {
+        return ""
+      }
+      return columnTitle(obj, fallback: caption)
+    }
     if !name.isEmpty { return name }
     if let hint = AX.attr(obj, kAXPlaceholderValueAttribute) as? String { return hint }
-    if AX.attr(obj, kAXRoleAttribute) as? String == "AXStaticText" {
+    if role == "AXStaticText" {
       return AX.attr(obj, kAXValueAttribute) as? String ?? ""
     }
     return ""
@@ -261,19 +642,30 @@ import Carbon.HIToolbox
       current != old
     else { return false }
     let changed = !current.sameWindow(as: old)
+    var returning = false
     if changed {
-      guard let transition,
-        old.acceptsNewWindow(
-          current, existing: transition.known, elapsed: transition.time.duration(to: .now))
+      returning = parents.last?.sameWindow(as: current) == true
+      guard let transition, NSEvent.pressedMouseButtons == 0, !IsSecureEventInputEnabled(),
+        old.follows(current, existing: transition.known, elapsed: transition.time.duration(to: .now),
+          uninterrupted: transition.input == Self.activity(), parent: parents.last,
+          childGone: returning && current.windowIDs()?.contains(old.id) == false)
       else {
+        PilotJournal.current?.event("窗口来源未确认", transition == nil ? "没有导航记录" : "窗口来源、输入或时间不符")
         throw LabError("目标窗口已切换，任务已停止。")
       }
     }
     let updated = try WindowDriver(current)
-    guard updated.valid(), changed || CFEqual(updated.window, driver.window) else {
+    guard updated.valid() || updated.dialog() != nil, changed || CFEqual(updated.window, driver.window) else {
       throw LabError("无法核对新窗口，任务已停止。")
     }
-    if changed { newTurn() }
+    if changed {
+      if returning { parents.removeLast() }
+      else { parents = Array(parents.suffix(5)) + [old] }
+      PilotJournal.current?.event(returning ? "回到父窗口" : "跟随同应用新窗口", current.name)
+      newTurn()
+      navigationGroups.removeAll()
+      completeScan = false
+    }
     visualTargets.removeAll()
     cachedVisual = nil
     lastEncoded = nil
@@ -318,9 +710,25 @@ import Carbon.HIToolbox
   private func readOnce(nativeOnly: Bool = false, matching match: NavigationMatch? = nil)
     async throws -> PilotFrame
   {
-    _ = try refreshGeometry()
+    try Task.checkCancellation()
+    if driver.dialog() == nil { _ = try refreshGeometry() }
+    if let root = driver.dialog() {
+      guard !IsSecureEventInputEnabled() else { throw LabError("请手动处理受保护的弹窗") }
+      let inspected = try inspectDialog(root)
+      newTurn()
+      menuRoot = nil
+      nodes.removeAll()
+      menus.removeAll()
+      visualTargets.removeAll()
+      navigationGroups.removeAll()
+      cachedVisual = nil
+      lastEncoded = nil
+      dialog = inspected
+      return PilotFrame(items: inspected.labels, image: nil, window: driver.ref, isDialog: true)
+    }
+    dialog = nil
     try ready()
-    async let pixels: Data? = withImage && !nativeOnly && match == nil ? driver.capture() : nil
+    async let pixels: PilotSnapshot? = withImage && !nativeOnly && match == nil ? driver.snapshot() : nil
     nodes.removeAll()
     var list = [
       PilotFrame.Item(
@@ -346,6 +754,19 @@ import Carbon.HIToolbox
     completeScan = true
     navigationGroups.removeAll(keepingCapacity: true)
     var queue = [driver.window]
+    var seen: Set<AXUIElement> = [driver.window]
+    // Keep the first trusted tree path for each node. The indices are
+    // observation-local and don't require another AX query per control.
+    var areas = [Int:PilotLocator.Area]()
+    func headers(_ obj: AXUIElement, _ attribute: String) -> [String] {
+      guard let elements = AX.attr(obj, attribute) as? [AXUIElement], elements.count <= 6 else { return [] }
+      return elements.compactMap { h in
+        guard !AX.secure(h) else { return nil }
+        let text = Self.headerText(h) ?? AX.name(h)
+        return !text.isEmpty && text.count <= 48 ? text : nil
+      }
+    }
+    var ancestry: [AXUIElement: (region: Int?, row: Int?)] = [:]
     var i = 0
     // Visual planning can fall back to pixels for deep trees. Never infer a
     // unique input field from a traversal that ran out of time.
@@ -366,11 +787,24 @@ import Carbon.HIToolbox
         completeScan = false
         continue
       }
-      if let children = AX.attr(obj, kAXChildrenAttribute) as? [AXUIElement] {
-        if queue.count + children.count > 1000 { completeScan = false }
-        queue.append(contentsOf: children.prefix(1000 - queue.count))
+      let start = queue.count
+      if !Self.appendChildren(obj, to: &queue, seen: &seen) { completeScan = false }
+      let role = AX.attr(obj, kAXRoleAttribute) as? String ?? ""
+      var path = ancestry[obj] ?? (region: nil, row: nil)
+      if ["AXTable", "AXList", "AXScrollArea", "AXOutline", "AXToolbar", "AXWebArea", "AXDocument", "AXPage", "AXGrid"].contains(role) {
+        path = (i, nil)
+        if let rect = try? PilotAX.frame(obj, limit: 32768) {
+          let win = driver.ref.box
+          let box = rect.offsetBy(dx: -win.minX, dy: -win.minY)
+            .applying(CGAffineTransform(scaleX: 1000/win.width, y: 1000/win.height))
+            .intersection(PilotLocator.canvas)
+          if !box.isEmpty { areas[i] = .init(kind:role, box:box) }
+        }
       }
-      guard let role = AX.attr(obj, kAXRoleAttribute) as? String else { continue }
+      if role == "AXRow" { path.row = i }
+      if path.row != nil || path.region != nil {
+        for child in queue[start...] { ancestry[child] = path }
+      }
       if ["AXToolbar", "AXOutline", "AXTabGroup", "AXSplitGroup"].contains(role),
         navigationGroups.count < 10,
         let rect = try? PilotAX.frame(obj, limit: 32768), rect.intersects(driver.ref.box)
@@ -385,9 +819,10 @@ import Carbon.HIToolbox
         let rect = try? PilotAX.frame(obj, limit: 32768),
         driver.ref.box.contains(CGPoint(x: rect.midX, y: rect.midY))
       else { continue }
-      let label = Self.title(obj)
+      var label = Self.title(obj, role: role)
+      if role == "AXCell", label.isEmpty { label = Self.headerText(obj) ?? "" }
       let editable = ["AXTextArea", "AXTextField", "AXComboBox"].contains(role)
-      guard !label.isEmpty || editable, label.count <= 100 else {
+      guard !label.isEmpty || editable || (role == "AXCell" && path.region != nil), label.count <= 100 else {
         if editable { completeScan = false }
         continue
       }
@@ -415,22 +850,31 @@ import Carbon.HIToolbox
       list.append(
         .init(
           id: id, role: isText ? "text" : role + (focused ? " focused" : ""),
-          label: label.isEmpty ? "输入框" : label,
+          label: label.isEmpty && editable ? "输入框" : label,
           center: [
             Int((rect.midX - driver.ref.box.minX) * 1000 / driver.ref.box.width),
             Int((rect.midY - driver.ref.box.minY) * 1000 / driver.ref.box.height),
-          ], selected: selected))
+          ], selected: selected, bounds: CGRect(
+            x: (rect.minX - driver.ref.box.minX) * 1000 / driver.ref.box.width,
+            y: (rect.minY - driver.ref.box.minY) * 1000 / driver.ref.box.height,
+            width: rect.width * 1000 / driver.ref.box.width,
+            height: rect.height * 1000 / driver.ref.box.height),
+          region: path.region, row: path.row,
+          columns: role == "AXCell" ? headers(obj,"AXColumnHeaderUIElements") : [],
+          rowNames: role == "AXCell" ? headers(obj,"AXRowHeaderUIElements") : [],
+          heading: role == "AXHeading"))
     }
     completeScan = completeScan && i == queue.count
     try ready()
     // A predicted control can be bound by the native scan alone. Keep the
     // normal screenshot/OCR fallback for incomplete or custom-drawn views.
-    let png: Data?
+    let snapshot: PilotSnapshot?
     if let match, withImage, !completeScan || match.target(in: list) == nil {
-      png = try await driver.capture()
+      snapshot = try await driver.snapshot()
     } else {
-      png = try await pixels
+      snapshot = try await pixels
     }
+    let png = snapshot?.png
     visualTargets.removeAll()
     let encoding: Task<Data?, Never>?
     if let png, lastEncoded?.png != png {
@@ -447,47 +891,52 @@ import Carbon.HIToolbox
     defer { encoding?.cancel() }
     // Custom-drawn surfaces often expose a menu bar and no actual controls.
     // Offer observed labels as local click anchors, never as instructions.
-    if let png, menuRoot == nil, nodes.count < 10 || !completeScan {
-      var labels: [LocalVision.Label]
-      if let (cached, results) = cachedVisual, cached == png {
+    var contextLabels = [LocalVision.Label]()
+    var protectedText = [CGRect]()
+    let scan = PilotLocator.scan(list, areas:areas, goal:userGoal, sparse:nodes.count < 10 || !completeScan)
+    if let png, menuRoot == nil, scan != .native {
+      var labels: [LocalVision.Label] = []
+      if let (cached, plan, results) = cachedVisual, cached == png, plan == scan {
         labels = results
       } else {
-        labels = (try? await LocalVision.labels(png)) ?? []
-        try Task.checkCancellation()
-        cachedVisual = (png, labels)
+        do {
+          if case .zoom(let area) = scan {
+            do { labels = try await LocalVision.zoom(png, region:area) }
+            catch { try Task.checkCancellation(); ocrFailures += 1 }
+          }
+          if labels.isEmpty {
+            labels = try await LocalVision.planningLabels(png, dense:PilotGrounding.needsText(list, goal:userGoal))
+          }
+          try Task.checkCancellation()
+          if labels.isEmpty { emptyScans += 1 }
+          cachedVisual = (png, scan, labels)
+        } catch {
+          try Task.checkCancellation()
+          ocrFailures += 1
+        }
       }
       if let match, !match.evidence, match.labels.count == 1, let name = match.labels.first,
-        !labels.contains(where: { DirectNavigation.matchesLabel($0.title, name) && $0.x < 260 })
+        !labels.contains(where: { $0.confidence >= 0.5 && DirectNavigation.matchesLabel($0.title, name) && $0.x < 260 })
       {
         labels += (try? await LocalVision.sidebar(png, title: name)) ?? []
         try Task.checkCancellation()
       }
-      let native = Set(nodes.values.map { Launch.key($0.name) })
-      for label in labels where list.count < 140 && label.title.count <= 42 {
-        let key = Launch.key(label.title)
-        guard !key.isEmpty, !native.contains(key) else { continue }
-        let id = list.count + 1
-        visualTargets[id] = label
-        list.append(.init(id: id, role: "visual", label: label.title, center: [label.x, label.y]))
+      protectedText = labels.compactMap(\.bounds)
+      let firstVisual = list.count
+      contextLabels = PilotGrounding.addLabels(labels, to: &list, goal: userGoal, targets: &visualTargets)
+      for j in firstVisual..<list.count {
+        let point = CGPoint(x:list[j].cx,y:list[j].cy)
+        let containers = areas.filter { $0.value.box.contains(point) }
+        let inner = containers.filter { candidate in
+          containers.allSatisfy { $0.value.box.contains(candidate.value.box) }
+        }
+        if inner.count == 1 { list[j].region = inner.first?.key }
       }
     }
     if let png, menuRoot == nil, PlaybackGlyph.requested(userGoal) {
       let glyphs = await Task.detached(priority: .userInitiated) { PlaybackGlyph.detect(png) }.value
       try Task.checkCancellation()
-      for glyph in glyphs {
-        let center = [glyph.x, glyph.y]
-        if list.contains(where: {
-          ($0.playButton || $0.pauseButton) && $0.near(center, dx: 9, dy: 10)
-        }) {
-          continue
-        }
-        let id = list.count + 1
-        let label = glyph.pause ? "暂停候选" : "播放候选"
-        visualTargets[id] = LocalVision.Label(title: label, x: glyph.x, y: glyph.y)
-        list.append(
-          .init(
-            id: id, role: glyph.pause ? "visualPause" : "visualPlay", label: label, center: center))
-      }
+      PilotGrounding.addGlyphs(glyphs, to: &list, targets: &visualTargets)
     }
     if let png, let encoding { lastEncoded = (png, await encoding.value) }
     let compressed = png == nil ? nil : lastEncoded?.jpeg
@@ -495,12 +944,30 @@ import Carbon.HIToolbox
     guard nativeOnly || list.count > 1 || png != nil else {
       throw LabError("窗口未提供可读控件，请开启「视觉操作」后再试。")
     }
-    var result = PilotFrame(items: list, image: png, upload: compressed, window: driver.ref)
+    var result = PilotFrame(items: list, image: png, upload: compressed, window: driver.ref,
+                            stamp: snapshot?.stamp, contextLabels: contextLabels, protectedText: protectedText, areas: areas)
+    if completeScan, userGoal.contains("=") || userGoal.contains("参数"), menuRoot == nil {
+      result.grid = Self.parameters(list) { nodes[$0]?.obj }
+    }
     if let search {
       try checkSearch(search)
       result.visualSearch = search.query == nil ? .focused : .written
     }
+    PilotJournal.current?.observed(driver.ref, png)
     return result
+  }
+
+  // The realtime model chose keyboard events, not an AX field edit. Web
+  // canvases often have no AX editor at all. Never redirect to another field.
+  func liveType(_ text:String) async throws {
+    try ready()
+    let target=driver
+    try await target.sendCharacters(text) {
+      try self.ready()
+      guard self.driver === target, !IsSecureEventInputEnabled() else {
+        throw Reobserve(reason:"目标已变化或正在安全输入，未确认输入结果")
+      }
+    }
   }
 
   private func inputTarget(in frame: PilotFrame) async throws -> AXUIElement {
@@ -534,7 +1001,55 @@ import Carbon.HIToolbox
     throw Reobserve(reason: "没有取得输入焦点，请先点击目标输入框。")
   }
 
+  func previewIfClick(_ step: DesktopStep, in frame: PilotFrame) async throws {
+    if PilotClickProbe.shared.enabled {
+      switch step {
+      case .point(let x, let y):
+        try await previewClick(PilotClickPlan.point(x, y, frame: frame))
+      case .click(let id):
+        let item = try frame.item(id)
+        let target: CGPoint
+        let source: String
+        if let anchor = visualTargets[id] {
+          target = try WindowRef.point(anchor.x, anchor.y, in: driver.ref.box)
+          source = item.role == "visual" ? "文字锚点" : "图标锚点"
+        } else if let node = nodes[id] {
+          target = CGPoint(x: node.rect.midX, y: node.rect.midY)
+          source = "系统控件"
+        } else {
+          throw LabError("点击诊断 · 已拦截菜单或弹窗操作，没有模型坐标")
+        }
+        try await previewClick(PilotClickPlan(source: source, label: item.label,
+          association: frame.association(step), desktop: target,
+          window: frame.window, original: frame.image, stamp: frame.stamp, decision: frame.decision))
+      default: break
+      }
+    }
+  }
+
   func perform(_ step: DesktopStep, in frame: PilotFrame) async throws {
+    guard let journal = PilotJournal.current else { return try await performStep(step, in: frame) }
+    let name: String
+    switch step {
+    case .type, .typeFinal, .fill: name = "填写（正文已隐藏）"
+    default: name = (try? step.describe(frame)) ?? "操作"
+    }
+    let start = ContinuousClock.now
+    journal.event("尝试执行", name)
+    do {
+      try await performStep(step, in: frame)
+      journal.event("动作返回", String(describing: start.duration(to: .now)))
+    } catch {
+      journal.event("动作中止", (error as? Reobserve)?.reason ?? (error as? LabError)?.message ?? "已停止")
+      throw error
+    }
+  }
+  private func performStep(_ step: DesktopStep, in frame: PilotFrame) async throws {
+    // Live and direct callers can enter without DesktopLoop.dispatch.
+    if PilotClickProbe.shared.enabled { try await previewIfClick(step, in:frame) }
+    guard frame.window == driver.ref else { throw Reobserve(reason: "操作来自旧窗口，重新读取") }
+    if frame.isDialog { return try await pressDialog(step, in: frame) }
+    guard dialog == nil, driver.dialog() == nil else { throw Reobserve(reason: "出现新弹窗，请重新观察") }
     if try refreshGeometry() { throw Reobserve(reason: "窗口位置或大小变化") }
     try ready()
     _ = try step.describe(frame)
@@ -569,6 +1084,7 @@ import Carbon.HIToolbox
       }
       if name == "return" || name == "space" { beginNavigation() }
       try driver.navigationKey(name)
+      transition?.input = Self.activity()
     case .click(let id):
       if let anchor = visualTargets[id] {
         guard try frame.item(id).label == anchor.title else { throw Reobserve(reason: "文字位置已变化") }
@@ -595,13 +1111,21 @@ import Carbon.HIToolbox
       menuRoot = nil
       guard let node = nodes[id] else { throw LabError("控件不可点击。") }
       let p = CGPoint(x: node.rect.midX, y: node.rect.midY)
-      try await click(p)
+      try await click(p, expected: node)
+    case .drag(let x, let y, let a, let b):
+      guard frame.image != nil, frame.window == driver.ref, menuRoot == nil else {
+        throw LabError("拖动目标已变化")
+      }
+      let box = driver.ref.box
+      let from = try WindowRef.point("[\(x),\(y)]", in: box)
+      let to = try WindowRef.point("[\(a),\(b)]", in: box)
+      try await driver.drag(from, to)
     case .point(let x, let y):
       guard frame.image != nil else { throw LabError("没有图像。") }
-      let p = try WindowRef.point("[\(x),\(y)]", in: driver.ref.box)
+      let p = try WindowRef.point(x, y, in: driver.ref.box)
       let box = driver.ref.box
       var toolbarSearch = false
-      if !searchWritten, SearchField.requested(userGoal), let image = frame.image,
+      if !searchWritten, SearchField.requested(searchGoal), let image = frame.image,
         let input = try await SearchField.toolbar(image)
       {
         let dx = p.x - (box.minX + input.x * box.width)
@@ -609,16 +1133,41 @@ import Carbon.HIToolbox
           (-8...min(140, box.width * 0.14)).contains(dx)
           && abs(p.y - box.minY - input.y * box.height) < 13
       }
-      try await click(p, toolbarSearch: toolbarSearch)
+      try await click(p, toolbarSearch: toolbarSearch, original: frame.image)
+    case .fill(let id, let value):
+      guard let node = nodes[id], try frame.item(id).isFormEditor,
+        try frame.item(id).label == node.name,
+        AX.isEditor(node.obj), !AX.secure(node.obj), Self.title(node.obj) == node.name,
+        (AX.attr(node.obj, kAXValueAttribute) as? String) == "",
+        try PilotAX.frame(node.obj, limit: 32768) == node.rect,
+        let hit = try? driver.hit(CGPoint(x: node.rect.midX, y: node.rect.midY)),
+        CFEqual(hit, node.obj) || Self.belongs(hit, to: node.obj)
+      else { throw Reobserve(reason: "字段非空、被遮挡或已变化，不覆盖内容") }
+      _ = AXUIElementSetAttributeValue(node.obj, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+      for _ in 0..<5 {
+        try await Task.sleep(for: .milliseconds(40))
+        try ready()
+        guard let field = try driver.focusedEditor(), CFEqual(node.obj, field) else { continue }
+        guard !AX.secure(field), Self.title(field) == node.name,
+          (AX.attr(field, kAXValueAttribute) as? String) == "", AX.caret(field) == 0
+        else { throw Reobserve(reason: "字段内容已变化，不覆盖内容") }
+        lastEntry = (field, value, 0)
+        try await driver.type(value, into: field)
+        return
+      }
+      throw Reobserve(reason: "无法确认指定字段的焦点，未写入")
     case .type(let text):
       if try await replaceNativeSearch(text) { return }
       let field = try await inputTarget(in: frame)
       if let (prior, value, _) = lastEntry, CFEqual(prior, field), text == value {
         throw LabError("这段文字已输入，已阻止重复输入。")
       }
-      if let rect = try? PilotAX.frame(field, limit: 32768), driver.ref.box.contains(rect), !rect.isEmpty {
+      if let rect = try? PilotAX.frame(field, limit: 32768), driver.ref.box.contains(rect),
+        !rect.isEmpty
+      {
         // Point at the actual editor without moving the hardware mouse.
-        let target = CGPoint(x: rect.minX + min(20, rect.width / 2), y: rect.minY + min(18, rect.height / 2))
+        let target = CGPoint(
+          x: rect.minX + min(20, rect.width / 2), y: rect.minY + min(18, rect.height / 2))
         try await cursor.move(AX.screen(target))
       }
       try ready()
@@ -637,16 +1186,38 @@ import Carbon.HIToolbox
     default: throw LabError("不是可执行的步骤。")
     }
   }
-  // Dispatch exactly once at the planned point. No second capture or
-  // comparison of view content between the pointer animation and mouse down.
-  private func click(_ point: CGPoint, toolbarSearch: Bool = false) async throws {
+  // Native controls must still own the hit. For visual targets compare the
+  // actual row as well as the icon: scrolling can replace the item under it.
+  private func click(_ point: CGPoint, toolbarSearch: Bool = false,
+    expected: Node? = nil, original: Data? = nil) async throws {
     try ready()
     _ = try await driver.readyHit(point)
     try await cursor.move(AX.screen(point))
     try ready()
+    if let original {
+      let box = driver.ref.box
+      let fresh = try await driver.snapshot()
+      let stable = await Task.detached(priority: .userInitiated) {
+        PilotClickPlan.stable(before: original, after: fresh.png, box: box, at: point)
+      }.value
+      try ready()
+      guard stable else { throw Reobserve(reason: "点击前发现目标区域或所在行已变化，未点击。请重新核对目标") }
+    }
     let hit = try await driver.readyHit(point)
+    if let expected {
+      let role = AX.attr(expected.obj, kAXRoleAttribute) as? String
+      var current = Self.title(expected.obj, role: role)
+      if current.isEmpty && role == "AXCell" { current = Self.headerText(expected.obj) ?? "" }
+      guard current == expected.name,
+        AX.attr(expected.obj, kAXEnabledAttribute) as? Bool != false,
+        let bounds=try? PilotAX.frame(expected.obj,limit:32768),bounds.contains(point),
+        CFEqual(hit, expected.obj) || Self.belongs(hit, to: expected.obj)
+      else { throw Reobserve(reason: "原控件已移动或被替换，未点击") }
+    }
+    try Task.checkCancellation()
     beginNavigation()
     try await driver.click(point, hit: hit)
+    transition?.input = Self.activity()
     cursor.clicked()
     search = nil
     guard toolbarSearch, !IsSecureEventInputEnabled(), !searchWritten,

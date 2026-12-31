@@ -21,7 +21,7 @@ func TestPanelLanguages(t *testing.T) {
 		if !strings.Contains(out.String(), panelText(l.Code, "个性化")) || !strings.Contains(out.String(), `lang="`+l.Code+`"`) || !strings.Contains(out.String(), "&lt;admin&gt;") {
 			t.Fatal(l.Code)
 		}
-		for _, item := range []string{`value="online"`, `value="initial-mapping"`, `value="lid"`, `required name="confirmed"`} {
+		for _, item := range []string{`value="sky-audio"`, `value="online"`, `value="initial-mapping"`, `value="lid"`, `required name="confirmed"`} {
 			if !strings.Contains(out.String(), item) {
 				t.Fatal("missing power or mapping control", item)
 			}

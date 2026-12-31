@@ -156,7 +156,7 @@ const sponsorPanel = (() => {
       name.textContent=text("Name")||"品牌";
       if(logo){
         const img=new Image(); img.src=logo;img.alt=name.textContent;
-        if(logo==="/media/sample-sponsor.webp")img.className="ad-seed";
+        if(logo==="/media/ciyuan1688.webp")img.className="ad-seed";
         name.replaceChildren(img);
       }
       const offer=document.createElement("em");offer.textContent=text("offer-"+active);
@@ -176,6 +176,20 @@ const sponsorPanel = (() => {
     preview();
   }
 
+  async function showHistory(node,days){
+    try{
+      const res=await fetch("/manage/api/home-history",{cache:"no-store"});
+      if(!res.ok)throw Error();
+      const history=await res.json();
+      const rows=days.filter(day=>Number.isSafeInteger(history[day])).sort();
+      if(!rows.length)return;
+      const cells=rows.map(day=>[day.slice(5)+(day==="2026-12-18"?" 截至 15:21:25":""),num(history[day])]);
+      cells.unshift(["已恢复请求合计",num(rows.reduce((sum,day)=>sum+history[day],0))]);
+      node.innerHTML='<h3>历史首页请求 · 2026 年 12 月</h3><dl>'+growthCells(cells)+'</dl><p class="ad-note">仅汇总所选区间内已恢复的日志。按北京时间统计首页 GET 请求，包含重复访问和可能的自动流量，不计入广告曝光或点击率。</p>';
+    }catch{node.textContent="历史首页请求暂时无法加载，广告统计不受影响。"}
+    node.hidden=false;
+  }
+
   return report=>{
     const {rows,total,now}=report;
     const states=["未归档","全部","投放中","待投放","已暂停","已结束","已归档"];
@@ -183,11 +197,12 @@ const sponsorPanel = (() => {
       <header><h2>官网首页 · 赞助商</h2><small>全部广告 · 含历史投放</small></header>
       <dl>${growthCells(labels.map((label,i)=>[label,values(total)[i]]))}</dl>
       ${audience(report,report.audience,true)}
+      <section id="home-history" class="ledger-box" hidden></section>
       <details><summary>统计口径与数据范围</summary>
-      <p>按北京时间统计最近 90 天。广告至少一半可见且持续 1 秒记一次曝光，提前点击也计曝光。每个页面每条广告每天最多计一次曝光、64 次点击。</p>
+      <p>按北京时间统计最近 90 天。2026 年 12 月 18 日调整后，页面在前台且广告可见面积达到 20% 即计曝光，提前点击也计曝光。此前要求至少 50% 可见满 1 秒，历史数据不重算。每个页面每条广告每天最多计一次曝光、64 次点击。</p>
       <p>点击率 = 点击次数 ÷ 曝光次数，可能超过 100%。访客点击率 = 点击访客 ÷ 曝光访客。访客按浏览器标识在所选区间去重，总览跨广告去重。清除存储或跨设备会分开计算。未统计开启拒绝追踪的浏览器。</p>
       <p>触达率为有新采样的曝光访客占同期官网访客的比例。独立 IP 按区间去重，同一网络可有多名访客。移动端含平板，设备占比按可识别的曝光次数统计。</p>
-      <p>可见时长累计广告在前台至少一半可见的时间，每次最多 30 分钟。提前离开或断网可能少计。排除已知爬虫标识、预取请求及网页端 700 毫秒内的重复点击。</p>
+      <p>可见时长累计广告在前台达到曝光可见比例的时间，每次最多 30 分钟。提前离开或断网可能少计。排除已知爬虫标识、预取请求及网页端 700 毫秒内的重复点击。</p>
       <p>点击代表尝试访问落地页。这里没有广告主站内注册或付款数据。编辑文案保留同一广告的历史。</p></details>
       </section>
       <div class="panel-heading ad-controls"><div class="editor-filters"><input id="ad-query" type="search" value="${esc(query)}" aria-label="搜索广告" placeholder="搜索名称或链接">
@@ -195,6 +210,7 @@ const sponsorPanel = (() => {
       <div class="editor-filters"><button id="ad-export">导出日报</button><button id="ad-new" class="ledger-primary">＋ 新增广告</button></div></div>
       <div class="table-wrap"><table class="ad-table"><thead><tr><th>排序</th><th>广告</th><th>状态</th>${metricHeaders()}<th>操作</th></tr></thead><tbody id="ad-rows"></tbody></table></div>
       <p class="ad-note">时间为北京时间。投放中的广告按排序展示在首页，已打开的页面约 1 分钟内同步。点击「查询」刷新统计。</p>`;
+    if(report.days.some(day=>day>="2026-12-16" && day<="2026-12-18"))showHistory($("#home-history"),report.days);
     let visible;
     function draw(){
       visible=rows.filter(({Ad:a})=>(filter==="未归档"?!a.Archived:filter==="全部"||status(a,now)===filter)&&

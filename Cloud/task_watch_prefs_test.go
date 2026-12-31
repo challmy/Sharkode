@@ -16,7 +16,7 @@ func TestWatchPreferenceIsolation(t *testing.T) {
 }
 
 func TestWatchAlertSource(t *testing.T) {
-	for raw, want := range map[string]string{"WorkBuddy": "WorkBuddy", "DoubaoWork": "豆包工作", "codex": "Codex", "\nCodex\u202e": "Codex"} {
+	for raw, want := range map[string]string{"Muse": "Muse", "WorkBuddy": "WorkBuddy", "DoubaoWork": "豆包工作", "codex": "Codex", "\nCodex\u202e": "Codex"} {
 		if got := watchAlertTitle("approval", watchSource(raw)); got != "✋ "+want+" · 等你审批" {
 			t.Fatal(got)
 		}

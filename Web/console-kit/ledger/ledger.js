@@ -7,7 +7,6 @@ const glyph=n=>'<i aria-hidden="true" class="li" style="--glyph:url(/console-kit
 const expl=t=>'<span tabindex="0" class="hint" aria-label="'+esc(t)+'" data-tip="'+esc(t)+'">'+glyph("info")+'</span>';
 const pct=r=>r?.viewers && Number.isFinite(r.everDirect)?100*r.everDirect/r.viewers:null;
 const attemptRate=r=>r?.attempt?100*r.direct/r.attempt:null;
-const bandwidthMbps=3;
 const traffic=r=>Number(r?.ws||0)+Number(r?.rpc||0);
 const units=[[1e12,'TB'],[1e9,'GB'],[1e6,'MB'],[1e3,'KB'],[1,'B']];
 const unit=n=>units.find(([scale])=>n>=scale)||units.at(-1);
@@ -26,7 +25,7 @@ const metricPaths={
  '发送过消息的用户':'M3 5q0-2 2-2h14q2 0 2 2v10q0 2-2 2H9l-6 4ZM7 8h10M7 12h6',
  '期间发送用户':'M3 12h4l3-9 4 18 3-9h4',
  'Pro 会员':'M2 6l5 5 5-8 5 8 5-5-3 11H5ZM6 21h12',
- '账号直连率':'M3 8h17l-4-4m5 12H4l4 4',
+ '首屏直连率':'M3 8h17l-4-4m5 12H4l4 4',
  '中继流量':'M4 20V10m8 10V4m8 16v-7',
  '等待电脑接单':'M12 3a9 9 0 1 0 .1 0M12 7v5l4 2',
  '等待电脑回复':'M3 10l7-6v5q10 0 11 11-4-6-11-5v4Z',
@@ -36,158 +35,208 @@ const metricPaths={
 function statIcon(title){
  return '<svg class="ledger-symbol" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+metricPaths[title]+'"/></svg>';
 }
+// Live account counts are deduplicated per path. Rows describe computers, not unique users.
+function routePanel(kind,title){
+ return `<section id="${kind}-pane" class="line-pane ledger-box">
+   <header><div class="line-name"><i></i><h2>${title}账号</h2><b id="${kind}-count" data-live="${kind}">—</b></div>
+     <span class="line-size"></span></header>
+   <div class="line-search">${glyph('search')}<input type="search" id="${kind}-filter" placeholder="搜索账号或设备" aria-label="搜索${title}账号"></div>
+   <div class="line-list" id="${kind}-diagnostics" aria-label="${title}列表">${loadingPanel('正在获取连接')}</div>
+ </section>`;
+}
+const issueLabels={failure:'连接失败',error:'中转错误'};
+const issueReasons={
+  relay_pro_required:'普通用户无中转权限',relay_disabled:'中转已关闭',direct_required:'仅允许直连',
+  relay_check:'中转权限核验失败',roomTimeout:'中转双方未及时接入',pickupTimeout:'电脑接收请求超时',replyTimeout:'电脑回复超时',
+  decodeError:'画面解码失败',captureError:'电脑采集失败',timeoutBeforeAnswer:'等待应答超时',timeoutSignal:'应答后超时',
+  timeoutPair:'线路配对后超时',timeoutChannel:'通道建立后超时',timeoutPacket:'收到数据后超时',timeoutFrame:'收到画面后超时',timeoutDecode:'解码后显示超时'
+};
 function monitorPanel(){
- return `<section id="live-routes" class="network-watch" aria-label="实时连接与今日流量">
- <header><strong>线路实况</strong><span role="status">正在采样</span>
- </header>
- <div class="watch-grid">
- <div class="links"><div><span>直连账号</span><b data-live="direct">—</b></div><div><span>中转账号</span><b data-live="relay">—</b></div><small>近 16 秒 · 旧版直连仅报首帧</small></div>
- <div class="egress"><span>服务器出站</span><b data-live="speed">—</b><svg viewBox="0 0 124 40" preserveAspectRatio="none" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" vector-effect="non-scaling-stroke"/></svg><small>整机出站 · 含下载</small></div>
- <div><span>今日中转</span><b data-live="traffic">—</b><small data-live="parts">视频与请求</small></div>
- <div><span>带宽参考</span><b data-live="load">—</b><progress data-live="meter" max="100" aria-label="整机出站与固定带宽之比"></progress><small>按 ${bandwidthMbps} Mbps 对照</small></div></div>
- <div class="tier-costs"><span>免费账号 <b data-live="freeUsage">—</b></span><span>有效 Pro <b data-live="proUsage">—</b></span><span data-live="older"></span></div>
- <div class="watch-note"><span data-live="streams">画面采样中</span>
- <details><summary>统计口径</summary><p>近 16 秒按电脑最后一次线路记录统计，账号在每组内去重。画面下行按视频流、截图和其他画面请求的回复分别计量。旧客户端无法区分的回复归入画面请求。传输中按相邻采样间的下行增量判断，最多观测 50 条。整机网卡含其他业务，带宽参考可超过 100%。</p></details></div></section>`;
+ const issues=identity.Role==='owner'?Object.keys(issueLabels):[];
+ return `<section id="live-routes" class="relay-detail">
+ <header class="line-heading"><div><h2>实时连接</h2>
+   <span class="line-status" role="status">正在更新</span>
+   <div class="metric-controls">${refreshIcon('实时连接')}</div></div>
+   <div class="trend-switch" role="group" aria-label="显示名单">
+    <button data-policy="all" aria-pressed="true">全部</button><button data-policy="direct" aria-pressed="false">直连 <span data-count="direct">—</span></button><button data-policy="relay" aria-pressed="false">中转 <span data-count="relay">—</span></button>
+    ${issues.map(k=>'<button data-policy="'+k+'" aria-pressed="false">'+issueLabels[k]+' <span data-count="'+k+'">—</span></button>').join('')}
+   </div></header>
+ <div class="line-panes">${routePanel('direct','直连')}${routePanel('relay','中转')}${issues.map(k=>routePanel(k,issueLabels[k])).join('')}</div>
+ <p class="line-note">直连和中转显示近 16 秒活跃账号，每 5 秒更新。异常显示近 1 小时记录，每类最多 500 条，同一电脑同一原因保留最近一次，按账号去重计数。已恢复表示同一账号、同一电脑在异常后上报过直连画面，不代表当前仍在线。</p>
+ <div class="live-usage ledger-box">
+   <div><span>今日官方中转流量</span><b data-live="traffic">—</b><small data-live="parts"></small></div>
+   <div><span>免费账号用量</span><b data-live="freeUsage">—</b></div>
+   <div><span>Pro 账号用量</span><b data-live="proUsage">—</b></div>
+   <div><span>服务器发送速度</span><b data-live="speed">—</b><small>含下载等其他流量 · 私有中转 <b data-live="private">—</b> 个账号</small></div>
+   <small data-live="older" hidden></small>
+ </div></section>`;
 }
-function relayDiagnostics(rows,direct=false,rates=new Map()){
- const list=document.querySelector(direct?'#direct-diagnostics':'#relay-diagnostics');
- if(!list)return;
- if(!Array.isArray(rows)){list.textContent='网关暂未提供明细';return}
- if(!rows.length){list.textContent=direct?'近 16 秒未观测到直连':'近 16 秒未观测到中转';return}
- const labels={gather:'本地候选收集失败',signal:'电脑协商失败',ice:'直连通道未建立',
-   ice_answer:'无法应用电脑协商应答',ice_channel:'已选中路径，数据通道未打开',ice_family:'双方没有共同 IP 版本',
-   ice_dual6:'双方有公网 IPv6 候选，未选中路径',ice_noMap:'双方均未上报 IPv4 映射',
-   ice_phoneMap:'手机未上报 IPv4 映射',ice_hostMap:'电脑未上报 IPv4 映射',ice_bothMap:'双方有 IPv4 映射，未选中路径',media:'未收到可用视频首帧',direct:'曾收到直连首帧',unknown:'已尝试，结果未报'};
- const output=document.createDocumentFragment();
- for(const row of rows){
-   const line=document.createElement('div');
-   const duration=Math.floor(row.seconds/60)+' 分 '+row.seconds%60+' 秒';
-   const cell=(top,sub)=>{
-     const el=document.createElement('span'),small=document.createElement('small');
-     el.textContent=top;small.textContent=sub;el.append(small);line.append(el)
-   };
-   cell(row.account||'账号未提供','#'+row.number+' · '+duration);
-   cell(row.tier||'权益待核实',row.payment||'支付待核实');
-   const encoder={ready:'编码组件已校验',cooldown:'编码异常，等待重试',helper:'编码组件缺失或未通过校验'}[row.encoder];
-   cell(row.phone||'手机未上报',(row.computer||'电脑未上报')+(encoder?' · '+encoder:''));
-   if(direct){
-     cell(row.lastSeen?new Date(row.lastSeen*1000).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'—','北京时间');
-     output.append(line);continue
-   }
-   const rate=rates.get(row.number);
-   const streaming=rate>0;
-   line.classList.toggle('flowing',streaming);
-   cell(streaming?volume(Math.round(rate))+'/s':rate===0?'暂无新增':'采样中',[row.bytes&&'视频 '+volume(row.bytes),row.stillBytes&&'截图 '+volume(row.stillBytes),row.pullBytes&&'画面请求 '+volume(row.pullBytes)].filter(Boolean).join(' · ')||'暂无画面下行');
-   const recent=row.attemptAt && Date.now()/1000-row.attemptAt<=row.seconds+2;
-   const stage=recent && Object.hasOwn(labels,row.stage)?labels[row.stage]:'暂无本轮结果';
-   const previous=row.stage==='unknown' && row.previousAt && Object.hasOwn(labels,row.previous);
-   cell(stage,recent?(previous?'上次 · '+labels[row.previous]:'近 60 秒 '+row.attempts+' 次尝试'):'—');
-   output.append(line)
- }
- list.replaceChildren(output)
+const routeReasons={
+ gather:'手机未能准备好直连地址',signal:'未能与电脑协商',ice:'直连通道未建立',ice_answer:'电脑返回的连接信息无法使用',
+ ice_channel:'已找到线路，数据通道未打开',ice_family:'手机和电脑没有共同的网络地址类型',
+ ice_dual6:'双方都有 IPv6，未能建立直连',ice_noMap:'双方均未上报公网映射地址',
+ ice_phoneMap:'手机未上报公网映射地址',ice_hostMap:'电脑未上报公网映射地址',ice_bothMap:'双方有公网映射地址，未能建立直连',
+ media:'未收到直连画面',direct:'本次曾通过直连出画',unknown:'已尝试直连，等待结果'
+};
+function watchShare(d=0,r=0){return d+r?(100*d/(d+r)).toFixed(2)+'%':'—'}
+function watchDetails(w){
+   if(!w)return [];
+   const info=[];
+   info.push(['近 7 天直连时长占比',watchShare(w.DirectUs,w.RelayUs)],['近 7 天直连 / 中转',lineDuration(Math.floor(w.DirectUs/1e6))+' / '+lineDuration(Math.floor(w.RelayUs/1e6))],['近 7 天中转转直连',num(w.Switches)+' 次'],
+   ['近 7 天首次直连',funnelRate(w.FirstHits,w.Opens)],['Wi-Fi 首次直连',funnelRate(w.WifiFirst,w.Wifi)],['蜂窝首次直连',funnelRate(w.CellFirst,w.Cell)],
+   ['中转先出画后转直连',funnelRate(w.Promoted,w.RelayFirst)],['中转后重试上报',num(w.Retries||0)+' 次']);
+   if(w.FailureAt)info.push(['最近失败上报',beijing(w.FailureAt*1000)+' · '+(routeReasons[w.Failure]||'未分类')]);
+   return info;
 }
-function watchNetwork(report){
- // Older gateways return live counts but only expose traffic in the day ledger.
- let cachedDay=report.days.find(row=>row.date===lastDays(1).end);
- let pending=false, next=cachedDay?Date.now()+60000:0;
- const panel=$('#live-routes'), status=panel.querySelector('[role=status]');
- const set=(k,value)=>{panel.querySelector('[data-live="'+k+'"]').textContent=value};
- const filter=panel.parentElement.querySelector('#direct-filter');
- let directRows;
- function renderDirect(){
-   const key=filter.value.trim().toLowerCase();
-   const rows=key&&Array.isArray(directRows)?directRows.filter(r=>r.account?.toLowerCase().includes(key)):directRows;
-   relayDiagnostics(rows,true);
-   if(key&&rows?.length===0)document.querySelector('#direct-diagnostics').textContent='没有匹配的直连账号';
+function lineDuration(seconds){
+ const h=Math.floor(seconds/3600),m=Math.floor(seconds/60)%60;
+ return h?h+' 小时 '+m+' 分':m?m+' 分 '+seconds%60+' 秒':seconds+' 秒';
+}
+const lineBytes=row=>(row.bytes||0)+(row.stillBytes||0)+(row.pullBytes||0);
+function lineItem(node,row,direct,rate,issue){
+ const account=row.account||'账号未提供',tier=row.tier||'会员状态未知';
+ const devices=[row.phone,row.computer].filter(Boolean).join(' → ')||'设备信息未上报';
+ const seen=row.lastSeen?beijing(row.lastSeen*1000).slice(-8):'';
+ const recent=row.attemptAt&&Date.now()/1000-row.attemptAt<=row.seconds+2;
+ const reason=recent&&Object.hasOwn(routeReasons,row.stage)?routeReasons[row.stage]:'暂无本轮直连结果';
+ const previous=row.stage==='unknown'&&row.previousAt&&Object.hasOwn(routeReasons,row.previous);
+ const encoder={ready:'已就绪',cooldown:'等待重试',helper:'组件未通过校验'}[row.encoder];
+ const info=[['账号',account],['会员',tier+' · '+(row.payment||'支付待核实')],['设备',devices]];
+ if(encoder)info.push(['画面编码',encoder]);
+ const recovery=row.recoveredAt?'已恢复直连':'暂未确认恢复';
+ const message=issueReasons[row.stage]||'原因未上报';
+ if(issue){
+   info.splice(1,1);
+   info.push(['最近发生',beijing(row.lastSeen*1000)+'（北京时间）'],['原因',message],['后续直连',row.recoveredAt?recovery+' · '+beijing(row.recoveredAt*1000)+'（北京时间）':recovery]);
+ }else if(direct)info.push(['最近上报',seen?seen+'（北京时间）':'暂无记录']);
+ else{
+   info.push(['直连情况',reason],['近 60 秒直连尝试',Number.isFinite(row.attempts)?row.attempts+' 次':'—'],
+     ['本次中转画面',volume(lineBytes(row))],['其中视频',volume(row.bytes||0)],['截图及其他画面请求',volume((row.stillBytes||0)+(row.pullBytes||0))]);
+   if(previous)info.push(['上次直连',routeReasons[row.previous]]);
  }
- if(filter)filter.oninput=renderDirect;
- const received=row=>(row.bytes||0)+(row.stillBytes||0)+(row.pullBytes||0);
- let samples=[],last=0,priorBytes=new Map();
- async function tick(){
-  if(!panel.isConnected)return;
-  if(!document.hidden)try{
-   const v=await request(document.querySelector('#relay-diagnostics')?'overview/live?details=1':'overview/live');
-   if(!panel.isConnected)return;
-   const now=Date.now(), today=lastDays(1).end;
-   const rates=new Map(), elapsed=(now-last)/1000;
-   const rows=Array.isArray(v.relays)?v.relays:[];
-   if(last && elapsed>0 && elapsed<=15){
-    for(const row of rows){
-     const before=priorBytes.get(row.number);
-     if(before!=null && received(row)>=before)rates.set(row.number,(received(row)-before)/elapsed);
-     else if(row.seconds<elapsed && received(row)>0)rates.set(row.number,received(row)/elapsed);
-    }
-   }
-   priorBytes=new Map(rows.map(row=>[row.number,received(row)]));
-   const flows=[...rates.values()].filter(rate=>rate>0);
-   set('streams',!Array.isArray(v.relays)?'暂无画面明细':!rows.length?'暂无中转画面':!rates.size?'画面采样中':('中转画面传输中 '+flows.length+' 条 · '+volume(Math.round(flows.reduce((a,b)=>a+b,0)))+'/s'+(rates.size<rows.length?' · 部分采样中':'')));
-   relayDiagnostics(v.relays,false,rates);
-   if(filter){
-     directRows=v.directs;
-     renderDirect();
-     for(const k of ['direct','relay'])document.querySelector('#'+k+'-count').textContent=num(v[k]||0);
-   }
-   if(!v.today&&!pending&&now>=next){
-    pending=true;next=now+60000;
-    request('overview?'+new URLSearchParams({start:today,end:today})).then(report=>{
-     cachedDay=report.days.find(row=>row.date===today);
-    }).catch(()=>{cachedDay=null}).finally(()=>{pending=false});
-   }
-   const d=v.today||(cachedDay?.date===today?cachedDay:null);
-   if(now-last>15000)samples=[];
-   last=now;
-   set('direct',Number.isFinite(v.direct)?num(v.direct):'—');set('relay',Number.isFinite(v.relay)?num(v.relay):'—');
-   const speed=Number.isFinite(v.egress)?v.egress:null;
-   set('speed',speed===null?'采样中':speed.toFixed(2)+' Mbps');
-   if(speed===null)samples=[];else samples=samples.concat(speed).slice(-25);
-   const peak=Math.max(bandwidthMbps,...samples);
-   panel.querySelector('.egress path').setAttribute('d',samples.map((n,i)=>(i?'L':'M')+(124-5*(samples.length-1-i))+','+(37-34*n/peak)).join(' '));
-   const valid=d&&[d.ws,d.rpc].every(Number.isFinite);
-   const split=valid&&[d.freeBytes,d.proBytes].every(Number.isFinite);
-   const usage=volume;
-   set('freeUsage',split?usage(d.freeBytes):'—');
-   set('proUsage',split?usage(d.proBytes):'—');
-   const rest=split?traffic(d)-d.freeBytes-d.proBytes:0;
-   set('older',rest>0?'未分类 '+usage(rest):'');
-   set('traffic',valid?volume(traffic(d)):'—');
-   set('parts',valid?'视频 '+volume(d.ws)+' · 请求 '+volume(d.rpc):'暂无今日数据');
-   const meter=panel.querySelector('[data-live=meter]');
-   set('load',speed===null?'—':Math.round(100*speed/bandwidthMbps)+'%');
-   if(speed===null)meter.removeAttribute('value');else meter.value=100*speed/bandwidthMbps;
-   status.textContent=beijing(now).slice(-8)+' 更新'+(v.today?'':' · 用量每分钟更新');
-   panel.dataset.state='live';
-  }catch{
-   priorBytes.clear();set('streams','暂无实时采样');
-   for(const key of ['direct','relay','speed','load'])set(key,'—');
-   panel.querySelector('[data-live=meter]').removeAttribute('value');
-   if(filter){
-     directRows=null;
-     for(const k of ['direct','relay']){
-       document.querySelector('#'+k+'-diagnostics').textContent='暂时无法获取线路，正在重试';
-       document.querySelector('#'+k+'-count').textContent='—';
+ info.push(...watchDetails(row.week));
+ if(row.today)info.push(['今日中转时长',lineDuration(Math.floor(row.today.Micros/1e6))],['今日中转下行',volume(row.today.Bytes)],['今日最近中转操作',row.today.LastInput?beijing(row.today.LastInput*1000):'暂无上报']);
+ if(!node.firstChild){
+   node.innerHTML='<summary><span class="line-user"><strong></strong><small></small></span><span class="line-facts"><span></span><small></small></span>'+glyph('chevron-down')+'</summary><dl></dl>';
+ }
+ const set=(selector,value)=>{const el=node.querySelector(selector);if(el.textContent!==value)el.textContent=value};
+ set('strong',account);
+ set('.line-user small',devices);
+ set('.line-facts span',issue?message:tier);
+ set('.line-facts small',issue?seen+' · '+recovery:lineDuration(row.seconds||0)+(direct?'':' · '+(rate==null?'采样中':volume(Math.round(rate))+'/s')));
+ node.querySelector('strong').title=account;
+ node.querySelector('.line-user small').title=devices;
+ const body=info.map(([label,value])=>'<div><dt>'+label+'</dt><dd>'+esc(value)+'</dd></div>').join('');
+ if(node.lastContent!==body){node.querySelector('dl').innerHTML=body;node.lastContent=body}
+}
+function watchNetwork(){
+ const panel=$('#live-routes'),status=panel.querySelector('.line-status'),refresh=panel.querySelector('.metric-controls button');
+ const set=(k,value)=>panel.querySelector('[data-live="'+k+'"]').textContent=value;
+ const tabs=panel.querySelectorAll('[data-policy]'),owner=identity.Role==='owner';
+ const panels=['direct','relay',...(owner?Object.keys(issueLabels):[])].map(kind=>{
+   const pane=panel.querySelector('#'+kind+'-pane'),input=pane.querySelector('input'),list=pane.querySelector('.line-list');
+   const issue=!!issueLabels[kind],label=issueLabels[kind]||(kind==='direct'?'直连':'中转');
+   if(issue)pane.hidden=true;
+   let rows,rates,limit=30;
+   const more=document.createElement('button');
+   more.className='line-more';more.hidden=true;pane.append(more);
+   function render(){
+     const key=input.value.trim().toLowerCase();
+     const matches=key?rows?.filter(row=>[row.account,row.phone,row.computer,issue?(row.recoveredAt?'已恢复直连':'暂未确认恢复'):''].some(v=>v?.toLowerCase().includes(key))):rows;
+     pane.querySelector('.line-size').textContent=rows?(key?'匹配 '+num(matches.length)+' / ':'')+num(rows.length)+(issue?' 条记录':' 台电脑'):'';
+     more.hidden=!matches||matches.length<=limit;
+     if(!more.hidden)more.textContent='再显示 '+Math.min(30,matches.length-limit)+' 条';
+     if(!matches?.length){
+       list.innerHTML='<p>'+(!owner?'仅负责人可查看账号明细':!rows?'暂时无法获取名单':key?'没有匹配的'+label+'账号':(issue?'近 1 小时暂无':'近 16 秒暂无')+label+'记录')+'</p>';
+       return;
      }
+     // Keep open details, keyboard focus and scroll position across polls.
+     const existing=new Map([...list.children].map(el=>[el.dataset.id,el]));
+     const visible=matches.slice(0,limit);
+     const wanted=new Set(visible.map(row=>String(row.number)));
+     for(const [id,node] of existing)if(!wanted.has(id))node.remove();
+     if(!list.childElementCount)list.replaceChildren();
+     visible.forEach((row,i)=>{
+       const id=String(row.number),node=existing.get(id)||document.createElement('details');
+       node.dataset.id=id;
+       lineItem(node,row,kind==='direct',rates.get(row.number),issue);
+       if(list.children[i]!==node)list.insertBefore(node,list.children[i]||null);
+     });
    }
-   panel.dataset.state='stale';status.textContent=last?'更新失败 · 上次 '+beijing(last).slice(-8):'暂不可用 · 自动重试中';
-  }
-  if(panel.isConnected)setTimeout(tick,5000);
+   input.oninput=()=>{limit=30;list.scrollTop=0;render()};
+   more.onclick=()=>{limit+=30;render()};
+   pane.querySelector('.line-search').hidden=!owner;
+   return {kind,pane,update(data,nextRates){
+     const total=Number.isFinite(data[kind])?num(data[kind]):'—';
+     set(kind,total);
+     panel.querySelector('[data-count="'+kind+'"]').textContent=total;
+     const incoming=data[kind+'s'];
+     if(owner&&Array.isArray(incoming)){
+       const next=new Map(incoming.map(r=>[r.number,r]));
+       const kept=[];
+       for(const r of rows||[])if(next.has(r.number)){kept.push(next.get(r.number));next.delete(r.number)}
+       rows=issue&&!list.scrollTop&&!list.querySelector('details[open]')?incoming:kept.concat([...next.values()]);
+     }else rows=null;
+     rates=nextRates;render();
+   }};
+ });
+ for(const btn of tabs)btn.onclick=()=>{
+   for(const tab of tabs)tab.setAttribute('aria-pressed',String(tab===btn));
+   for(const {kind,pane} of panels)pane.hidden=btn.dataset.policy==='all'?!!issueLabels[kind]:kind!==btn.dataset.policy;
+ };
+ let last=0,previous=new Map(),timer,busy=false,disposed=false;
+ async function tick(){
+   if(disposed||busy||document.hidden)return;
+   busy=true;clearTimeout(timer);refresh.disabled=true;
+   try{
+     const data=await request(owner?'overview/live?details=1':'overview/live');
+     if(disposed||!panel.isConnected)return;
+     const now=Date.now(),elapsed=(now-last)/1000,rates=new Map();
+     const current=new Map((data.relays||[]).map(r=>[r.number,lineBytes(r)]));
+     if(elapsed>0&&elapsed<=15)for(const [id,value] of current){
+       const before=previous.get(id);
+       if(value>=before)rates.set(id,(value-before)/elapsed);
+     }
+     previous=current;
+     panels.forEach(p=>p.update(data,rates));
+     set("private",num(data.private||0));
+     const d=data.today,valid=d&&Number.isFinite(d.ws)&&Number.isFinite(d.rpc);
+     const split=valid&&Number.isFinite(d.freeBytes)&&Number.isFinite(d.proBytes);
+     set('traffic',valid?volume(traffic(d)):'—');
+     set('parts',valid?'视频 '+volume(d.ws)+' · 请求 '+volume(d.rpc):'');
+     set('freeUsage',split?volume(d.freeBytes):'—');set('proUsage',split?volume(d.proBytes):'—');
+     const rest=split?traffic(d)-d.freeBytes-d.proBytes:0;
+     panel.querySelector('[data-live=older]').hidden=rest<=0;
+     if(rest>0)set('older','另有 '+volume(rest)+' 未区分会员类型');
+     set('speed',Number.isFinite(data.egress)?data.egress.toFixed(2)+' Mbps':'采样中');
+     panel.dataset.state='live';last=now;status.textContent=beijing(now).slice(-8)+' 更新';
+   }catch{
+     panel.dataset.state='stale';
+     status.textContent=last?'更新失败，显示 '+beijing(last).slice(-8)+' 的记录':'连接失败，正在重试';
+     if(!last)panels.forEach(p=>p.update({},new Map()));
+   }finally{
+     busy=false;refresh.disabled=false;
+     if(!disposed&&panel.isConnected)timer=setTimeout(tick,5000);
+   }
  }
- tick();
+ refresh.onclick=tick;document.addEventListener('visibilitychange',tick);tick();
+ return ()=>{disposed=true;clearTimeout(timer);document.removeEventListener('visibilitychange',tick)};
 }
 function kpi(title,value,desc,note){return '<section class="ledger-stat"><h2>'+statIcon(title)+title+' '+expl(note)+'</h2><b>'+esc(value)+'</b><footer>'+desc+'</footer></section>'}
-const metricNames={accounts:'注册用户',boundDevices:'绑定设备',boundAccounts:'已绑定用户',sendingAccounts:'发送过消息的用户',active:'期间发送用户',members:'Pro 会员',direct:'账号直连率',traffic:'中继流量'};
+const metricNames={accounts:'注册用户',members:'Pro 会员',boundDevices:'绑定设备',boundAccounts:'已绑定用户',sendingAccounts:'发送过消息的用户',active:'期间发送用户',direct:'首屏直连率',traffic:'中继流量'};
 let selectedMetric='accounts',trendView;
 function watchOverviewCounts(){
  const link=document.createElement('a');
  link.href='#routes';link.className='overview-counts';
  link.title='近 16 秒内的账号数，每 5 秒刷新。点击查看路由指标。';
- link.innerHTML='<span>直连账号 <b data-live="direct">—</b></span><span>中转账号 <b data-live="relay">—</b></span>';
+ link.innerHTML='<span>直连账号 <b data-live="direct">—</b></span><span>私有中转 <b data-live="private">—</b></span><span>官方中转 <b data-live="relay">—</b></span>';
  $('#global-search').before(link);
  async function tick(){
    if(!link.isConnected)return;
    if(!document.hidden){
      let counts;
      try{counts=await request('overview/live')}catch{}
-     for(const key of ['direct','relay']){
+     for(const key of ['direct','private','relay']){
        link.querySelector('[data-live="'+key+'"]').textContent=Number.isFinite(counts?.[key])?num(counts[key]):'—';
      }
    }
@@ -195,33 +244,172 @@ function watchOverviewCounts(){
  }
  tick();
 }
-function ledgerOverview(s){
- const days=s.days.length,rate=pct(s.routes),bytes=traffic(s.routes);
- $("#view").innerHTML='<div class="ledger-stats">'+
- kpi('注册用户',num(s.accounts),'当前账号总数','当前仍保留的注册账号，含停用账号，不含已注销账号')+
+const chartsModule=()=>import('/console-kit/ledger/trends.js?v=6');
+let salesView;
+function incomeCalendar(host,select){
+ const today=()=>lastDays(1).end;
+ let month=today().slice(0,7),range=null,anchor='',multi=false,days=null;
+ function move(n){
+   const date=new Date(month+'-01');
+   date.setUTCMonth(date.getUTCMonth()+n);
+   month=dayString(+date).slice(0,7);
+   draw();
+ }
+ function draw(){
+   const [y,m]=month.split('-').map(Number);
+   const offset=(new Date(month+'-01').getUTCDay()+6)%7;
+   const count=new Date(Date.UTC(y,m,0)).getUTCDate();
+   const now=today();
+   const caption=anchor?anchor+' 起 · 请选择结束日期':!range?'全部日期':range.start===range.end?range.start:range.start+' 至 '+range.end;
+   const cells=[];
+   for(let i=1;i<=count;i++){
+     const date=month+'-'+String(i).padStart(2,'0'),d=days?.get(date);
+     const future=date>now,selected=anchor?date===anchor:!!range&&date>=range.start&&date<=range.end;
+     const edge=selected&&(anchor||date===range.start||date===range.end);
+     const cents=d?d.CNYCents:0;
+     const money=future?'':!days?'—':cents==null?'待折算':cents?'¥'+(cents/100).toLocaleString('zh-CN',{maximumFractionDigits:2}):'¥0';
+     const label=date+(future?'':' · '+money+' · '+(d?.PaidOrders||0)+' 笔');
+     cells.push(`<button type="button" data-day="${date}" aria-label="${label}" title="${label}" aria-pressed="${selected}" ${future?'disabled':''} ${date===now?'aria-current="date"':''} class="${edge?'edge':''} ${cents?'paid':''}" ${i===1?'style="grid-column-start:'+(offset+1)+'"':''}><b>${i}</b><span>${money}</span></button>`);
+   }
+   host.innerHTML=`<div class="income-head"><button data-move="-1" aria-label="上个月">‹</button><strong>${y} 年 ${m} 月</strong><button data-move="1" aria-label="下个月" ${month>=now.slice(0,7)?'disabled':''}>›</button>
+     <div class="trend-switch"><button data-mode="day" aria-pressed="${!multi}">单日</button><button data-mode="range" aria-pressed="${multi}">区间</button></div></div>
+     <div class="income-grid">${[...'一二三四五六日'].map(w=>'<small>'+w+'</small>').join('')}${cells.join('')}</div>
+     <div class="income-foot"><span aria-live="polite">${caption}</span><span>每日交易额 · 人民币</span></div>`;
+ }
+ host.onclick=e=>{
+   const b=e.target.closest('button');
+   if(!b||b.disabled)return;
+   const {day,move:step,mode}=b.dataset;
+   if(step)return move(Number(step));
+   if(mode){multi=mode==='range';anchor='';draw();return}
+   if(!day)return;
+   if(multi&&!anchor){anchor=day;draw();return}
+   const [start,end]=[anchor||day,day].sort();
+   if(Date.parse(end)-Date.parse(start)>=90*86400000){msg('请选择连续 1 至 90 天。');anchor='';draw();return}
+   select({start,end});
+ };
+ draw();
+ return {
+   period(value,fromGrid){
+     range=value;anchor='';
+     if(!fromGrid){month=(value?.end||today()).slice(0,7);multi=false}
+     draw();
+   },
+   update(summary){
+     days=summary?new Map((summary.Trend||[]).map(d=>[d.Date,d])):null;
+     draw();
+   }
+ };
+}
+function sumOpenings(rows){
+ const total={};
+ for(const k of ['start','directFirst','relayFirst','promoted','first','outCancel','outTimeout','outDecode','outCapture','outDenied','outUnknown']){
+   total[k]=rows.reduce((n,r)=>n+(r?.[k]||0),0);
+ }
+ return total;
+}
+function overviewDays(days){
+ return days.map(day=>({...day,opened:sumOpenings(Object.entries(day.experience||{}).filter(([group])=>group.endsWith('.open')).map(([,row])=>row))}));
+}
+function overviewCards(s,data){
+ const days=data.length,bytes=traffic(s.routes);
+ const {directFirst,relayFirst}=sumOpenings(data.map(d=>d.opened)),shown=directFirst+relayFirst;
+ return kpi('注册用户',num(s.accounts),'当前账号总数','当前仍保留的注册账号，含停用账号，不含已注销账号')+
+ kpi('Pro 会员',num(s.members),'当前有效会员　<span>实时</span>','当前未停用、权益未暂停且会员尚未到期的账号')+
  kpi('绑定设备',num(s.boundDevices),'当前有效绑定','按账号统计绑定设备，已解绑的不计入；同一设备绑定不同账号分别计数')+
  kpi('已绑定用户',num(s.boundAccounts),'至少绑定一台设备','当前有有效设备绑定的账号数，每个账号只计一次')+
  kpi('发送过消息的用户',num(s.sendingAccounts),'累计 · 按账号去重','现存账号中至少有一次已确认发送的用户，不随日期筛选变化')+
  kpi('期间发送用户',num(s.active),comparison(s.active,s.priorActive,days),'所选期间至少有一次已确认发送的独立账号')+
- kpi('Pro 会员',num(s.members),'当前有效会员　<span>实时</span>','当前未停用、权益未暂停且会员尚未到期的账号')+
- kpi('账号直连率',percent(rate),comparison(rate,pct(s.priorRoutes),days,true),'每天至少一次直连出画的账号占比，跨日按人天计算')+
- kpi('中继流量',volume(bytes),comparison(bytes,traffic(s.priorRoutes),days),'实时中继与请求转发的应用数据字节数，不含网络协议开销')+'</div>'+
- '<section class="ledger-box overview-chart" aria-label="指标趋势">正在加载趋势图…</section>'+
- '<section id="growth-report" class="ledger-box growth-box">正在汇总经营数据…</section>'+
+ kpi('首屏直连率',percent(shown?100*directFirst/shown:null),'直连先出画 '+num(directFirst)+' / '+num(shown)+' 次','首次出画走直连的次数占已出画打开次数的比例。每次打开只计一次，排除切窗和恢复。')+
+ kpi('中继流量',volume(bytes),comparison(bytes,traffic(s.priorRoutes),days),'实时中继与请求转发的应用数据字节数，不含网络协议开销');
+}
+function refreshIcon(title){
+ return '<button type="button" aria-label="刷新'+esc(title)+'" title="刷新"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/></svg></button><small role="status"></small>';
+}
+async function loadOverview(){
+ const view=$('#view');
+ const grid=document.createElement('div');
+ grid.className='ledger-stats';
+ grid.innerHTML=Object.values(metricNames).map(name=>kpi(name,'—','<span class="sk-note" aria-label="加载中"></span>','')).join('');
+ grid.querySelectorAll('.hint').forEach(el=>el.remove());
+ const status=document.createElement('section');
+ status.className='ledger-box';
+ status.setAttribute('role','status');
+ status.innerHTML=loadingPanel('正在加载其余指标和趋势');
+ view.replaceChildren(grid,status);
+ const counts=request('overview/counts');
+ watchOverviewCounts();
+ counts.then(data=>{
+   if(!grid.isConnected)return;
+   for(const [index,key] of Object.keys(metricNames).entries()){
+     if(!['accounts','members'].includes(key))continue;
+     const card=grid.children[index];
+     card.querySelector('b').textContent=num(data[key]);
+     card.querySelector('footer').textContent=key==='accounts'?'当前账号总数':'当前有效会员';
+   }
+ }).catch(()=>{}); // The complete report also includes both figures.
+ try{
+   const report=await request(ledgerQuery());
+   if(grid.isConnected)ledgerOverview(report);
+ }catch(error){
+   if(!grid.isConnected)throw error;
+   for(const card of grid.children){
+     if(card.querySelector('b').textContent==='—')card.querySelector('footer').textContent='暂不可用';
+   }
+   status.innerHTML='完整报表加载失败 <button type="button">重试</button>';
+   status.querySelector('button').onclick=route;
+ }
+}
+function ledgerOverview(s){
+ const data=overviewDays(s.days),days=data.length;
+ $("#view").innerHTML='<div class="ledger-stats">'+overviewCards(s,data)+'</div>'+
+ '<section class="ledger-box overview-chart" aria-label="指标趋势">'+loadingPanel('正在加载趋势图…')+'</section>'+
+ '<section class="ledger-box sales-chart" hidden></section>'+
+ '<section id="growth-report" class="ledger-box growth-box">'+loadingPanel('正在汇总经营数据…')+'</section>'+
  '<div class="ledger-bottom"><section class="ledger-box audit-card"><header><h2>近期账户操作 <small>（近 '+days+' 天）</small></h2><a href="#audit">查看审计日志 '+glyph('chevron-right')+'</a></header><div class="ledger-table-scroll"><table><thead><tr><th>审计时间</th><th>操作人</th><th>对象</th><th colspan="2">动作</th></tr></thead><tbody>'+
  (s.log.slice(0,3).map(l=>'<tr><td>'+esc(beijing(l.At))+'</td><td>'+esc(l.Actor||'系统')+'</td><td>'+esc(l.User||'全局')+'</td><td>'+esc(l.Action)+'</td><td><span class="logged">● 已记录</span></td></tr>').join('')||'<tr><td colspan="5" class="no-audit">所选日期内暂无操作记录</td></tr>')+
  '</tbody></table></div></section><section class="ledger-box ticket-card"><h2>待处理支持</h2><div class="ticket-detail">'+glyph('headset')+'<div><strong><b>'+num(s.pending)+'</b> 条待处理工单</strong><p>其中 '+num(s.overdue)+' 条已超时（&gt; 4 小时）</p></div></div><a class="ledger-primary" href="#support">查看收件箱 '+glyph('chevron-right')+'</a></section></div>';
- watchOverviewCounts();
  const host=$('.overview-chart');
- const growth=loadGrowth(s);
- import('/console-kit/ledger/trends.js?v=1').then(({mountTrends})=>{
+ const pendingMetrics=new Map();
+ let growth=loadGrowth(s);
+ chartsModule().then(({mountTrends})=>{
    if(!host.isConnected)return;
-   trendView=mountTrends(host,s.days,metricNames,selectedMetric);
-   growth.then(rows=>{if(host.isConnected)trendView.setGrowth(rows)});
+   trendView=mountTrends(host,data,metricNames,selectedMetric,sumOpenings);
+   for(const [key,days] of pendingMetrics)trendView.update(key,days);
+   pendingMetrics.clear();
+   const pending=growth;pending.then(rows=>{if(host.isConnected&&growth===pending)trendView.setGrowth(rows)});
  }).catch(()=>{if(host.isConnected)host.textContent='趋势图暂时无法加载，请刷新页面。'});
  const cards=[...document.querySelectorAll('#view .ledger-stat')];
  for(const [index,metric] of Object.keys(metricNames).entries()){
    const card=cards[index];card.tabIndex=0;card.setAttribute('role','button');
+   const tile=document.createElement('div'),actions=document.createElement('div');
+   tile.className='metric-tile';actions.className='metric-controls';
+   card.replaceWith(tile);tile.append(card,actions);
+   actions.innerHTML=refreshIcon(metricNames[metric]);
+   actions.prepend(card.querySelector('.hint'));
+   const refresh=actions.querySelector('button'),status=actions.querySelector('small');
+   refresh.onclick=async()=>{
+     refresh.disabled=true;delete refresh.dataset.success;refresh.setAttribute('aria-busy','true');status.textContent='';
+     try{
+       const next=await request(ledgerQuery());
+       if(!card.isConnected)return;
+       const fresh=overviewDays(next.days),temp=document.createElement('template');
+       temp.innerHTML=overviewCards(next,fresh);
+       const updated=temp.content.querySelectorAll('.ledger-stat')[index];
+       for(const tag of ['b','footer'])card.querySelector(tag).replaceWith(updated.querySelector(tag));
+       if(trendView)trendView.update(metric,fresh);
+       else pendingMetrics.set(metric,fresh);
+       if(metric==='accounts'){
+         growth=loadGrowth(next);
+         const pending=growth,rows=await pending;
+         if(card.isConnected&&pending===growth)trendView?.setGrowth(rows);
+       }
+       refresh.title='已刷新 '+beijing(Date.now()).slice(-8);
+       refresh.dataset.success='';status.textContent='已刷新';
+       setTimeout(()=>{if(status.textContent==='已刷新')status.textContent=''},1800);
+     }catch{status.textContent='刷新失败'}
+     finally{refresh.disabled=false;refresh.removeAttribute('aria-busy')}
+   };
    card.setAttribute('aria-label','查看'+metricNames[metric]+'趋势');
    card.setAttribute('aria-pressed',String(metric===selectedMetric));
    card.onclick=()=>{selectedMetric=metric;cards.forEach(it=>it.setAttribute('aria-pressed',String(it===card)));
@@ -230,119 +418,134 @@ function ledgerOverview(s){
  }
  setTicketCount(s.pending);
 }
-let graphSource=null,graphObserver=null;
-function drawGraph(s,bar,width,metric=bar?'traffic':'direct'){
- const title=metricNames[metric];
- const display=v=>v==null?'—':bar?volume(v):percent(v);
- graphSource=s;
- const daily=s.days,vs=daily.map(d=>bar?traffic(d):pct(d)),valid=vs.filter(v=>v!=null),top=valid.length?Math.max(...valid):0,low=valid.length?Math.min(...valid):0;
- const [scale,u]=unit(top),w=width||(bar?450:700),h=245,L=bar?43:65,R=12,T=13,B=29,W=w-L-R,H=h-T-B;
- let min=0,max=bar?1:100;
- if(bar&&top>0){const raw=top*1.08/6,power=10**Math.floor(Math.log10(raw));max=6*power*([1,2,2.5,5,10].find(n=>n*power>=raw)||10)}
- const y=v=>T+H*(max-v)/(max-min),x=i=>L+W*(bar||daily.length===1?(i+.5)/daily.length:.045+.91*i/(daily.length-1));
- let grid='',marks='',axis='',hits='',path='',started=false;
- const ticks=bar?6:5;
- for(let i=0;i<=ticks;i++){const v=min+(max-min)*i/ticks,yy=y(v);grid+='<path class="guide" d="M'+L+' '+yy+' H'+(w-R)+'"/><text class="tick" x="'+(L-9)+'" y="'+(yy+4)+'" text-anchor="end">'+(bar?(v/scale).toFixed(scale>1?2:0):v.toFixed(max-min<=5?2:0)+'%')+'</text>'}
- daily.forEach((d,i)=>{const v=vs[i],xx=x(i);
- const stride=Math.max(1,Math.ceil(daily.length/Math.max(2,Math.floor(W/58))));
- if(i===0||i===daily.length-1||(i%stride===0&&daily.length-1-i>=stride))axis+='<text class="tick" x="'+xx+'" y="'+(h-7)+'" text-anchor="middle">'+esc(d.date.slice(5))+'</text>';
- if(v==null){started=false;return}
- const yy=y(v),bw=Math.min(44,W/daily.length*.68);
- if(bar){marks+='<rect class="bar" rx="3" x="'+(xx-bw/2)+'" y="'+yy+'" width="'+bw+'" height="'+(T+H-yy)+'"/>';if(daily.length<=10&&W/daily.length>=48&&v>0)marks+='<text class="bar-label" x="'+xx+'" y="'+(yy-7)+'" text-anchor="middle">'+(v/scale).toFixed(scale===1?0:2)+'</text>'}
- else{path+=(started?'L':'M')+xx+','+yy+' ';started=true;marks+='<circle class="point" cx="'+xx+'" cy="'+yy+'" r="3.2"/>'}
- const label=d.date+' · '+(title+' '+display(v));
- hits+='<rect tabindex="0" role="img" aria-label="'+esc(label)+'" data-day="'+esc(d.date)+'" data-value="'+esc(label.split(' · ')[1])+'" data-left="'+(xx/w*100)+'" data-top="'+(yy/h*100)+'" class="hit" x="'+(xx-W/daily.length/2)+'" y="'+T+'" width="'+(W/daily.length)+'" height="'+H+'"/>';
- });
- const legend=bar?'合计　'+volume(traffic(s.routes))+'　<span>丨</span> 日均　'+volume(Math.round(traffic(s.routes)/daily.length)):'<i class="line-key"></i> 所选时段 '+percent(pct(s.routes))+'　<span>丨</span> 最高 '+percent(valid.length?top:null)+'　<span>丨</span> 最低 '+percent(valid.length?low:null);
- return '<section class="ledger-box graph-box"><header><h2>'+(bar?'中继流量（'+u+'）':title+'趋势')+' '+expl(bar?'按北京时间统计的每日中继应用流量':'每天至少一次直连出画的账号占比，缺少记录的日期留空')+'</h2><small>'+legend+'</small></header><div class="plot" data-metric="'+metric+'"><svg viewBox="0 0 '+w+' '+h+'" preserveAspectRatio="none" aria-label="'+('每日'+title)+'">'+grid+'<path class="axis" d="M'+L+' '+T+' V'+(T+H)+' H'+(w-R)+'"/>'+axis+'<path class="trend-path" d="'+path+'"/>'+marks+hits+'</svg><output hidden></output>'+(!valid.length?'<span class="graph-empty">该时段暂无记录</span>':'')+'</div></section>';
-}
-function bindGraphs(){graphObserver?.disconnect();const source=graphSource;
- graphObserver=new ResizeObserver(entries=>{for(const {target,contentRect} of entries){if(!target.isConnected||Math.abs((Number(target.dataset.w)||0)-contentRect.width)<1)continue;target.dataset.w=String(contentRect.width);
- const host=document.createElement('div');host.innerHTML=drawGraph(source,target.dataset.metric==='traffic',Math.max(200,contentRect.width),target.dataset.metric);target.querySelector('svg').replaceWith(host.querySelector('svg'))}});
- for(const plot of document.querySelectorAll('.plot')){
- graphObserver.observe(plot);const tip=plot.querySelector('output');const show=el=>{if(!el?.dataset.day)return;tip.innerHTML=esc(el.dataset.day)+'<br><b>'+esc(el.dataset.value)+'</b>';tip.style.left='clamp(74px,'+el.dataset.left+'%,calc(100% - 74px))';tip.style.top='clamp(52px,'+el.dataset.top+'%,92%)';tip.hidden=false};
- plot.onpointerover=e=>show(e.target);plot.onfocusin=e=>show(e.target);plot.onpointerleave=plot.onfocusout=()=>{tip.hidden=true};
-}}
-// A mostly empty time axis hides the days we can actually compare.
-function accountTrend(s){
- const measured=s.days.filter(d=>pct(d)!=null);
- if(measured.length>=4)return drawGraph(s,false);
- const rows=measured.map(d=>{
-  const value=pct(d);
-  return `<div class="reach-day">
-   <time datetime="${esc(d.date)}">${esc(d.date.slice(5))}</time>
-   <small>${num(d.everDirect)} / ${num(d.viewers)} 个账号</small>
-   <strong>${value.toFixed(1)}%</strong>
-   <div aria-hidden="true"><i style="width:${Math.min(100,value)}%"></i></div>
-  </div>`;
- }).join('');
- return `<section class="ledger-box reach-chart">
-  <h2>每日账号直连率</h2>
-  <div class="reach-days">${rows||'<small>所选时段暂无账号记录</small>'}</div>
-  <small>${measured.length} / ${s.days.length} 天有记录 · 仅展示有数据的日期</small>
- </section>`;
-}
-function routeOutcome(s){
- const {viewers:n,firstDirect:first,everDirect:ever}=s.routes;
- const valid=n>0 && first>=0 && first<=ever && ever<=n;
- const bins=valid?[first,ever-first,n-ever]:[0,0,0];
- let offset=0;
- const arcs=bins.map((v,i)=>{
-   const length=valid?v*100/n:0;
-   const arc=length?`<circle class="seg${i}" pathLength="100" stroke-dasharray="${length} 100" stroke-dashoffset="-${offset}" />`:'';
-   offset+=length;
-   return arc;
- }).join('');
- const unit=s.days.length>1?'人天':'人';
- return `<section class="route-overview"><div class="ledger-box outcome">
- <h2>至少一次直连成功</h2>
- <div class="route-split"><div class="route-ring">
- <svg viewBox="0 0 110 110" aria-hidden="true"><circle class="seg2"/>${arcs}</svg>
- <strong>${valid?(100*ever/n).toFixed(1)+'%':'—'}</strong>
- <small>${valid?num(ever)+' / '+num(n)+' '+unit:'暂无记录'}</small></div>
- <dl>${['首次成功','重试成功','未见成功'].map((label,i)=>`<div><dt><i class="seg${i}"></i>${label}</dt><dd>${valid?num(bins[i]):'—'}</dd></div>`).join('')}</dl></div>
- <small>每天按账号去重 · ${s.days.length>1?'跨日重复计入':'仅计尝试过直连的账号'}</small>
- </div>${accountTrend(s)}</section>`;
-}
-function ledgerRoutes(s){
+function routeDiagnostics(s){
  const r=s.routes, avg=(us,n)=>n?(us/n/1000).toFixed(1)+' ms':'—';
  const stages='<div class="ledger-stats">'+
  kpi('等待电脑接单',avg(r.pickupUs,r.picked),num(r.picked||0)+' 次已接单','手机交互请求进入队列至电脑取走的平均耗时，排除附件')+
  kpi('等待电脑回复',avg(r.replyUs,r.replied),num(r.replied||0)+' 次已回复','电脑取走请求至网关收到回复的平均耗时，包括网络传输')+
  kpi('接单前超时',num(r.pickupTimeout||0),'次请求','网关等待超时前，电脑尚未取走请求，不计客户端主动取消')+
  kpi('接单后超时',num(r.replyTimeout||0),'次请求','电脑已取走请求，但未在原请求期限内回复')+'</div>';
- $("#view").innerHTML=routeOutcome(s)+monitorPanel()+`<section class="relay-detail">
- <div class="policy-tabs" role="group" aria-label="线路类型">
- <button data-policy="relay" aria-pressed="true">中转账号 <span id="relay-count">—</span></button>
- <button data-policy="direct" aria-pressed="false">直连账号 <span id="direct-count">—</span></button>
- </div>
- <div id="direct-pane" hidden>
- <div class="direct-tools"><input id="direct-filter" type="search" placeholder="搜索直连账号" aria-label="搜索直连账号"><p>近 16 秒有直连记录 · 每 5 秒刷新</p></div>
- <div class="relay-scroll"><div class="relay-head"><span>账号 · 观测时长</span><span>权益 · 实付</span><span>手机 · 电脑</span><span>最近上报</span></div>
- <div id="direct-diagnostics">正在采样</div></div>
- <p>账号数已去重，每台电脑单独一行。旧版可能只上报首帧，未列出不代表已断开。直连画面不经过服务器，无法统计其视频流量。</p>
- </div>
- <div id="relay-pane">
- <div class="relay-scroll"><div class="relay-head"><span>账号 · 线路时长</span><span>权益 · 实付</span><span>手机 · 电脑</span><span>画面下行</span><span>本轮直连</span></div>
- <div id="relay-diagnostics">正在采样</div></div>
- <p>按累计画面下行量排序，最多显示 50 条。旧版未分类的截图和协商回复计入画面请求。</p></div></section>`+
- '<details class="route-more"><summary>中转流量与每日明细</summary>'+drawGraph(s,true)+'<section class="ledger-box route-table"><h2>每日路由明细</h2><div class="ledger-table-scroll"><table><thead><tr>'+['日期','尝试直连','收到首帧','按尝试次数成功率','实时中继','请求转发'].map(k=>'<th>'+k+'</th>').join('')+'</tr></thead><tbody>'+s.days.slice().reverse().map(d=>'<tr>'+[d.date,num(d.attempt),num(d.direct),percent(attemptRate(d)),volume(d.ws),volume(d.rpc)].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div></section></details>'+
- '<details class="route-more"><summary>连接诊断与首帧耗时</summary>'+directSummary(s)+openingSummary(s.days)+stages+'</details>';bindGraphs();setTicketCount(s.pending);
- const tabs=document.querySelectorAll('.relay-detail [data-policy]');
- for(const button of tabs)button.onclick=()=>{
-   for(const item of tabs){
-     item.setAttribute('aria-pressed',String(item===button));
-     document.getElementById(item.dataset.policy+'-pane').hidden=item!==button;
-   }
+ return directSummary(s)+openingSummary(s.days)+stages;
+}
+let stopRoutes;
+function routeHistory(){
+ return `<section class="line-history ledger-box">
+   <header class="line-heading"><div><h2>连接趋势</h2><div class="metric-controls">${refreshIcon('连接趋势')}</div></div>
+   <div class="trend-switch history-dates" aria-label="统计日期" role="group">
+    ${[['today','今天'],['yesterday','昨日'],['week','近 7 天'],['month','近 30 天'],['custom','自定义']].map(([k,title])=>'<button data-period="'+k+'" aria-pressed="'+(k==='week')+'">'+title+'</button>').join('')}
+   </div></header>
+   <form class="history-custom" hidden><input type="date" aria-label="开始日期" required>至<input type="date" aria-label="结束日期" required><button class="ledger-primary">应用</button></form>
+   <div class="history-message" role="status"></div>
+   <div class="history-body" hidden>
+    <div class="line-summary"></div>
+    <div class="line-heading chart-options"><div class="trend-switch" role="group" aria-label="趋势指标">
+      <button data-measure="count">首屏来源</button><button data-measure="rate">首屏直连率</button><button data-measure="watch">直连时长占比</button><button data-measure="usage">中转流量</button>
+    </div>
+    <div class="trend-switch" role="group" aria-label="统计粒度" hidden><button data-step="60">每小时</button><button data-step="15">每 15 分钟</button></div>
+    </div>
+    <div class="line-plot" role="img"></div>
+    <p class="line-note"></p>
+    <div class="line-details"></div>
+   </div>
+ </section>`;
+}
+function ledgerRoutes(){
+ $('#view').innerHTML=monitorPanel()+routeHistory();
+ const stop=watchNetwork(),box=$('.line-history'),find=s=>box.querySelector(s);
+ const dates=find('.history-dates'),form=find('form'),[start,end]=form.querySelectorAll('input');
+ const refresh=find('.metric-controls button'),message=find('.history-message');
+ let historyView,revision=0,current='week',range,days=[],measure='count',step=60;
+ stopRoutes=()=>{stop();revision++;historyView?.dispose()};
+ function draw(){
+   if(!historyView)return;
+   const fine=days.length===1&&measure!=='usage'&&measure!=='watch';
+   find('[data-step]').parentElement.hidden=!fine;
+   for(const b of box.querySelectorAll('[data-step]'))b.setAttribute('aria-pressed',String(+b.dataset.step===step));
+   for(const b of box.querySelectorAll('[data-measure]'))b.setAttribute('aria-pressed',String(b.dataset.measure===measure));
+   historyView.update(days,measure,fine?step:0);
+ }
+ function selectPeriod(name){
+   for(const b of dates.querySelectorAll('button'))b.setAttribute('aria-pressed',String(b.dataset.period===name));
+ }
+ async function query(name,custom){
+   const token=++revision,yesterday=lastDays(2).start;
+   const period=name==='custom'?custom:name==='yesterday'?{start:yesterday,end:yesterday}:lastDays({today:1,week:7,month:30}[name]);
+   refresh.disabled=true;message.textContent='正在更新…';selectPeriod(name);
+   try{
+     const report=await request('overview?'+new URLSearchParams(period));
+     if(token!==revision||!box.isConnected)return;
+     days=overviewDays(report.days);range=period;current=name;
+     setTicketCount(report.pending);
+     const totals=sumOpenings(days.map(d=>d.opened));
+     const {directFirst,relayFirst,start:opened}=totals,shown=directFirst+relayFirst;
+     const cells=[['首屏直连率',percent(shown?100*directFirst/shown:null)],['首屏走直连',opened?num(directFirst)+' 次':'—'],['首屏走中转',opened?num(relayFirst)+' 次':'—'],['未确认显示',opened?num(Math.max(0,opened-shown))+' 次':'—']];
+     const total=k=>days.reduce((a,d)=>a+(d[k]||0),0);
+     const du=total('watchDirectUs'),ru=total('watchRelayUs');
+     const duration=v=>du+ru?lineDuration(Math.floor(v/1e6)):'—';
+     cells.push(['直连时长占比',watchShare(du,ru)],['直连时长',duration(du)],['中转时长',duration(ru)],['中转转直连',du+ru?num(total('watchSwitches'))+' 次':'—']);
+     find('.line-summary').innerHTML='<dl>'+growthCells(cells)+'</dl>';
+     message.textContent=(period.start===period.end?period.start:period.start+' 至 '+period.end)+' · 北京时间';
+     const details=find('.line-details');
+     details.innerHTML='<details><summary>每日明细</summary><div class="ledger-table-scroll"><table><thead><tr>'+
+       ['日期','直连时长占比','直连时长','中转时长','首屏走直连','首屏走中转','首屏直连率','中转后转直连','未确认显示','中转流量','尝试直连','直连尝试成功率','账号直连率'].map(label=>'<th>'+label+'</th>').join('')+
+       '</tr></thead><tbody>'+days.slice().reverse().map(d=>{
+         const o=d.opened,n=o.directFirst+o.relayFirst;
+         const count=v=>o.start?num(v):'—';
+         return '<tr>'+[d.date,watchShare(d.watchDirectUs,d.watchRelayUs),...[d.watchDirectUs,d.watchRelayUs].map(v=>d.watchDirectUs||d.watchRelayUs?lineDuration(Math.floor((v||0)/1e6)):'—'),count(o.directFirst),count(o.relayFirst),percent(n?100*o.directFirst/n:null),count(o.promoted),count(Math.max(0,o.start-n)),volume(traffic(d)),num(d.attempt||0),percent(attemptRate(d)),percent(pct(d))].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>';
+       }).join('')+'</tbody></table></div></details><details><summary>技术诊断与耗时</summary><div class="line-advanced"></div></details>';
+     details.lastElementChild.ontoggle=e=>{
+       if(e.target.open&&!e.target.querySelector('div').childElementCount)e.target.querySelector('div').innerHTML=routeDiagnostics(report);
+     };
+     find('.history-body').hidden=false;
+     if(!historyView){
+       try{
+         const {mountRouteTrend}=await chartsModule();
+         if(token!==revision||!box.isConnected)return;
+         historyView=mountRouteTrend(find('.line-plot'),sumOpenings,volume);
+       }catch{find('.line-plot').textContent='暂时无法加载图表，可查看下方每日明细。'}
+     }
+     draw();
+   }catch{
+     if(token!==revision)return;
+     selectPeriod(current);
+     message.textContent='查询失败，请重试。'+(range?'下方仍为 '+range.start+' 至 '+range.end+' 的数据。':'');
+   }finally{if(token===revision)refresh.disabled=false}
+ }
+ refresh.onclick=()=>query(current,range);
+ dates.onclick=e=>{
+   const name=e.target.dataset.period;
+   if(!name)return;
+   form.hidden=name!=='custom';
+   if(!form.hidden){
+     const initial=range||lastDays(7);
+     start.max=end.max=lastDays(1).end;
+     start.value=initial.start;end.value=initial.end;end.setCustomValidity('');
+     start.focus();
+   }else query(name);
  };
- watchNetwork(s);
+ form.oninput=()=>end.setCustomValidity('');
+ form.onsubmit=e=>{
+   e.preventDefault();
+   const span=(Date.parse(end.value)-Date.parse(start.value))/86400000;
+   if(span<0||span>=90){end.setCustomValidity('请选择连续 1 至 90 天');end.reportValidity();return}
+   query('custom',{start:start.value,end:end.value});
+ };
+ find('.chart-options').onclick=e=>{
+   if(e.target.dataset.measure)measure=e.target.dataset.measure;
+   else if(e.target.dataset.step)step=+e.target.dataset.step;
+   else return;
+   draw();
+ };
+ query('week');
 }
 function setTicketCount(n){$("#ticket-count").textContent=num(n);$("#ticket-count").hidden=!n;$("#notification").classList.toggle('has-tickets',n>0)}
 function ledgerSettings(){$("#view").innerHTML='<section class="panel"><h2>当前账户</h2><p>'+esc(identity.Name)+' · '+esc(roleNames[identity.Role])+'</p><p>外观设置保存在当前浏览器。使用顶栏的主题菜单可切换浅色、深色或跟随系统。</p><button id="settings-exit">退出登录</button></section>';$("#settings-exit").onclick=()=>$("#logout").click()}
 function ledgerRoute(k){
  trendView?.dispose();trendView=null;
+ salesView?.dispose();salesView=null;
+
  document.querySelector('.overview-counts')?.remove();
- graphObserver?.disconnect();
+ stopRoutes?.();stopRoutes=null;
  $("#crumb").textContent=nav[k];$("#ledger-tools").hidden=!["routes","overview","sponsors"].includes(k);
  $("#monogram").textContent=(identity.Name||'S').slice(0,1).toUpperCase();$("#notification").hidden=!visibleSections().includes('support');
  $("#operator-menu").hidden=true;$("#profile-trigger").setAttribute("aria-expanded","false");document.body.classList.remove("nav-open");$("#nav-toggle").setAttribute("aria-expanded","false");
@@ -375,7 +578,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  $("#ledger-range").onclick=dateDialog;$("#global-search").onclick=openFinder;
  $("#ledger-span").onchange=e=>{if(e.target.value==='custom'){dateDialog();e.target.value=ledgerPeriod?'custom':String(span)}else chooseRange(lastDays(Number(e.target.value)))};
  $("#run-query").onclick=()=>{const v=$("#ledger-span").value;if(v!=='custom'){span=Number(v);ledgerPeriod=null}route()};
- $("#ledger-help").onclick=()=>ledgerDialog('后台使用说明','<p>运营总览、路由指标和广告管理支持按北京时间筛选。选定周期后点击「查询」，点击总览指标切换趋势，悬停或轻触查看当日数值，拖动图底滑块查看区间统计。</p><p>在账户管理中搜索账号后可查看权益和设备。变更操作按团队角色授权，成功提交的变更可在审计日志追溯。</p>');
+ $("#ledger-help").onclick=()=>ledgerDialog('后台使用说明','<p>路由指标顶部显示当前连接，点击账号查看详情。下方日期只影响连接趋势，按北京时间统计。订单默认显示全部，点击「生效时间」切换先后顺序。</p><p>点击总览卡片切换趋势，点击右上角的刷新图标更新该项。首屏直连率按每次打开后第一帧的线路统计，可按小时或每 15 分钟查看。账号直连率按天去重。</p><p>在账户管理中搜索账号后可查看权益和设备。变更操作按团队角色授权，成功提交的变更可在审计日志追溯。</p>');
  $("#notification").onclick=()=>{location.hash='support'};document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>location.hash=b.dataset.go);
  const menu=$("#operator-menu"),btn=$("#profile-trigger");btn.onclick=()=>{menu.hidden=!menu.hidden;btn.setAttribute('aria-expanded',String(!menu.hidden))};
  document.addEventListener('click',e=>{if(!menu.contains(e.target)&&!btn.contains(e.target)){menu.hidden=true;btn.setAttribute('aria-expanded','false')}});
@@ -439,16 +642,22 @@ function openingSummary(days){
  const rate=row=>funnelRate(row.first||0,row.start||0);
  const reconnectRate=row=>row.observed30?funnelRate(row.interrupted30||0,row.observed30):'—';
  const coverage=row=>row.directObservation?funnelRate(row.observed30||0,row.directObservation):'—';
+ const resolved=r=>(r.outShown||0)+(r.outTimeout||0)+(r.outDecode||0)+(r.outCapture||0)+(r.outDenied||0);
+ const finalRate=r=>resolved(r)?funnelRate(r.outShown||0,resolved(r)):'—';
  const recovery=row=>row.relayFirst?funnelRate(row.promoted||0,row.relayFirst):'—';
  const translated={ios:'iPhone',ipad:'iPad',android:'安卓',windows:'Windows',macos:'Mac',unknown:'未知',cold:'冷启动',warm:'预热',open:'打开',resume:'恢复',switch:'切窗',cell:'蜂窝',wifi:'Wi-Fi',other:'其他',wired:'有线',hd:'高清',auto:'自动',smooth:'流畅',responsive:'响应优先',original:'原画'};
  const body=Array.from(groups).sort((a,b)=>b[1].start-a[1].start).map(([key,r])=>{
    const name=key.split('.').map(k=>translated[k]||k).join(' ');
-   return '<tr>'+[name,num(r.peakUsers),funnelRate(r.firstUsers||0,r.users||0),num(r.start),num(r.attempt||0),rate(r),num(r.shown||0),quantile(r,.5),quantile(r,.95),phaseTime(r,'channel',.95),phaseTime(r,'visible',.95),recovery(r),reconnectRate(r),coverage(r),num(r.freeze||0),r.gapEvents?num(r.gapEvents):r.freeze?"—":"0"].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>';
+   return '<tr>'+[name,num(r.peakUsers),funnelRate(r.firstUsers||0,r.users||0),num(r.start),num(r.attempt||0),rate(r),finalRate(r),num(r.outRecovered||0),num(r.shown||0),quantile(r,.5),quantile(r,.95),phaseTime(r,'channel',.95),phaseTime(r,'visible',.95),recovery(r),reconnectRate(r),coverage(r),num(r.freeze||0),r.gapEvents?num(r.gapEvents):r.freeze?"—":"0"].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>';
  }).join('');
  const n=k=>num(total[k]||0);
  return `<section class="ledger-box growth-box"><header><h2>单次打开体验</h2><small>按手机每次选择画面统计，重试归入同一次打开</small></header>
- <dl>${growthCells([['首轮直连先出画',rate(total)],['首帧 P50',quantile(total,.5)],['首帧 P95',quantile(total,.95)]])}</dl>
- <p>中转先出画后转直连　${esc(recovery(total))}　切回直连 P50　${esc(quantile(total,.5,"promotedMs",total.promoted))}　P95　${esc(quantile(total,.95,"promotedMs",total.promoted))}</p>
+ <dl>${growthCells([['最终出画率',finalRate(total)],['首轮直连先出画',rate(total)],['中转转直连',recovery(total)]])}</dl>
+ ${total.outcome?`<p>新版结果回执 ${n('outcome')} 次　确认出画 ${n('outShown')} 次，其中超时后出画 ${n('outRecovered')} 次。</p>
+ <p>未出画　超时 ${n('outTimeout')} 次　采集失败 ${n('outCapture')} 次　解码错误 ${n('outDecode')} 次　访问受限 ${n('outDenied')} 次</p>
+ <p>最终出画率按每次打开计算，直连或中转确认显示均算成功。未显示时最多观察约 90 秒。排除提前取消 ${n('outCancel')} 次、显示无法确认 ${n('outUnknown')} 次及未收到结果回执的打开（含旧版）。</p>`:'<p>尚无新版结果回执，最终出画率暂不可用。</p>'}
+ <dl>${growthCells([['打开次数',n('start')],['首帧 P50',quantile(total,.5)],['首帧 P95',quantile(total,.95)]])}</dl>
+ <p>中转切回直连 P50　${esc(quantile(total,.5,"promotedMs",total.promoted))}　P95　${esc(quantile(total,.95,"promotedMs",total.promoted))}</p>
  ${volume}<p>每天首次上报的打开中，首轮直连先出画 ${n('firstUsers')} / ${n('users')} 人天。跨日可重复。单日最多 ${num(peakUsers)} 个不同账号，${peakUsers>=200?'已达到 200 个账号的整体参考量，仍需按版本和网络分组比较':'未达到单日 200 个账号的参考量'}。</p>
  <p>直连先出画后，30 秒内重新建连　${esc(reconnectRate(total))}　可判定比例　${esc(coverage(total))}</p>
  <p>打开 ${n('start')} 次　已显示 ${n('shown')} 次　直连显示 ${n('visible')} 次　中转显示 ${n('relayVisible')} 次　取消 ${n('cancel')} 次　权限拒绝 ${n('denied')} 次　超时 ${n('timeout')} 次</p>
@@ -458,7 +667,7 @@ function openingSummary(days){
  <p>显示未确认 ${n('renderUnknown')}　采集报错 ${n('captureError')}　未收包 ${n('noPacket')}　组帧未完成 ${n('frameIncomplete')}　解码报错 ${n('decodeError')}</p>
  </details>
  <details><summary>查看手机与电脑版本、网络及画质分组</summary>
- <div class="ledger-table-scroll"><table><thead><tr>${['组合','单日最多账号','每日首次直连先出画','打开','协商','首轮先出画','已显示','首帧 P50','首帧 P95','通道就绪 P95','直连显示 P95','中转转直连','直连 30 秒内重连','可判定比例','有停顿的打开','停顿次数'].map(k=>'<th>'+k+'</th>').join('')}</tr></thead><tbody>${body}</tbody></table></div>
+ <div class="ledger-table-scroll"><table><thead><tr>${['组合','单日最多账号','每日首次直连先出画','打开','协商','首轮先出画','最终出画率','超时后出画','已显示','首帧 P50','首帧 P95','通道就绪 P95','直连显示 P95','中转转直连','直连 30 秒内重连','可判定比例','有停顿的打开','停顿次数'].map(k=>'<th>'+k+'</th>').join('')}</tr></thead><tbody>${body}</tbody></table></div>
  <p>重连率仅统计直连先出画、且已报告重新建连或观察满 30 秒的打开。提前结束且未报告重连的 ${num((total.directObservation||0)-(total.observed30||0))} 次暂无法判定。换网交接也可能重新建连。旧数据缺少观察标记，单独保留全部线路重连计数 ${n('reconnect')} 次。</p>
  <p>分位数为已显示样本的分桶上界。首次出画后观察满 30 秒 ${n('complete30')} 次，较高热状态 ${n('thermal')} 次。中转转直连按先看到中转画面、后看到直连画面的比例统计，时间从中转首次显示算起。新版从操作开始计时，等待下一帧超过 500 ms 记一次停顿，结束观察时仍在等待也计入，连续操作合并，每次打开最多 8 次。苹果端按可见帧提交、安卓端按渲染回执统计。旧版按帧间隔统计，请按版本比较。两条线路可同时计入，缺报不补算。</p></details></section>`;
 }
@@ -471,6 +680,8 @@ function directSummary(s){
  return `<section class="ledger-box growth-box">
  <header><h2>直连体验</h2><small>按北京时间逐日去重，多日合计为账号人天</small></header>
  <dl>${growthCells([['当天首次尝试成功',funnelRate(r.firstDirect,r.viewers)],['当天至少成功一次',funnelRate(r.everDirect,r.viewers)],['首帧回报用时小于 3 秒',funnelRate(r.under1s+r.under3s,samples)]])}</dl>
+ <dl>${growthCells([['直连时长占比',watchShare(r.watchDirectUs,r.watchRelayUs)],['直连 / 中转时长',lineDuration(Math.floor((r.watchDirectUs||0)/1e6))+' / '+lineDuration(Math.floor((r.watchRelayUs||0)/1e6))],['中转转直连',num(r.watchSwitches||0)+' 次']])}</dl>
+ <p>按设备连续信号估算，间隔超过 16 秒不计。中转后收到直连首帧上报计一次切换。仅统计功能上线后的时段。</p>
  <p>观测到远控 ${r.remoteActive?num(r.remoteActive)+" 人天":"—"}　·　当天首次失败、后来成功 ${r.viewers?num(r.everDirect-r.firstDirect)+" 人天":"—"}</p>
  <details><summary>查看失败阶段与统计范围</summary>
  <p>候选收集 ${num(r.gather)}　协商 ${num(r.signal)}　ICE 建连 ${num(ice)}　画面启动 ${num(r.media)}　无结果 ${num(unknown)}</p>
@@ -480,13 +691,15 @@ function directSummary(s){
 function growthCells(items){
  return items.map(([k,v])=>'<div><dt>'+esc(k)+'</dt><dd>'+esc(v)+'</dd></div>').join('')
 }
+let growthSequence=0;
 async function loadGrowth(s){
+ const token=++growthSequence;
  const box=document.getElementById('growth-report');
  if(!box)return;
  const period={start:s.days[0].date,end:s.days.at(-1).date};
  try{
   const g=await request('overview?growth=1&'+new URLSearchParams(period));
-  if(!box.isConnected)return;
+  if(!box.isConnected||token!==growthSequence)return;
   const add=f=>g.Days.reduce((n,d)=>n+f(d),0);
   const rate=f=>funnelRate(add(d=>f(d).Hits),add(d=>f(d).Eligible));
   const money=m=>Object.entries(m).sort().map(([k,n])=>k+' '+(n/1000).toFixed(2)).join('  ·  ')||'—';
@@ -505,6 +718,30 @@ async function loadGrowth(s){
    const a=document.createElement('a');a.href=URL.createObjectURL(file);a.download='Sharkode-'+period.start+'-'+period.end+'.json';a.click();
    setTimeout(()=>URL.revokeObjectURL(a.href),10000)
   };
+  const sales=$('.sales-chart');
+  chartsModule().then(({mountSales})=>{
+    if(!box.isConnected||token!==growthSequence)return;
+    salesView?.dispose();sales.hidden=false;
+    salesView=mountSales(sales,g.Days);
+    const action=document.createElement('div');
+    action.className='metric-controls';
+    action.innerHTML=refreshIcon('付费趋势');
+    sales.querySelector('h2').append(action);
+    const button=action.querySelector('button');
+    button.onclick=async()=>{
+      button.disabled=true;
+      const result=await loadGrowth(s);
+      if(button.isConnected){
+        button.disabled=false;
+        if(!result)action.querySelector('small').textContent='刷新失败';
+      }
+    };
+  }).catch(()=>{if(box.isConnected){sales.hidden=false;sales.textContent='金额趋势暂不可用'}});
   return g.Days;
- }catch(e){box.textContent='经营数据暂不可用，请重新查询。'}
+ }catch(e){
+   if(token!==growthSequence||!box.isConnected)return;
+   box.textContent='经营数据暂不可用，请重新查询。';
+   const note=$('.sales-chart .sales-note');
+   if(note)note.textContent='刷新失败，当前为上次成功查询的数据。';
+ }
 }

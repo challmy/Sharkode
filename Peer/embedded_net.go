@@ -1,3 +1,4 @@
+// Adapted from BlanCat (@BlanCatOra), Sharkode community PR #2.
 package peer
 
 import (
@@ -21,8 +22,7 @@ var errTailnetUnavailable = errors.New("embedded tailnet is not connected")
 
 // tailnetInterface returns the synthetic overlay interface while the embedded
 // node is running. It looks like a system Tailscale interface to routeNet.
-func tailnetInterface() *transport.Interface {
-	overlay := currentTailnet()
+func tailnetInterface(overlay tailnetOverlay) *transport.Interface {
 	if overlay == nil {
 		return nil
 	}
@@ -49,7 +49,7 @@ func tailnetInterface() *transport.Interface {
 
 // listenUDP binds a tailnet socket on one of the node's own overlay addresses.
 // Traffic stays inside tsnet; no OS socket or system VPN is created.
-func (n *tailnetNode) listenUDP(network string, addr *net.UDPAddr) (transport.UDPConn, error) {
+func (n *embeddedNode) listenUDP(network string, addr *net.UDPAddr) (transport.UDPConn, error) {
 	if addr == nil {
 		return nil, errTailnetUnavailable
 	}

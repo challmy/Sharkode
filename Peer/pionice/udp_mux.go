@@ -5,6 +5,7 @@ package ice
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -91,6 +92,9 @@ type UDPMuxParams struct {
 	// to a muxed connection. It must not block. The data slice is reused after
 	// the callback returns and must be copied if it is retained.
 	OnUnhandledPacket func(data []byte, addr netip.AddrPort)
+	// PassiveHandover lets an inbound-only proxy reuse its source port for
+	// a new ICE generation while the previous connection is still active.
+	PassiveHandover bool
 }
 
 // NewUDPMuxDefault creates an implementation of UDPMux.
@@ -593,6 +597,10 @@ func (m *UDPMuxDefault) readFromUDPConn(
 	return
 }
 
+func isSTUNType(data []byte, typ stun.MessageType) bool {
+	return stun.IsMessage(data) && binary.BigEndian.Uint16(data[:2]) == typ.Value()
+}
+
 func (m *UDPMuxDefault) connWorker() { //nolint:cyclop
 	logger := m.params.Logger
 
@@ -627,8 +635,11 @@ func (m *UDPMuxDefault) connWorker() { //nolint:cyclop
 		destinationConn := m.addressMap[srcAddr]
 		m.addressMapMu.Unlock()
 
-		// If we haven't seen this address before but is a STUN packet lookup by ufrag
-		if destinationConn == nil && stun.IsMessage(buf[:n]) {
+		// A proxy can reuse an address before its previous ICE session retires.
+		// Route the request by ufrag for authentication, leaving the address
+		// mapping intact until the receiving agent sends a Binding Success.
+		if (destinationConn == nil && stun.IsMessage(buf[:n])) ||
+			(m.params.PassiveHandover && isSTUNType(buf[:n], stun.BindingRequest)) {
 			msg := &stun.Message{
 				Raw: append([]byte{}, buf[:n]...),
 			}

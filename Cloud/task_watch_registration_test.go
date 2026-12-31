@@ -84,3 +84,40 @@ func TestCancelWatchWithoutHost(t *testing.T) {
 	check(primary, "status", 200, `"active":false`)
 	check(second, "status", 200, `"active":true`)
 }
+
+func TestIslandPriorityScope(t *testing.T) {
+	f := mailSetup(t)
+	now := time.Now().Unix()
+	base := watchRecord{Token: "phone", Environment: "development", Expires: now + 3600}
+	base.Island.LiveToken = "island"
+	if err := f.g.biz.db.Update(func(tx *bolt.Tx) error {
+		for i, key := range []string{"u/mac/a", "u/mac/b", "u/pc/c", "u/pc/d", "other/mac/e", "u/pc/f"} {
+			r := base
+			r.PendingKind = "approval"
+			r.Last = key
+			r.PendingAt = now - 10 + int64(i)
+			switch i {
+			case 1:
+				r.Token = "other"
+			case 2:
+				r.Island.LiveToken = "other"
+			case 3:
+				r.MuteApproval = true
+			case 5:
+				r.PendingAt = now - 901
+			}
+			if err := save(tx, "task-watch", key, r); err != nil {
+				return err
+			}
+		}
+		if got := priorityWatch(tx, "u/", "u/mac/z", base, now); got.islandTask != "mac/a" {
+			t.Fatalf("wrong decision: %q", got.islandTask)
+		}
+		if got := priorityWatch(tx, "u/", "u/mac/a", base, now); got.Last != "" {
+			t.Fatal("resolved decision persisted")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

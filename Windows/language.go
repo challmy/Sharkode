@@ -118,6 +118,9 @@ func panelSwitch(name string, value *bool) (bool, error) {
 	if value == nil {
 		b, e := os.ReadFile(path)
 		if os.IsNotExist(e) {
+			if name == canvasExtra || name == canvasACPWrite || name == canvasACP || name == canvasClaude || name == canvasHistory {
+				return false, nil
+			}
 			// Only a missing setting inherits the default.
 			return true, nil
 		}
@@ -137,4 +140,15 @@ func panelSwitch(name string, value *bool) (bool, error) {
 func sharingPreference(name string) bool {
 	enabled, err := panelSwitch(name, nil)
 	return err == nil && enabled
+}
+
+// Keep the proposed setting separate from the effective permission. Only a
+// local decision can grant access; an unreadable file never implies consent.
+func canvasConsentPending() bool {
+	path, err := languageFile()
+	if err != nil {
+		return false
+	}
+	_, err = os.Lstat(filepath.Join(filepath.Dir(path), canvasExtra))
+	return os.IsNotExist(err)
 }

@@ -8,13 +8,14 @@ final class SkyPad extends View {
     private final Main app;
     private final SkyTalk sky;
     private final boolean orb;
-    private final Drawable stars;
+    private final Drawable symbol;
     private final Paint fill=new Paint(1),rim=new Paint(1),ink=new Paint(1);
+    private final Matrix orbit=new Matrix();
     private final RectF box=new RectF();
     SkyPad(Main app,SkyTalk sky,boolean orb){
         super(app);this.app=app;this.sky=sky;this.orb=orb;
-        stars=app.getDrawable(app.drawableId("sky_sparkles")).mutate();stars.setTint(Color.WHITE);
-        fill.setColor(Color.BLACK);
+        symbol=app.getDrawable(app.drawableId(sky.pilot?"pilot_mark":"skydive_mark")).mutate();symbol.setTint(Color.WHITE);
+        fill.setColor(orb?0x22505c78:Color.BLACK);
         rim.setStyle(Paint.Style.STROKE);
         ink.setColor(Color.WHITE);ink.setTypeface(Typeface.create("sans-serif-medium",0));
         ink.setStrokeCap(Paint.Cap.ROUND);ink.setStrokeWidth(app.dp(2));
@@ -27,28 +28,46 @@ final class SkyPad extends View {
         invalidate();
     }
     @Override protected void onSizeChanged(int w,int h,int oldW,int oldH){
-        rim.setShader(new LinearGradient(0,0,w,h,new int[]{0xff32ade6,Color.WHITE,0xff5856d6},null,Shader.TileMode.CLAMP));
+        rim.setShader(new SweepGradient(w/2f,h/2f,
+            new int[]{0xff5b6470,0xff9ba5b3,0xffb8dfff,Color.WHITE,0xffc9a8e1,0xff616372,0xff5b6470},
+            new float[]{0,65/360f,110/360f,138/360f,167/360f,210/360f,1}));
     }
     @Override protected void onDraw(Canvas c){
         float mid=getHeight()/2f;
-        int inset=app.dp(1);
+        boolean animate=isShown() && getWindowVisibility()==VISIBLE && android.animation.ValueAnimator.areAnimatorsEnabled();
+        float angle=animate?(android.os.SystemClock.uptimeMillis()%4000)*.09f:0;
+        orbit.setRotate(angle-90,getWidth()/2f,mid);
+        rim.getShader().setLocalMatrix(orbit);
+        if(animate)postInvalidateOnAnimation();
+        float inset=app.getResources().getDisplayMetrics().density*(sky.active?1.3f:.95f);
         box.set(inset,inset,getWidth()-inset,getHeight()-inset);
-        if(sky.active)fill.setShadowLayer(app.dp(10),0,0,0x7032ade6);else fill.clearShadowLayer();
-        c.drawRoundRect(box,mid,mid,fill);rim.setStrokeWidth(app.dp(sky.active?2:1));c.drawRoundRect(box,mid,mid,rim);
+        rim.setShadowLayer(app.dp(4),0,0,sky.active?0x595856d6:0x245856d6);
+        c.drawRoundRect(box,mid,mid,fill);rim.setStrokeWidth(2*inset);c.drawRoundRect(box,mid,mid,rim);
         String label=orb?"":getContentDescription().toString();
         float room=Math.max(1,getWidth()-app.dp(58));
         ink.setTextSize(app.dp(17));
         float width=ink.measureText(label);
         if(width>room){ink.setTextSize(ink.getTextSize()*room/width);width=room;}
-        float x=(getWidth()-width)/2f-(orb?0:app.dp(5));
-        if(!orb)c.drawText(label,x+app.dp(20),mid-(ink.ascent()+ink.descent())*.5f,ink);
-        c.save();c.translate(x-(orb?0:app.dp(5)),mid);
+        float gap=app.dp(sky.pilot?33:30);
+        float x=sky.continuous?app.dp(20):(getWidth()-width-gap)/2f;
+        if(!orb)c.drawText(label,x+gap,mid-(ink.ascent()+ink.descent())*.5f,ink);
+        c.save();c.translate(orb?getWidth()/2f:x+(gap-app.dp(10))/2,mid);
+        if(sky.continuous){
+            ink.setStrokeWidth(Math.max(1,app.dp(1.6f)));
+            float radius=app.dp(orb?15:17)*(1+.04f*sky.power);
+            for(int i=0;i<240;i++){
+                double y=1-2*i/239.,a=i*2.399963+Math.toRadians(angle)*1.5,r=Math.sqrt(1-y*y);
+                ink.setColor(Color.argb((int)(150+90*r*Math.sin(a)),155,164,255));
+                c.drawPoint((float)(radius*r*Math.cos(a)),(float)(radius*y),ink);
+            }
+            ink.setColor(Color.WHITE);ink.setStrokeWidth(app.dp(2));c.restore();return;
+        }
         float scale=1+sky.power*.38f;c.scale(scale,scale);
         if(sky.active){
             for(int i=-2;i<=2;i++){
                 float a=app.dp(i*4),b=app.dp(i==0?9:Math.abs(i)==1?6:3);c.drawLine(a,-b,a,b,ink);
             }
-        }else{int r=app.dp(10);stars.setBounds(-r,-r,r,r);stars.draw(c);}
+        }else{int r=app.dp(sky.pilot?11.5f:10);symbol.setBounds(-r,-r,r,r);symbol.draw(c);}
         c.restore();
     }
     @Override public boolean onTouchEvent(MotionEvent event){

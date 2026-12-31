@@ -152,11 +152,11 @@ struct MembershipPages<Root:View,Detail:View>:View {
                     .offset(x:reduce ? 0:sign*swipe)
                     .simultaneousGesture(DragGesture(minimumDistance:8,coordinateSpace:.global)
                         .updating($swipe) { value,state,_ in
-                            let start=sign>0 ? value.startLocation.x : bounds.frame(in:.global).maxX-value.startLocation.x
-                            guard start<32,abs(value.translation.width)>abs(value.translation.height) else{return}
-                            state=min(width,max(0,sign*value.translation.width))
+                            state=min(width,backDistance(value,in:bounds.frame(in:.global),sign:sign))
                         }.onEnded { value in
-                            if swipe>0 && (swipe>width*0.32 || sign*value.predictedEndTranslation.width>width*0.55) {showing=false}
+                            // GestureState may already have reset when the drag ends.
+                            let travel=backDistance(value,in:bounds.frame(in:.global),sign:sign)
+                            if travel>0 && (travel>width*0.32 || sign*value.predictedEndTranslation.width>width*0.55) {showing=false}
                         })
                     .transition(reduce ? .opacity : .move(edge:.trailing))
                     .zIndex(1)
@@ -166,6 +166,12 @@ struct MembershipPages<Root:View,Detail:View>:View {
             .animation(.smooth(duration:0.2),value:swipe==0)
             // The sheet clips transitions. Clipping here cuts off the bottom safe area.
         }
+    }
+
+    private func backDistance(_ value:DragGesture.Value,in frame:CGRect,sign:CGFloat)->CGFloat {
+        let start=sign>0 ? value.startLocation.x-frame.minX : frame.maxX-value.startLocation.x
+        guard start>=0, start<32, abs(value.translation.width)>abs(value.translation.height) else{return 0}
+        return max(0,sign*value.translation.width)
     }
 }
 

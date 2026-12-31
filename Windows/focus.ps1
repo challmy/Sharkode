@@ -27,6 +27,8 @@ function Inside($item) {
 }
 function Composer($item) {
     $label = $item.Current.AutomationId + ' ' + $item.Current.Name + ' ' + $item.Current.HelpText
+    if ($env:PULSELINK_MUSE -eq '1' -and $label -match '(?i)search|find in|搜索|查找') { return $false }
+    if ($env:PULSELINK_MUSE -eq '1' -and $label -match '(?i)(ask|message|chat with|tell) muse|(给|询问|向)\s*muse') { return $true }
     return $label -match '(?i)prosemirror|work with codex|和 codex 一起工作|ask codex|give codex|ask cursor|message codex|message chatgpt|chat.?input|prompt.textarea|composer|message claude|ask a follow|ask anything|send a message|reply to|输入消息|发送消息|输入指令|继续追问|询问后续|给 (claude|codex)'
 }
 $focus = $ae::FocusedElement
@@ -35,7 +37,7 @@ $condition = New-Object System.Windows.Automation.PropertyCondition($ae::Control
 $fields = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition) | Where-Object { Writable $_ })
 $composers = @($fields | Where-Object { Composer $_ })
 if ($composers.Count -eq 1) { $chosen = $composers[0] }
-elseif ($fields.Count -eq 1) { $chosen = $fields[0] }
+elseif ($env:PULSELINK_MUSE -ne '1' -and $fields.Count -eq 1) { $chosen = $fields[0] }
 else { exit 2 }
 $chosen.SetFocus()
 Start-Sleep -Milliseconds 60

@@ -18,7 +18,7 @@ final class DeviceShelf {
         if(id.isEmpty())return;
         try{
             JSONObject item=new JSONObject();
-            for(String key:new String[]{"device","secret","computer","target","windowsHost","windowName"})
+            for(String key:new String[]{"device","secret","computer","target","windowsHost","windowName","directAddress","directPort"})
                 if(session.has(key))item.put(key,session.get(key));
             for(int i=0;i<devices.length();i++){
                 if(id.equals(devices.getJSONObject(i).optString("device"))){item.put("alias",devices.getJSONObject(i).optString("alias"));devices.put(i,item);return;}
