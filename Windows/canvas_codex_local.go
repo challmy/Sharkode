@@ -336,18 +336,20 @@ func probeOneCodexCandidate(dir string, cand codexCandidate) codexProbeResult {
 		return codexProbeResult{}
 	}
 	rows := codexRolloutLines(tail, start)
-	if len(rows) == 0 {
+	// A truncated preview can contain only tool output while earlier chat is still readable.
+	if len(rows) == 0 && start == 0 {
 		return codexProbeResult{}
 	}
-	title, preview := "", rows[len(rows)-1].Text
-	for _, row := range rows {
-		if row.Role == "user" {
-			title = row.Text
-			break
-		}
-	}
-	if title == "" {
+	title, preview := "Codex 会话", ""
+	if len(rows) > 0 {
+		preview = rows[len(rows)-1].Text
 		title = preview
+		for _, row := range rows {
+			if row.Role == "user" {
+				title = row.Text
+				break
+			}
+		}
 	}
 	key := codexLocalPrefix + canvasKey("local-codex/"+native)
 	thread := object{
