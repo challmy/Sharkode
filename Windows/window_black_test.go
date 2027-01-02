@@ -31,12 +31,12 @@ func TestWindowBlackTransitions(t *testing.T) {
 
 func TestWindowPreview(t *testing.T) {
 	p := make([]byte, 4096)
-	p[0] = 255
+	p[32*64+32] = 255
 	if previewHasContent(p) || previewHasContent(p[:10]) {
 		t.Fatal("cursor or truncated")
 	}
 	for i := 0; i < 100; i++ {
-		p[i] = 120
+		p[30*64+i] = 120
 	}
 	if !previewHasContent(p) {
 		t.Fatal("visible preview")
@@ -103,6 +103,40 @@ func TestPrintedWindowPipe(t *testing.T) {
 		out, err := cmd.Output()
 		if err != nil || len(out) != 64*64*3/2 || !previewHasContent(out[:4096]) {
 			t.Fatal("print pipe", err, len(out))
+		}
+	}
+}
+
+func TestWindowOnlyTitleBar(t *testing.T) {
+	// A rendered title bar and mouse do not prove that the client surface works.
+	p := make([]byte, 64*64)
+	for i := 0; i < 64*5; i++ {
+		p[i] = 220
+	}
+	p[32*64+32] = 255
+	if previewHasContent(p) {
+		t.Error("accepted blank fallback with title bar")
+	}
+	for y := 20; y < 40; y++ {
+		for x := 12; x < 52; x++ {
+			p[y*64+x] = 90
+		}
+	}
+	if !previewHasContent(p) {
+		t.Error("missed visible body")
+	}
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("FFmpeg unavailable")
+	}
+	for _, filter := range []string{"format=nv12", relayFilter(30)} {
+		var m windowBlack
+		cmd := exec.Command("ffmpeg", "-nostats", "-hide_banner", "-f", "lavfi", "-i", "color=black:s=640x360:d=1,drawbox=x=0:y=0:w=640:h=28:c=white:t=fill,drawbox=x=160:y=150:w=16:h=20:c=white:t=fill", "-vf", "format=bgra,"+filter+windowBlackFilter, "-f", "null", "-")
+		cmd.Stderr = &m
+		if err := cmd.Run(); err != nil {
+			t.Fatal(err)
+		}
+		if m.due(time.Now().Add(2 * time.Second)).IsZero() {
+			t.Error("missed blank body", filter)
 		}
 	}
 }

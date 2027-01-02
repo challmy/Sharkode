@@ -37,9 +37,10 @@ type videoPath struct {
 
 	// Only writers touch the history. Readers take frames directly from the
 	// channel, so no decoder, JSON processing or read timeout holds this lock.
-	writeMu sync.Mutex
-	posted  [videoQueueSize]time.Time
-	next    int
+	writeMu       sync.Mutex
+	acceptedVideo bool
+	posted        [videoQueueSize]time.Time
+	next          int
 }
 
 type receivedVideo struct {
@@ -53,6 +54,10 @@ type receivedVideo struct {
 func (v *videoPath) enqueue(frame receivedVideo, key bool) bool {
 	v.writeMu.Lock()
 	defer v.writeMu.Unlock()
+	// A delayed opening JPEG must never replace a newer video frame, even after queue wrap.
+	if bytes.HasPrefix(frame.data, []byte("\x00SP1")) && v.acceptedVideo {
+		return false
+	}
 	if n := len(v.packets); key && n > 0 {
 		// The remaining FIFO is the last n successful writes. A simultaneous
 		// read can only shorten this prefix, and the new IDR replaces it.
@@ -70,6 +75,7 @@ func (v *videoPath) enqueue(frame receivedVideo, key bool) bool {
 	}
 	select {
 	case v.packets <- frame:
+		v.acceptedVideo = true
 		v.posted[v.next] = frame.ready
 		v.next = (v.next + 1) % len(v.posted)
 		return true
@@ -246,7 +252,7 @@ func unpack(a []byte) (out []byte, key bool) {
 // Recover short UDP reordering before deciding that the H.264 reference chain
 // is broken. In-order traffic never waits; a persistent gap costs at most
 // eight positions unless we just requested a local repair. A paced IDR
-// sends 16 datagrams per burst. Keep at most 16 bursts for a bounded
+// sends 16 datagrams per burst. Keep at most 32 bursts for a bounded
 // round trip. Never block a complete independent picture behind a repair.
 type videoPacketOrder struct {
 	started     bool
@@ -334,7 +340,14 @@ func (o *videoPacketOrder) accept(pkt *rtp.Packet, consume func(*rtp.Packet)) {
 			o.pending = make(map[uint16]*rtp.Packet, 8)
 		}
 		o.pending[pkt.SequenceNumber] = pkt
-		if start, ok := o.independent(); ok {
+		// A newly complete IDR must end here or include the successor.
+		// Avoid rescanning a growing queue for every in-order fragment behind a gap.
+		var start uint16
+		var ok bool
+		if pkt.Marker || o.pending[pkt.SequenceNumber+1] != nil {
+			start, ok = o.independent()
+		}
+		if ok {
 			for seq := range o.pending {
 				if int16(seq-start) < 0 {
 					delete(o.pending, seq)
@@ -507,7 +520,7 @@ func (p *Link) receiveVideo(t *w.TrackRemote, _ *w.RTPReceiver) {
 			missing = order.missingBefore(pkt.SequenceNumber)
 			if len(missing) > 0 {
 				// Keep the gap recoverable through the existing NACK budget.
-				order.repairUntil = at.Add(gapRepairBudget)
+				order.repairUntil = at.Add(p.repairBudget(at))
 			}
 		}
 		order.accept(pkt, consume)

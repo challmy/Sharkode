@@ -17,7 +17,7 @@ import (
 // with an unavailable video encoder and a synthetic Windows desktop.
 type androidDesktop struct{ testDesktop }
 
-func (*androidDesktop) windows() []windowTarget {
+func (*androidDesktop) windows(windowListMode) []windowTarget {
 	return []windowTarget{{ID: "1/a", Title: "Editor", App: "Editor", Minimized: true}, {ID: "2/b", App: "UntitledApp", Title: "UntitledApp"}}
 }
 func (*androidDesktop) reveal(id string) error {

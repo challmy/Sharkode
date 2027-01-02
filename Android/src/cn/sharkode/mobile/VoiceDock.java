@@ -2,6 +2,7 @@ package cn.sharkode.mobile;
 
 import android.app.AlertDialog;
 import android.graphics.Typeface;
+import android.graphics.Color;
 import android.view.*;
 import android.widget.*;
 import org.json.*;
@@ -39,16 +40,34 @@ final class VoiceDock {
         restore();
         transcript=new TranscriptBalloon(app,this::edit,this::discard);
         app.stage.balloon(transcript);
-        transcript.show(draft,!sending&&recorder==null);
+        transcript.show(draft,recorder==null);
         LinearLayout actions=app.row(parent);actions.setTransitionName("voice.actions");
-        int inset=draft.isEmpty()?app.dp(7):0;actions.setPadding(inset,app.dp(7),inset,app.dp(8));
-        talk=pill(actions,"按住说话",0,1);talk.setTransitionName("voice.talk");
-        bindMic(talk);
-        if(!draft.isEmpty()){
-            actions.addView(new View(app),app.dp(12),1);
-            TextView send=pill(actions,sending?"发送中":"发送",84,0);
-            send.setTransitionName("voice.send");send.setEnabled(!sending);send.setOnClickListener(v->send());
+        boolean split=!draft.isEmpty();
+        int h=app.dp(app.getResources().getConfiguration().orientation==2?50:64);
+        actions.setPadding(0,app.dp(7),0,app.dp(8));actions.setGravity(Gravity.CENTER);
+        LinearLayout left=new LinearLayout(app);left.setGravity(Gravity.CENTER);
+        left.setBackground(shell());
+        actions.addView(left,new LinearLayout.LayoutParams(split?0:app.dp(h==app.dp(50)?148:188),h,split?1:0));
+        talk=new TalkButton();talk.setText("按住说话");talk.setTextSize(18);talk.setIncludeFontPadding(false);
+        talk.setGravity(Gravity.CENTER);talk.setTypeface(null,Typeface.BOLD);talk.setTextColor(-1);
+        left.addView(talk,new LinearLayout.LayoutParams(0,h,1));
+        talk.setTransitionName("voice.talk");bindMic(talk);
+        if(split){
+            View divider=new View(app);divider.setBackgroundColor(0x42ffffff);left.addView(divider,app.dp(1),app.dp(19));
+            ImageButton edit=icon("keys","用键盘编辑");edit.setOnClickListener(v->edit());left.addView(edit,Math.max(app.dp(50),h-app.dp(2)),h);
+            actions.addView(new View(app),Math.round(h*.23f),1);
+            ImageButton send=icon("send",sending?"发送中":"发送");send.setBackground(shell());
+            send.setTransitionName("voice.send");send.setOnClickListener(v->send());
+            send.setAlpha(sending?.55f:1);actions.addView(send,Math.max(app.dp(74),Math.round(h*1.35f)),h);
         }
+    }
+    private android.graphics.drawable.Drawable shell(){
+        android.graphics.drawable.GradientDrawable ink=new android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TL_BR,new int[]{0xff171719,0xff09090a,0xff121213});
+        ink.setCornerRadius(app.dp(34));ink.setStroke(app.dp(1),0x66ffffff);return ink;
+    }
+    private ImageButton icon(String name,String title){
+        ImageButton b=new ImageButton(app);b.setImageResource(app.drawableId(name));b.setColorFilter(Color.WHITE);
+        b.setBackground(null);b.setContentDescription(title);b.setEnabled(!sending);return b;
     }
     void bindMic(View mic){
         mic.setOnClickListener(v->{if(recorder==null)start(mic);else if(holding)release();});
@@ -82,18 +101,16 @@ final class VoiceDock {
         if(app.fullscreen.active())app.fullscreen.voiceChanged();
         else app.dock();
     }
-    private TextView pill(LinearLayout row,String title,int width,int weight){
-        TextView v=weight>0?new TalkButton():app.text(title,20);v.setText(title);v.setTextSize(20);v.setIncludeFontPadding(false);v.setGravity(Gravity.CENTER);v.setTypeface(null,Typeface.BOLD);v.setTextColor(-1);
-        android.graphics.drawable.GradientDrawable ink=new android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TL_BR,new int[]{0xff171719,0xff09090a,0xff121213});
-        ink.setCornerRadius(app.dp(34));ink.setStroke(app.dp(1),0xbbffffff);v.setBackground(ink);row.addView(v,new LinearLayout.LayoutParams(app.dp(width),app.dp(62),weight));
-        return v;
-    }
     private final class TalkButton extends TextView {
         private final android.graphics.Paint ink=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
         private final int[] idle={4,7,11,17,12,8,4};
         private final float[] recent=new float[7];private long last;
         TalkButton(){super(app);ink.setColor(-1);}
-        @Override protected void onDraw(android.graphics.Canvas canvas){
+        private final VoiceGravity gravity=new VoiceGravity();
+    private final int effect=appPref();
+    private int appPref(){return ((Main)getContext()).getPreferences(0).getInt("voiceEffect",0);}
+    @Override protected void onDraw(android.graphics.Canvas canvas){
+            if(gravity.draw(this,canvas,getText().toString(),false,level(),holding,effect))return;
             super.onDraw(canvas);
             float scale=getResources().getDisplayMetrics().density*1.12f;
             float half=getPaint().measureText(getText().toString())/2;
@@ -115,8 +132,8 @@ final class VoiceDock {
     float level(){return recorder==null?0:recorder.level;}
     private void feedback(boolean cancel){
         if(app.fullscreen.active()){app.fullscreen.voiceChanged();return;}
-        talk.setText(cancel?"松开取消":"上滑松开取消");
-        talk.setBackgroundTintList(android.content.res.ColorStateList.valueOf(cancel?0xffc03938:0xff292931));
+        talk.setText(cancel?"松开取消":"上滑取消");
+        if(talk.getParent() instanceof View)((View)talk.getParent()).setBackgroundTintList(android.content.res.ColorStateList.valueOf(cancel?0xffc03938:0xff292931));
         float scale=cancel?.94f:.97f;
         talk.animate().scaleX(scale).scaleY(scale).setDuration(120).start();
         app.stage.recording(true);
@@ -125,7 +142,7 @@ final class VoiceDock {
         holding=false;cancelOnRelease=false;
         if(app.fullscreen.active()){app.fullscreen.voiceChanged();return;}
         if(talk==null)return;
-        talk.setText("按住说话");talk.setBackgroundTintList(null);
+        talk.setText("按住说话");if(talk.getParent() instanceof View)((View)talk.getParent()).setBackgroundTintList(null);
         talk.animate().scaleX(1f).scaleY(1f).setDuration(150).start();
         transcript.show(draft,!sending);
     }
@@ -150,7 +167,7 @@ final class VoiceDock {
             else if(!text.isEmpty()){
                 partial=original.isEmpty()?text:original+" "+text;
                 if(app.fullscreen.active())app.fullscreen.voiceChanged();
-                else transcript.show(partial,false);
+                else transcript.listen(original,partial,talk);
             }
             if(done){
                 app.stage.recording(false);recorder=null;holding=false;
@@ -218,7 +235,7 @@ final class VoiceDock {
                             if(current){draft=stored.optString("text",body);pending=stored.optJSONObject("pending");}
                         }
                     }catch(Exception e){if(current)app.note("无法保存指令回执");}
-                    if(current){sending=false;if(failure==null)animateActions();refresh();if(failure!=null)app.note(failure instanceof HostClient.Rejected?failure.getMessage():"未收到电脑确认。草稿已保留，请先查看原窗口。");}
+                    if(current){sending=false;if(failure==null){if(draft.isEmpty()&&transcript!=null&&!app.fullscreen.active()&&!app.keyboard)transcript.depart();animateActions();}refresh();if(failure!=null)app.note(failure instanceof HostClient.Rejected?failure.getMessage():"未收到电脑确认。草稿已保留，请先查看原窗口。");}
                 });
             });
         }catch(Exception e){sending=false;app.note("无法准备发送，请重试");}

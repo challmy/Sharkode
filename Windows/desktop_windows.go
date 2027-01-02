@@ -99,11 +99,12 @@ func windowPath(hwnd uintptr) string {
 }
 
 type catalog struct {
+	mode    windowListMode
 	entries []windowTarget
 	icons   map[string][]byte
 }
 
-func describeWindow(hwnd uintptr) catalogWindow {
+func describeWindow(hwnd uintptr, mode windowListMode) catalogWindow {
 	visible, _, _ := user.NewProc("IsWindowVisible").Call(hwnd)
 	if visible == 0 {
 		return catalogWindow{}
@@ -112,24 +113,37 @@ func describeWindow(hwnd uintptr) catalogWindow {
 	var r rect
 	ok, _, _ := user.NewProc("GetWindowRect").Call(hwnd, uintptr(unsafe.Pointer(&r)))
 	w := catalogWindow{visible: true, minimized: minimized != 0, bounds: ok != 0 && r.right > r.left && r.bottom > r.top, title: titleOf(hwnd)}
-	if strings.TrimSpace(w.title) == "" {
-		var class [256]uint16
-		user.NewProc("GetClassNameW").Call(hwnd, uintptr(unsafe.Pointer(&class[0])), uintptr(len(class)))
-		w.class = syscall.UTF16ToString(class[:])
-		w.large = r.right-r.left >= 240 && r.bottom-r.top >= 120
+	untitled := strings.TrimSpace(w.title) == ""
+	if !untitled && mode == allWindows {
+		return w
+	}
+	var class [256]uint16
+	user.NewProc("GetClassNameW").Call(hwnd, uintptr(unsafe.Pointer(&class[0])), uintptr(len(class)))
+	w.class = syscall.UTF16ToString(class[:])
+	if !untitled && (mode != smartWindows || w.minimized) {
+		return w
+	}
+	style, _, _ := user.NewProc("GetWindowLongW").Call(hwnd, 0xfffffff0)
+	extended, _, _ := user.NewProc("GetWindowLongW").Call(hwnd, 0xffffffec)
+	w.style, w.extended = uint32(style), uint32(extended)
+	if mode == smartWindows && !w.minimized {
+		var cloaked uint32
+		if err := windows.DwmGetWindowAttribute(windows.HWND(hwnd), windows.DWMWA_CLOAKED, unsafe.Pointer(&cloaked), uint32(unsafe.Sizeof(cloaked))); err == nil {
+			w.cloaked = cloaked != 0
+		}
+	}
+	if untitled {
 		owner, _, _ := user.NewProc("GetWindow").Call(hwnd, 4) // GW_OWNER
 		w.owned = owner != 0
-		style, _, _ := user.NewProc("GetWindowLongW").Call(hwnd, 0xfffffff0)
-		extended, _, _ := user.NewProc("GetWindowLongW").Call(hwnd, 0xffffffec)
-		w.style, w.extended = uint32(style), uint32(extended)
+		w.large = r.right-r.left >= 240 && r.bottom-r.top >= 120
 	}
 	return w
 }
 
 var enumerate = syscall.NewCallback(func(hwnd, param uintptr) uintptr {
 	list := (*catalog)(unsafe.Pointer(param))
-	w := describeWindow(hwnd)
-	if !w.selectable() {
+	w := describeWindow(hwnd, list.mode)
+	if !w.selectable(list.mode) {
 		return 1
 	}
 	id := windowID(hwnd)
@@ -162,8 +176,8 @@ var enumerate = syscall.NewCallback(func(hwnd, param uintptr) uintptr {
 	return 1
 })
 
-func (*winDesktop) windows() []windowTarget {
-	list := catalog{entries: []windowTarget{}, icons: make(map[string][]byte)}
+func (*winDesktop) windows(mode windowListMode) []windowTarget {
+	list := catalog{mode: mode, entries: []windowTarget{}, icons: make(map[string][]byte)}
 	user.NewProc("EnumWindows").Call(enumerate, uintptr(unsafe.Pointer(&list)))
 	var screens []windowTarget
 	for _, m := range monitors() {
@@ -187,8 +201,8 @@ func (d *winDesktop) reveal(id string) error {
 		return errors.New("窗口标识无效。")
 	}
 	hwnd := uintptr(v)
-	w := describeWindow(hwnd)
-	if !w.selectable() || windowID(hwnd) != id {
+	w := describeWindow(hwnd, allWindows)
+	if !w.selectable(allWindows) || windowID(hwnd) != id {
 		return errors.New("目标窗口不可用，请刷新窗口列表。")
 	}
 	if w.minimized {
@@ -304,7 +318,17 @@ func capturePixels(ctx screenContext) ([]byte, screenContext, string, error) {
 	return capturePixelsSized(ctx, 0, 0, true)
 }
 
+func (d *winDesktop) openingStill() ([]byte, screenContext, string, error) {
+	sc, e := displayGeometry(mainDisplay)
+	if e != nil {
+		return nil, sc, "", e
+	}
+	return capturePixelsLimit(sc, 0, 0, false, 640)
+}
 func capturePixelsSized(ctx screenContext, rawW, rawH int, cursor bool) ([]byte, screenContext, string, error) {
+	return capturePixelsLimit(ctx, rawW, rawH, cursor, 1800)
+}
+func capturePixelsLimit(ctx screenContext, rawW, rawH int, cursor bool, edge float64) ([]byte, screenContext, string, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := captureDesktopAccess(); err != nil {
@@ -314,7 +338,7 @@ func capturePixelsSized(ctx screenContext, rawW, rawH int, cursor bool) ([]byte,
 	if ctx.width <= 0 || ctx.height <= 0 {
 		return nil, ctx, "", fail
 	}
-	scale := math.Min(1, 1800/math.Max(float64(ctx.width), float64(ctx.height)))
+	scale := math.Min(1, edge/math.Max(float64(ctx.width), float64(ctx.height)))
 	w, h := int(float64(ctx.width)*scale), int(float64(ctx.height)*scale)
 	if rawW > 0 {
 		if ctx.pinned == "" || rawH <= 0 || rawW > 4096 || rawH > 4096 || !windowAllowsProbe(ctx.window) || windowID(ctx.window) != ctx.pinned {
@@ -556,9 +580,16 @@ func send(records []inputRecord) error {
 	if len(records) == 0 {
 		return nil
 	}
-	n, _, _ := sendInput.Call(uintptr(len(records)), uintptr(unsafe.Pointer(&records[0])), unsafe.Sizeof(records[0]))
+	n, _, why := sendInput.Call(uintptr(len(records)), uintptr(unsafe.Pointer(&records[0])), unsafe.Sizeof(records[0]))
 	if int(n) != len(records) {
-		return errors.New("系统未接受全部输入，请检查窗口权限及当前文字。")
+		kind := "键盘"
+		if records[0].Kind == 0 {
+			kind = "鼠标"
+		}
+		if why == syscall.Errno(0) {
+			return fmt.Errorf("Windows 仅接收 %d/%d 个%s事件，请检查目标窗口与 Sharkode 的权限级别。", n, len(records), kind)
+		}
+		return fmt.Errorf("Windows 仅接收 %d/%d 个%s事件（%v）。", n, len(records), kind, why)
 	}
 	return nil
 }
@@ -716,8 +747,8 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 			}
 			d.releaseDragLocked()
 			if absolute {
-				if ok, _, _ := user.NewProc("SetCursorPos").Call(uintptr(point.X), uintptr(point.Y)); ok == 0 {
-					return errors.New("无法移动指针。")
+				if err := moveRemoteCursor(bounds, int(point.X), int(point.Y)); err != nil {
+					return err
 				}
 			}
 			d.rightDrag = v.Kind == "rightDown"
@@ -738,9 +769,9 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 			if absolute || *v.X != 0 || *v.Y != 0 {
 				xx := bounds.left + int(math.Round(endX*float64(bounds.width-1)))
 				yy := bounds.top + int(math.Round(endY*float64(bounds.height-1)))
-				if ok, _, _ := user.NewProc("SetCursorPos").Call(uintptr(xx), uintptr(yy)); ok == 0 {
+				if err := moveRemoteCursor(bounds, xx, yy); err != nil {
 					d.releaseDragLocked()
-					return errors.New("无法拖动指针。")
+					return err
 				}
 			}
 			d.renewDragLocked()
@@ -750,8 +781,8 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 		// it back to JSON or repeat the window/monitor lookup for every sample.
 		if v.Kind == "move" {
 			px, py := relativePoint(bounds, endX, endY)
-			if ok, _, _ := user.NewProc("SetCursorPos").Call(uintptr(px), uintptr(py)); ok == 0 {
-				return errors.New("无法移动指针。")
+			if err := moveRemoteCursor(bounds, px, py); err != nil {
+				return err
 			}
 			return nil
 		}
@@ -787,8 +818,8 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 		if err != nil {
 			return err
 		}
-		if ok, _, _ := user.NewProc("SetCursorPos").Call(uintptr(x+fresh.left), uintptr(y+fresh.top)); ok == 0 {
-			return errors.New("无法移动指针。")
+		if err := moveRemoteCursor(fresh, x+fresh.left, y+fresh.top); err != nil {
+			return err
 		}
 		return nil
 	}
@@ -877,9 +908,18 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 				}
 				return nil
 			}
-			ok, _, _ := user.NewProc("SetCursorPos").Call(uintptr(x), uintptr(y))
-			if ok == 0 {
-				return errors.New("无法移动指针。")
+			// A restricted cursor can be silently clamped by Windows. Never
+			// click that different pixel. Skip needless moves for taps in place.
+			moving := name == "pointerMove"
+			if !moving && ctx.pinned == "" {
+				if err := checkCursorClip(x, y); err != nil {
+					return err
+				}
+			}
+			if moving || ctx.pinned != "" || !(&winCursorRecovery{}).at(x, y) {
+				if err := moveRemoteCursor(ctx, x, y); err != nil {
+					return err
+				}
 			}
 			if name == "pointerMove" {
 				return nil
@@ -910,7 +950,18 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 				return send(events)
 			}
 			if name == "click" {
-				err := send([]inputRecord{mouseRecord(2, 0), mouseRecord(4, 0)})
+				packed := uintptr(uint64(uint32(x)) | uint64(uint32(y))<<32)
+				hit, _, _ := user.NewProc("WindowFromPoint").Call(packed)
+				root, _, _ := user.NewProc("GetAncestor").Call(hit, 2)
+				name := filepath.Base(windowPath(root))
+				if strings.EqualFold(name, "Skydive.exe") || strings.EqualFold(name, "ChatGPT.exe") {
+					if !(&winCursorRecovery{}).at(x, y) {
+						return errors.New("指针位置已变化，请重新点按。")
+					}
+					err = skyPanelClick(func(flags uint32) error { return send([]inputRecord{mouseRecord(flags, 0)}) }, time.Sleep)
+				} else {
+					err = send([]inputRecord{mouseRecord(2, 0), mouseRecord(4, 0)})
+				}
 				if err == nil && ctx.pinned != "" {
 					time.Sleep(80 * time.Millisecond)
 					d.field, d.title = focusedChild(ctx.window), titleOf(ctx.window)
@@ -937,8 +988,8 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 						return errors.New("目标位置被遮挡。")
 					}
 				}
-				if ok, _, _ := user.NewProc("SetCursorPos").Call(uintptr(xx), uintptr(yy)); ok == 0 {
-					return errors.New("无法移动指针。")
+				if err := moveRemoteCursor(ctx, xx, yy); err != nil {
+					return err
 				}
 				return nil
 			}

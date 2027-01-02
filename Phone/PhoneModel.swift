@@ -70,6 +70,7 @@ struct PairedComputer: Codable, Identifiable {
     }
     @Published private(set) var paths: [Path:Sample] = [:]
     @Published private(set) var ready = false
+    var restoringPeer = false
     private var attempt = 0
     private var relay: UUID?
     @Published private var connected = false
@@ -165,9 +166,31 @@ final class PhoneModel: ObservableObject {
             else {signedIn(user)}
         }
     }
+    struct AccessNotice: Codable {
+        let state:String
+        let reason:String?
+        let until:Int64?
+    }
+    @Published private(set) var suspension:AccessNotice?
+    private func accessKey(_ a:CloudAccount)->String { "access.v1."+SentHistory.digest(Self.library(a)) }
+    func refreshAccess(_ a:CloudAccount) async throws {
+        let data = try await a.post("commerce/access",timeout:6)
+        let result = try JSONDecoder().decode(AccessNotice.self,from:data)
+        try Task.checkCancellation()
+        guard account?.token == a.token else {return}
+        if result.state == "account_disabled" {
+            if suspension == nil {preserveDraft(); resetDevice()}
+            UserDefaults.standard.set(data,forKey:accessKey(a))
+            suspension=result
+        } else if result.state == "active", suspension != nil {
+            UserDefaults.standard.removeObject(forKey:accessKey(a))
+            suspension=nil
+        }
+    }
     func signedIn(_ user: CloudAccount) {
         if account?.username == user.username, account?.serviceHost == user.serviceHost, account?.port == user.port { account = user; return }
         if account != nil { preserveDraft(); resetDevice() }
+        suspension=UserDefaults.standard.data(forKey:accessKey(user)).flatMap {try? JSONDecoder().decode(AccessNotice.self,from:$0)}
         account = user
         let key = Self.library(user)
         let stored = SecureStore.read([PairedComputer].self, key) ?? []
@@ -204,6 +227,7 @@ final class PhoneModel: ObservableObject {
         try SecureStore.remove("island/"+root)
         try SentHistory.erase(root); try Vault.write(nil); try SecureStore.remove(CloudAccount.storage)
         UserDefaults.standard.removeObject(forKey:CloudVoiceConsent.key(a))
+        UserDefaults.standard.removeObject(forKey:WristBridge.preference(root))
         UserDefaults.standard.removeObject(forKey:"erase.pending."+SentHistory.digest(root))
         computers=[]; account=nil
     }
@@ -533,6 +557,17 @@ final class PhoneModel: ObservableObject {
     private var unconfirmed: DesktopAction?
     private(set) var lastFrameAt = Date.distantPast
 
+    func connectAccountDevice(_ id:UUID,name:String) async throws {
+        guard let owner=account,!sending else {throw CancellationError()}
+        let version=revision
+        let pair=try await AccountJoin.connect(owner,device:id)
+        try Task.checkCancellation()
+        guard version==revision,account?.token==owner.token,!sending else {throw CancellationError()}
+        let item=PairedComputer(pair,name:name.isEmpty ? nil:name)
+        preserveDraft()
+        try store([item]+computers.filter{$0.id != item.id})
+        resetDevice()
+    }
     func pair(_ link: String) async throws -> String {
         let version = revision
         var candidate = try Pairing(link: link)
@@ -546,7 +581,7 @@ final class PhoneModel: ObservableObject {
             if let device=candidate.device {
                 let user=try CloudTransport.account(candidate)
                 let raw=try await user.post("commerce/binding-state",data:JSONEncoder().encode(["device":device.uuidString.lowercased()]))
-                if try JSONDecoder().decode([String:String].self,from:raw)["state"]=="revoked" {
+                if try JSONDecoder().decode([String:String].self,from:raw)["state"] != "active" {
                     throw LinkError("这台电脑的旧绑定已移除。请在电脑上重新打开「绑定设备」，扫描新码。")
                 }
             }
@@ -649,7 +684,11 @@ final class PhoneModel: ObservableObject {
         guard let pairing, let target else { return }
         #if canImport(SharkPeer)
         if OpeningTrace.current==nil {OpeningTrace.current=OpeningTrace(pairing,host:snapshot,kind:"resume")}
-        if progress.ready {progress = ConnectionProgress()}
+        if progress.ready {
+            let next = ConnectionProgress()
+            next.restoringPeer = WindowVideoRoute.resuming(pairing)
+            progress = next
+        }
         let trace=OpeningTrace.current
         trace?.progress = progress
         #endif
@@ -768,7 +807,7 @@ final class PhoneModel: ObservableObject {
                     if picture == nil || switchingPreview { beforeReveal() }
                     if let pixels {videoFeed.show(pixels)}
                     #if canImport(SharkPeer)
-                    trace?.submitted(newest.id,feed:videoFeed,previous:previousBuffer,avc:liveVideo,decoded:pixels != nil)
+                    if liveVideo || state.videoSelection == nil {trace?.submitted(newest.id,feed:videoFeed,previous:previousBuffer,avc:liveVideo,decoded:pixels != nil)}
                     #endif
                     let tick=ProcessInfo.processInfo.systemUptime
                     videoFeed.receivePointer(frame.pointer)

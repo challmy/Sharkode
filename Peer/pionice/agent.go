@@ -773,7 +773,19 @@ func (a *Agent) updateConnectionState(newState ConnectionState) {
 	}
 }
 
+// Publish the active pair only, including the controlled role and single-path links.
+func (a *Agent) publishSelectedTiming(pair *CandidatePair) {
+	if sink, ok := a.net.(interface{ SelectedPathTiming(time.Duration) }); ok {
+		var rtt time.Duration
+		if pair != nil && time.Since(pair.LastResponseReceivedAt()) <= 5*time.Second {
+			rtt = time.Duration(pair.CurrentRoundTripTime() * float64(time.Second))
+		}
+		sink.SelectedPathTiming(rtt)
+	}
+}
+
 func (a *Agent) setSelectedPair(pair *CandidatePair) {
+	a.publishSelectedTiming(pair)
 	if pair == nil {
 		var nilPair *CandidatePair
 		a.selectedPair.Store(nilPair)

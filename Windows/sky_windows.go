@@ -34,6 +34,19 @@ func cableName(id uintptr) bool {
 	result, _, _ := skyCaps.Call(id, uintptr(unsafe.Pointer(&caps)), unsafe.Sizeof(caps))
 	return result == 0 && isSkyCable(windows.UTF16ToString(caps.name[:]))
 }
+func skyCheck() string {
+	if _, ok := skyDeviceID(); !ok {
+		return "audio"
+	}
+	if _, ok := skyInputID(); !ok && !skyCoreCaptureAvailable() {
+		return "input"
+	}
+	apps := skyApps()
+	if apps.chat == 0 && apps.sky == 0 {
+		return "chat"
+	}
+	return "ready"
+}
 func skyDeviceID() (uintptr, bool) {
 	n, _, _ := skyMM.NewProc("waveOutGetNumDevs").Call()
 	var id uintptr
@@ -145,7 +158,15 @@ func openSky(prepare bool) (skyOutput, byte) {
 	if owner == 0 {
 		return nil, 6
 	}
-	c := &cableStream{owner: owner, identity: windowID(owner)}
+	identity := windowID(owner)
+	if stream := startSkyRender(id, owner, identity); stream != nil {
+		return stream, 0
+	}
+	return openWaveCable(id, owner, identity)
+}
+
+func openWaveCable(id, owner uintptr, identity string) (skyOutput, byte) {
+	c := &cableStream{owner: owner, identity: identity}
 	format := skyWaveFormat{tag: 1, channels: 1, rate: 16000, bytes: 32000, align: 2, bits: 16}
 	if !cableName(id) {
 		return nil, 7
@@ -185,17 +206,20 @@ func (c *cableStream) alive() bool {
 		return true
 	}
 	c.checkAt = time.Now().Add(150 * time.Millisecond)
-	return windowID(c.owner) == c.identity
+	return keepSkyOwner(&c.owner, &c.identity)
 }
-func (c *cableStream) write(data []byte) bool {
+func (c *cableStream) write(data []byte) skyWriteResult {
 	slot := c.slots[c.next]
 	if atomic.LoadUint32(&slot.header.flags)&16 != 0 {
-		return false
+		return skyBusy
 	} // WHDR_INQUEUE
 	copy(slot.samples[:], data)
 	rc, _, _ := skyWrite.Call(c.handle, uintptr(unsafe.Pointer(slot)), unsafe.Sizeof(slot.header))
+	if rc != 0 {
+		return skyFailed
+	}
 	c.next = (c.next + 1) % len(c.slots)
-	return rc == 0
+	return skyQueued
 }
 func (c *cableStream) close() {
 	skyMM.NewProc("waveOutReset").Call(c.handle)
@@ -210,4 +234,22 @@ func (c *cableStream) close() {
 		}
 	}
 	skyMM.NewProc("waveOutClose").Call(c.handle)
+}
+
+func keepSkyOwner(owner *uintptr, identity *string) bool {
+	if windowID(*owner) == *identity {
+		return true
+	}
+	apps := skyApps()
+	for _, h := range []uintptr{apps.sky, apps.chat} {
+		if h == 0 {
+			continue
+		}
+		next := windowID(h)
+		if sameSkyProcess(*identity, next) {
+			*owner, *identity = h, next
+			return true
+		}
+	}
+	return false
 }

@@ -63,6 +63,16 @@ final class LiveFrames {
                     meter.network(header.getLong(),header.getLong());
                 }
                 int n=header.getInt(),offset=header.position();
+                if(n==0x00535031 && header.remaining()<=49148){
+                    JSONObject still=new JSONObject(new String(packet,offset,header.remaining(),StandardCharsets.UTF_8));
+                    synchronized(this){
+                        if(!paused&&!stopped&&count==0&&latest==null&&selection!=null&&selection.equalsIgnoreCase(still.optString("videoSelection"))
+                                &&!still.getJSONObject("frame").optString("jpeg").isEmpty()){
+                            latest=still.put("_openingStill",true);notifyAll();
+                        }
+                    }
+                    continue;
+                }
                 if(n<=0||n>=packet.length-offset)continue;
                 JSONObject state=new JSONObject(new String(packet,offset,n,StandardCharsets.UTF_8));
                 JSONObject frame=state.getJSONObject("frame");

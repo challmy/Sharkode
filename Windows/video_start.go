@@ -12,10 +12,13 @@ import (
 func captureStartup(target string, compat bool) time.Duration {
 	// A silent window still needs time for a verified PrintWindow frame.
 	if compat && !isDisplay(target) {
-		return 1400 * time.Millisecond
+		return 900 * time.Millisecond
 	}
 	if !compat && (target == mainDisplay || !isDisplay(target)) {
 		return 2 * time.Second
+	}
+	if !compat {
+		return 3800 * time.Millisecond
 	}
 	return 6 * time.Second
 }
@@ -43,7 +46,7 @@ func (m captureMode) fallback(target string, timedOut bool) (captureMode, bool) 
 	canSwitch := !m.compat && (target == mainDisplay || !isDisplay(target))
 	// A missing filter fails immediately. For a hung source, don't restart
 	// the same native capture and spend the remaining first-frame budget.
-	if m.dedup && (!timedOut || !canSwitch) {
+	if m.dedup && !timedOut {
 		return captureMode{compat: m.compat}, true
 	}
 	if canSwitch {

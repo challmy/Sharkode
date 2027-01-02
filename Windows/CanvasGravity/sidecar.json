@@ -1,0 +1,7 @@
+{
+  "display_name": "Sharkode Canvas",
+  "description": "允许本机 Sharkode 向指定的 Antigravity 桌面会话投递文字。暂停后停止接收。",
+  "command": "node",
+  "args": ["canvas.cjs"],
+  "restart_policy": "on-failure"
+}

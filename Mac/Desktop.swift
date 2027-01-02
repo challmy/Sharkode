@@ -129,6 +129,189 @@ enum AgentControls {
     }
 }
 
+// Canvas chat windows expose placeholders as AXValue and may mount Send only after typing.
+@MainActor
+struct CanvasChatSurface {
+    enum Client {
+        case doubao,qwen
+        init?(_ app:String) {
+            switch app.lowercased() {
+            case "doubao","豆包","doubao work","doubaowork","豆包工作": self = .doubao
+            case "千问","通义千问","qwen","qwen desktop","qwen-desktop","千问办公","qwen work","qwenwork","qwenworkcn": self = .qwen
+            default:return nil
+            }
+        }
+    }
+    let client:Client
+    let root:AXUIElement
+    private func attr(_ el:AXUIElement,_ name:String)->CFTypeRef? {
+        var v:CFTypeRef?
+        return AXUIElementCopyAttributeValue(el,name as CFString,&v) == .success ? v:nil
+    }
+    private func value(_ el:AXUIElement,_ name:String)->String {attr(el,name) as? String ?? ""}
+    private func children(_ el:AXUIElement)->[AXUIElement] {attr(el,"AXChildren") as? [AXUIElement] ?? []}
+    private func classes(_ el:AXUIElement)->[String] {attr(el,"AXDOMClassList") as? [String] ?? []}
+    // Count matching editors before testing emptiness. An existing draft
+    // in a second chat must not make the first editor look like the only one.
+    private func composer(_ el:AXUIElement)->Bool {
+        let hints=["AXPlaceholderValue","AXDescription","AXTitle","AXDOMIdentifier","AXDOMInputType"].map{value(el,$0)}.joined(separator:" ")
+        let tiptap=classes(el).contains("ProseMirror")
+        let marker=client == .qwen && value(el,"AXValue")=="\u{feff}\n向千问提问"
+        let hint=hints.trimmingCharacters(in:.whitespacesAndNewlines)
+        let structural=marker || tiptap || hint.hasPrefix("向千问提问") || hint.hasPrefix("给豆包发消息")
+        return AgentControls.canvasComposer(hint,agent:nil,structural:structural)
+    }
+    private func emptyComposer(_ el:AXUIElement)->Bool {
+        guard let raw=attr(el,"AXValue") as? String,attr(el,"AXEnabled") as? Bool == true else {return false}
+        if raw.isEmpty || (client == .qwen && raw=="\u{feff}\n向千问提问") {return true}
+        if client == .doubao, classes(el).contains("ProseMirror"), ["发消息...\n","发消息…\n"].contains(raw) {
+            let content=children(el)
+            return content.count==1 && classes(content[0]).contains("is-editor-empty")
+        }
+        return false
+    }
+
+    struct Snapshot {
+        var labels=[String]()
+        var documents=[String]()
+        var boxes=[AXUIElement]()
+        var send=[AXUIElement]()
+        var complete=true
+        private var labelBytes=0
+        private static func tail(_ s:String,_ limit:Int)->String {
+            let bytes=s.utf8.suffix(limit)
+            return String(decoding:bytes.drop(while:{$0 & 0xc0 == 0x80}),as:UTF8.self)
+        }
+        mutating func appendLabel(_ s:String) {
+            guard !s.isEmpty,labels.last != s else {return}
+            // Keep the scan for revision checks separate from the phone preview.
+            let limit=1<<20
+            labelBytes += s.utf8.count
+            if labelBytes>limit {
+                complete=false
+                labels=[Self.tail(labels.joined(separator:"\n")+"\n"+Self.tail(s,limit),limit/2)]
+                labelBytes=labels[0].utf8.count
+            } else { labels.append(s) }
+        }
+        var preview:(text:String,note:String?) {
+            let body=labels.joined(separator:"\n")
+            if body.isEmpty {return ("","当前对话没有可读取的正文，请在 Core 查看。")}
+            let clipped=body.utf8.count>14000
+            return (clipped ? Self.tail(body,14000):body, !complete || clipped ? "仅显示当前窗口的部分文字，请在 Core 查看完整对话。":nil)
+        }
+        func revision(ignoringSuggestions:Bool)->String {
+            // Doubao hides its recommendation heading as soon as the composer receives input.
+            let content=ignoringSuggestions ? labels.filter{$0 != "为你推荐"}:labels
+            return ChatCall.watch(documents.joined(separator:"\u{0}")+"\u{0}"+content.joined(separator:"\n"))
+        }
+        var revision:String {revision(ignoringSuggestions:false)}
+    }
+    func scan(controls:Bool,staged:AXUIElement? = nil)->Snapshot {
+        var result=Snapshot()
+        var stack=[root],visits=0
+        let deadline=ProcessInfo.processInfo.systemUptime+0.5
+        while let node=stack.popLast() {
+            visits+=1
+            if visits>1600 || ProcessInfo.processInfo.systemUptime>deadline {result.complete=false;break}
+            let role=value(node,"AXRole")
+            if ["AXToolbar","AXMenuBar","AXMenu","AXOutline","AXTabGroup","AXComboBox","AXSearchField","AXSecureTextField"].contains(role){continue}
+            if role=="AXSheet" || role=="AXDialog" {result.complete=false;continue}
+            if role=="AXGroup" || role=="AXTextField" || role=="AXTextArea" {
+                let sub=value(node,"AXSubrole")
+                if ["AXLandmarkNavigation","AXLandmarkComplementary","AXLandmarkSearch","AXLandmarkBanner","AXLandmarkContentInfo","AXSearchField","AXSecureTextField"].contains(sub) {continue}
+                if ["AXDialog","AXSystemDialog"].contains(sub){result.complete=false;continue}
+                if sub=="AXLandmarkRegion" && value(node,"AXTitle").hasPrefix("Notifications"){continue}
+            }
+            if role=="AXWebArea" {
+                if let url=attr(node,"AXURL") as? URL {
+                    if let host=url.host?.lowercased(), !host.isEmpty, ["http","https"].contains(url.scheme) {
+                        let domains=client == .doubao ? ["doubao.com"] : ["qianwen.com","tongyi.com","qwen.ai","tongyi.aliyun.com"]
+                        if !domains.contains(where:{host==$0 || host.hasSuffix("."+$0)}){continue}
+                    }
+                    result.documents.append(url.absoluteString)
+                }
+            }
+            if role=="AXStaticText" {
+                let s=value(node,"AXValue")
+                result.appendLabel(s)
+                continue
+            }
+            if role=="AXTextField" || role=="AXTextArea" {
+                // Some editors remove the placeholder after typing. Retain only
+                // the same editor while still counting other matching controls.
+                if controls && (staged.map { CFEqual(node,$0) } == true || composer(node)) {
+                    result.boxes.append(node)
+                }
+                continue
+            }
+            if role=="AXButton" {
+                if controls,["AXTitle","AXDescription","AXHelp"].contains(where:{AgentControls.canvasSendButton(value(node,$0))}) {result.send.append(node)}
+                continue
+            }
+            let kids=children(node)
+            if kids.count>400 {result.complete=false}
+            stack.append(contentsOf:kids.suffix(400).reversed())
+        }
+        return result
+    }
+
+    // Slate ignores AXValue assignments. Insert a single Unicode edit, scoped to
+    // the process and the verified editor. Never paste globally or synthesize Return.
+    private func typeDraft(_ text:String, box:AXUIElement, revision:String, valid:()->Bool) async throws {
+        var pid:pid_t=0
+        guard AXUIElementGetPid(root,&pid) == .success, pid>0,
+              !text.unicodeScalars.contains(where:{$0.value<32 && $0.value != 10 && $0.value != 9}),
+              let down=CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:true),
+              let up=CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:false),
+              AXUIElementSetAttributeValue(box,"AXFocused" as CFString,kCFBooleanTrue) == .success
+        else {throw LinkError("无法在此窗口输入，请在 Core 核对。")}
+        let units=Array(text.utf16)
+        for event in [down,up] {
+            event.flags=[]
+            event.keyboardSetUnicodeString(stringLength:units.count,unicodeString:units)
+        }
+        try await Task.sleep(for:.milliseconds(100))
+        let current=scan(controls:true)
+        let app=AXUIElementCreateApplication(pid)
+        guard current.complete,current.revision==revision,current.boxes.count==1,
+              CFEqual(current.boxes[0],box),current.send.count<=1,
+              valid(),emptyComposer(box),attr(box,"AXFocused") as? Bool == true,
+              let focus=attr(app,"AXFocusedUIElement"),CFEqual(focus,box)
+        else {throw LinkError("千问输入框已变化，未写入消息，请刷新。")}
+        try Task.checkCancellation()
+        down.postToPid(pid)
+        up.postToPid(pid)
+    }
+
+    func prepare(_ text:String, revision:String, valid:()->Bool) async throws -> AXUIElement {
+        let before=scan(controls:true)
+        guard before.complete,before.revision==revision,before.boxes.count==1,before.send.count<=1,
+              let box=before.boxes.first,!text.isEmpty,text.utf8.count<=12000,
+              valid(),emptyComposer(box) else {throw LinkError("会话已变化或输入框已有草稿，请在 Core 核对。")}
+        if client == .qwen {
+            try await typeDraft(text,box:box,revision:revision,valid:valid)
+        } else if AXUIElementSetAttributeValue(box,"AXValue" as CFString,text as CFString) != .success {
+            throw LinkError("应用未接受输入，请在 Core 操作。")
+        }
+        var disabled=false
+        for _ in 0..<4 {
+            try await Task.sleep(for:.milliseconds(80))
+            guard valid() else {break}
+            if value(box,"AXValue") != text {continue}
+            let next=scan(controls:true,staged:box)
+            guard next.complete,attr(box,"AXEnabled") as? Bool == true,next.boxes.count==1,CFEqual(next.boxes[0],box),next.send.count<=1,
+                  next.revision==revision || (client == .doubao &&
+                    before.labels.count==next.labels.count+1 &&
+                    before.revision(ignoringSuggestions:true)==next.revision(ignoringSuggestions:true)) else {break}
+            disabled=next.send.first.map {attr($0,"AXEnabled") as? Bool == false} ?? false
+            if let button=next.send.first,attr(button,"AXEnabled") as? Bool==true,
+               valid(),value(box,"AXValue")==text {return button}
+        }
+        if disabled {throw LinkError("电脑上的发送按钮不可用。文字已填入，请在 Core 核对草稿。")}
+        throw LinkError("未确认发送按钮，文字可能已在电脑草稿中，请在 Core 核对。")
+    }
+}
+
 struct FrameContext {
     let display: CGDirectDisplayID
     let bounds: CGRect
@@ -138,6 +321,21 @@ struct FrameContext {
     let captured: Double
     var pinned: String?
     var windowTitle: String?
+}
+
+// Count the second down/up pair without delaying or replaying the first one.
+struct RemoteTapSequence {
+    private var last:(time:TimeInterval,point:CGPoint,frame:FrameContext)?
+    mutating func next(_ point:CGPoint, frame:FrameContext, now:TimeInterval, interval:TimeInterval) -> Int64 {
+        if let last, last.frame.target == frame.target, last.frame.window == frame.window,
+           last.frame.display == frame.display, last.frame.pid == frame.pid,
+           now >= last.time, now-last.time <= interval, hypot(point.x-last.point.x,point.y-last.point.y)<4 {
+            self.last=nil
+            return 2
+        }
+        last=(now,point,frame)
+        return 1
+    }
 }
 
 @MainActor
@@ -227,6 +425,7 @@ final class MacDesktop: DesktopIO {
     }
     private var liveDragPath:LiveDragPath?
     private var rightDrag=false
+    private var taps = RemoteTapSequence()
     private var previousMouseDown:(time:TimeInterval,point:CGPoint)?
     private var clickCount:Int64=1
     private var dragTimeout:Task<Void,Never>?
@@ -623,7 +822,7 @@ final class MacDesktop: DesktopIO {
         return true
     }
 
-    func canvasText(_ target:WindowTarget, message:String?, binding:(String,String)?=nil) throws -> String {
+    private func canvasElement(_ target:WindowTarget) throws -> AXUIElement {
         guard inputEnabled, let window = listed[target.id], let owner = window.owningApplication,
               owner.applicationName == target.app, (window.title ?? "") == target.title,
               let row = info(window.windowID), row[kCGWindowOwnerPID as String] as? pid_t == owner.processID,
@@ -636,6 +835,16 @@ final class MacDesktop: DesktopIO {
         guard let element = (attribute(application,kAXWindowsAttribute) as? [AXUIElement])?.first(where:{number($0) == window.windowID}) else {
             throw LinkError("未能读取此窗口的文字，请在 Core 中查看。")
         }
+        return element
+    }
+
+    func chatSurface(_ target:WindowTarget,_ client:CanvasChatSurface.Client)throws->CanvasChatSurface {
+        CanvasChatSurface(client:client,root:try canvasElement(target))
+    }
+
+    func canvasText(_ target:WindowTarget, message:String?, binding:(String,String)?=nil) throws -> String {
+        let element=try canvasElement(target)
+        guard let owner=listed[target.id]?.owningApplication else {throw LinkError("窗口已变化。")}
         let agent = AgentControls.agentName(owner.applicationName,bundleID:owner.bundleIdentifier)
         func isSend(_ button: AXUIElement) -> Bool {
             let text = [kAXTitleAttribute,kAXDescriptionAttribute,kAXHelpAttribute].compactMap {
@@ -1559,9 +1768,12 @@ final class MacDesktop: DesktopIO {
         event.location=point;event.post(tap:.cghidEventTap)
     }
 
-    private func click(_ point: CGPoint, in frame: FrameContext) async throws {
+    private func click(_ point: CGPoint, in frame: FrameContext, userTap:Bool=false) async throws {
         try await verifyPoint(point,frame:frame)
         try Task.checkCancellation()
+        if !userTap { taps=RemoteTapSequence() }
+        previousMouseDown=nil
+        let count = userTap ? taps.next(point,frame:frame,now:ProcessInfo.processInfo.systemUptime,interval:NSEvent.doubleClickInterval) : 1
         for kind in [CGEventType.leftMouseDown,.leftMouseUp] {
             let event = CGEvent(mouseEventSource:nil,mouseType:kind,mouseCursorPosition:point,mouseButton:.left)
             guard let event else { throw LinkError("无法生成点按事件。") }
@@ -1569,7 +1781,7 @@ final class MacDesktop: DesktopIO {
             // only modifiers that are actually held on a physical keyboard.
             event.flags = Self.pointerFlags(event.flags)
             if heldCommand != nil {event.flags.insert(.maskCommand)}
-            event.setIntegerValueField(.mouseEventClickState,value:1)
+            event.setIntegerValueField(.mouseEventClickState,value:count)
             event.post(tap:.cghidEventTap)
         }
     }
@@ -1701,6 +1913,10 @@ final class MacDesktop: DesktopIO {
         if frame.pinned == nil, CGDisplayIsActive(frame.display) <= 0 || frame.bounds != CGDisplayBounds(frame.display) {
             releaseDrag()
             throw LinkError("显示器已变化，请刷新画面。")
+        }
+        switch gesture {
+        case .click, .padRelative("click",_,_): break
+        default: taps=RemoteTapSequence()
         }
         if case .type = gesture {
             await pendingChatFocus?.value
@@ -1967,7 +2183,7 @@ final class MacDesktop: DesktopIO {
                     }
                 }
             }
-            try await click(point,in:frame)
+            try await click(point,in:frame,userTap:true)
             chatComposer = nil
             if isChat, let window = frame.window, let id = frame.pinned {
                 focusedField = nil

@@ -36,6 +36,7 @@ type updateIndex struct {
 	Format        int
 	Arch, Release string
 	Files         []updateFile
+	Patches       []exePatch `json:"patches,omitempty"`
 }
 
 func winArch() string {
@@ -217,6 +218,11 @@ func prepareUpdate(ctx context.Context, dir, stage, url, release string, key ed2
 		}
 	}
 	for _, f := range changed {
+		if src.full == nil && f.Name == executableName() && tryExePatch(ctx, dir, stage, url, f, idx.Patches) {
+			done += f.Packed
+			report(int(done * 100 / total))
+			continue
+		}
 		data, e := src.read(ctx, f.Offset, f.Packed)
 		if e != nil {
 			return nil, e

@@ -9,7 +9,8 @@ import (
 
 // After format conversion, inspect luma in place. Only the two transitions
 // are consumed; neither frames nor helper logs are persisted.
-const windowBlackFilter = ",blackdetect=pic_th=0.99:pix_th=0.01,metadata=mode=print:key=lavfi.black_start,metadata=mode=print:key=lavfi.black_end"
+// Leave room for a title bar, border and cursor on a blank client surface.
+const windowBlackFilter = ",blackdetect=pic_th=0.90:pix_th=0.01,metadata=mode=print:key=lavfi.black_start,metadata=mode=print:key=lavfi.black_end"
 
 type windowBlack struct {
 	mu           sync.Mutex
@@ -63,13 +64,19 @@ func previewHasContent(gray []byte) bool {
 	if len(gray) != 64*64 {
 		return false
 	}
+	// Inspect the interior independently. A title bar or a border should
+	// never qualify a second blank capture as a recovery.
+	const edge = 8
+	const body = (64 - 2*edge) * (64 - 2*edge)
 	bright := 0
-	for _, v := range gray {
-		if v > 24 {
-			bright++
+	for y := edge; y < 64-edge; y++ {
+		for _, v := range gray[y*64+edge : (y+1)*64-edge] {
+			if v > 24 {
+				bright++
+			}
 		}
 	}
-	return bright > len(gray)/100
+	return bright > body/100
 }
 
 // The probe omits the pointer. Inspect the same window before committing

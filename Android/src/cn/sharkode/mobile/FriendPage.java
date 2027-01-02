@@ -15,22 +15,19 @@ final class FriendPage {
     final Main app;
     final HostClient owner;
     final StationSheet page;
-    final String phone;
+    private String phone;
     static String key(Main a){return "invite."+a.email.hashCode();}
     static void install(Main app,StationSheet settings,LinearLayout group){
         HostClient host=app.host;
         if(host==null||app.email.isEmpty())return;
         app.network.execute(()->{
             try{
-                String id=Settings.Secure.getString(app.getContentResolver(),Settings.Secure.ANDROID_ID);
-                if(id==null)return;
-                String phone=android.util.Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(("sharkode.invite."+id).getBytes("UTF-8")),2);
-                JSONObject data=host.post("commerce/friends",Main.obj("Phone",phone));
+                JSONObject data=host.post("commerce/friends",Main.obj());
                 app.main.post(()->{
                     if(app.host!=host||app.isDestroyed())return;
                     remember(app,data);
                     if(settings.isShowing()&&data.optJSONObject("Rules").optBoolean("Enabled"))
-                        settings.action(group,"邀请好友",0xff161616,()->new FriendPage(app,host,phone));
+                        settings.action(group,"邀请好友",0xff161616,()->new FriendPage(app,host));
                 });
             }catch(Exception ignored){}
         });
@@ -54,8 +51,8 @@ final class FriendPage {
             }
         },20000);
     }
-    FriendPage(Main a,HostClient h,String id){
-        app=a;owner=h;phone=id;
+    FriendPage(Main a,HostClient h){
+        app=a;owner=h;
         page=new StationSheet(a,"邀请好友");page.navigationPage("邀请好友");
         page.show();load("");
     }
@@ -67,6 +64,11 @@ final class FriendPage {
         page.body.removeAllViews();line(page.body,"正在读取邀请…",15);
         app.network.execute(()->{
             try{
+                if(phone==null){
+                    String id=Settings.Secure.getString(app.getContentResolver(),Settings.Secure.ANDROID_ID);
+                    if(id==null)throw new IllegalStateException();
+                    phone=android.util.Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(("sharkode.invite."+id).getBytes("UTF-8")),2);
+                }
                 JSONObject data=owner.post("commerce/friends",Main.obj("Phone",phone,"Code",code));
                 app.main.post(()->{if(page.isShowing()&&app.host==owner)draw(data);});
             }catch(Exception e){app.main.post(()->{

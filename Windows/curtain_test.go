@@ -217,11 +217,26 @@ func TestSharingDefaultsAndOptOut(t *testing.T) {
 	if s := h.privacySettings(); !s.Allowed || s.Active || !sharingPreference("temporary-mapping") {
 		t.Fatal("sharing should allow private screen without activating the curtain or authorizing gateway changes")
 	}
-	h.Lock()
-	h.endPrivacy(true) // Local shortcut revokes only this session.
-	h.Unlock()
-	if h.privacySettings().Allowed {
-		t.Fatal("shortcut did not revoke")
+	first := make(chan struct{})
+	h.privacy.stop, h.privacy.lease = first, uuid()
+	h.closeLocalCurtain(first)
+	if s := h.privacySettings(); !s.Allowed || s.Active || h.privacy.lease != "" {
+		t.Fatal("exit changed permission or left curtain active")
+	}
+	select {
+	case <-first:
+	default:
+		t.Fatal("native curtain still open")
+	}
+	next := make(chan struct{})
+	h.privacy.stop, h.privacy.lease = next, uuid()
+	h.closeLocalCurtain(first)
+	if !h.privacySettings().Active {
+		t.Fatal("stale callback closed new curtain")
+	}
+	h.closeLocalCurtain(next)
+	if !h.privacySettings().Allowed {
+		t.Fatal("second exit revoked permission")
 	}
 	h.setAllowed(false)
 	h.setAllowed(true)

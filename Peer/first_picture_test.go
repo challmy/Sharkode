@@ -243,3 +243,35 @@ func TestThirdOpeningRecovery(t *testing.T) {
 		t.Fatal("failed recovery", err, got)
 	}
 }
+
+func TestNetworkSwitchRefreshOnlyOnSilence(t *testing.T) {
+	for _, ongoing := range []bool{false, true} {
+		host, viewer, _ := openingPair(t)
+		send := func(ts int64) {
+			idr := binary.BigEndian.AppendUint32(nil, 2601)
+			idr = append(idr, 0x65)
+			idr = append(idr, bytes.Repeat([]byte{0xB1}, 2600)...)
+			if err := host.WriteVideo([]byte{1}, idr, ts); err != nil {
+				t.Fatal(err)
+			}
+			if data, e := viewer.ReadVideo(800); e != nil || len(data) < 5 {
+				t.Fatal("frame", e)
+			}
+		}
+		send(1000)
+		base := viewer.wire.refreshCount.Load()
+		viewer.NetworkChanged()
+		viewer.NetworkChanged()
+		if ongoing {
+			send(4000)
+		}
+		time.Sleep(650 * time.Millisecond)
+		want := uint32(1)
+		if ongoing {
+			want = 0
+		}
+		if v := viewer.wire.refreshCount.Load() - base; uint32(v) != want {
+			t.Fatal(ongoing, v, want)
+		}
+	}
+}

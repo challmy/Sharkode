@@ -118,10 +118,30 @@ struct ReleaseReminder: ViewModifier {
                 await check()
                 do { try await Task.sleep(for:.seconds(90)) } catch {return}
             }
-        }.alert("发现新版本",isPresented:$presented,presenting:message){ _ in
+        }
+        #if os(macOS)
+        // Keep optional notices inside the console. An alert sheet can block
+        // remote input even when that sheet is excluded from screen capture.
+        .safeAreaInset(edge:.top,spacing:0) {
+            if presented, required == nil, let n = message {
+                HStack(spacing:10) {
+                    Image(systemName:"arrow.down.circle.fill").font(.title2)
+                    VStack(alignment:.leading,spacing:3) {
+                        Text("Sharkode " + n.version + " 可更新").font(.headline)
+                        if !n.notes.isEmpty { Text(n.notes).font(.caption).foregroundStyle(.secondary).lineLimit(2).help(n.notes) }
+                    }
+                    Spacer(minLength:4)
+                    Button("稍后") { presented=false }.buttonStyle(.borderless)
+                    Button("更新") { presented=false; update() }.buttonStyle(.borderedProminent)
+                }.padding(12).background(.regularMaterial)
+            }
+        }
+        #else
+        .alert("发现新版本",isPresented:$presented,presenting:message){ _ in
             Button("前往更新",action:update)
             Button("稍后",role:.cancel){}
         } message:{ n in Text("Sharkode "+n.version+"\n"+n.notes) }
+        #endif
     }
     private func update() {
         #if os(macOS)
@@ -151,7 +171,7 @@ struct ReleaseReminder: ViewModifier {
         #if os(iOS)
         guard let version=local["CFBundleShortVersionString"] as? String,n.version.compare(version,options:.numeric) == .orderedDescending else{return}
         #else
-        guard n.build>localBuild else{return}
+        guard n.build>localBuild else{ presented=false; return }
         #endif
         let key=platform+"-"+n.version+"-"+String(n.build)
         guard last != key else{return}

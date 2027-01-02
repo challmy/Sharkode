@@ -7,7 +7,7 @@ J=${ANDROID_JAR:-${ANDROID_HOME:?}/platforms/android-35/android.jar}
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
 mkdir -p "$D"/{classes,dex,assets} build/android-preview
-cp Android/assets/*.agsl "$D/assets/"
+cp Android/assets/privacy.html Android/assets/*.agsl "$D/assets/"
 cp ThirdParty/markdown-it/LICENSE "$D/assets/markdown-it-LICENSE"
 { echo '<script>'; cat ThirdParty/markdown-it/markdown-it.umd.min.js; echo; echo '</script>'; cat Assets.xcassets/ChatDither.dataset/scene.html Android/assets/canvas.html; } >"$D/assets/canvas.html"
 cp Assets.xcassets/AgentIconsLicense.dataset/LICENSE.txt "$D/assets/AgentIcons-LICENSE.txt"
@@ -38,6 +38,13 @@ if [[ ! -f "$sdk" ]]; then
 fi
 echo "03b04da937d7a44f9331ea1004fc2a396391967e468f143770e49a11242e3669  $sdk" | shasum -a256 -c -
 unzip -q "$sdk" 'res/*' classes.jar AndroidManifest.xml -d "$D/alipay"
+vivo="$deps/vivo-push-4.1.7.0.aar"
+if [[ ! -s "$vivo" ]]; then
+  curl -fsSL --retry 3 https://repo.maven.apache.org/maven2/com/umeng/umsdk/vivo-push/4.1.7.0/vivo-push-4.1.7.0.aar -o "$D/vivo.aar"
+  mv "$D/vivo.aar" "$vivo"
+fi
+echo "7a759ab6a23bf38210eed73377098a5ce6419e3417ed4d9003b4b1d6ca08fb3a  $vivo" | shasum -a256 -c -
+unzip -p "$vivo" 'libs/pushOpenClient*.jar' >"$D/vivo.jar"
 python3 - "$D" "$variant" <<'PYSDK'
 import sys, pathlib, xml.etree.ElementTree as ET
 d=pathlib.Path(sys.argv[1])
@@ -72,9 +79,9 @@ else
   cp "$peerCache" "$D/peer.aar"
 fi
 unzip -p "$D/peer.aar" classes.jar >"$D/peer.jar"
-javac --release 8 -classpath "$J:$D/peer.jar:$deps/*:$D/alipay/classes.jar" -d "$D/classes" Android/src/cn/sharkode/mobile/*.java "$D/payjava/com/alipay/sdk/R.java"
+javac --release 8 -classpath "$J:$D/vivo.jar:$D/peer.jar:$deps/*:$D/alipay/classes.jar" -d "$D/classes" Android/src/cn/sharkode/mobile/*.java "$D/payjava/com/alipay/sdk/R.java"
 jar cf "$D/classes.jar" -C "$D/classes" .
-"$B/d8" --min-api 28 --lib "$J" --output "$D/dex" "$D/classes.jar" "$D/peer.jar" "$D/alipay/classes.jar" "$deps/okhttp-3.14.9.jar" "$deps/okio-1.17.2.jar" "$deps/core-3.5.3.jar"
+"$B/d8" --min-api 28 --lib "$J" --output "$D/dex" "$D/classes.jar" "$D/vivo.jar" "$D/peer.jar" "$D/alipay/classes.jar" "$deps/okhttp-3.14.9.jar" "$deps/okio-1.17.2.jar" "$deps/core-3.5.3.jar"
 mkdir -p "$D/lib/arm64-v8a"
 unzip -p "$D/peer.aar" jni/arm64-v8a/libgojni.so >"$D/lib/arm64-v8a/libgojni.so"
 (cd "$D" && zip -q app.zip lib/arm64-v8a/libgojni.so)

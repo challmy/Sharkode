@@ -13,7 +13,7 @@ import (
 
 // IMMDeviceEnumerator -> default render endpoint -> IAudioClient -> IAudioCaptureClient.
 // All interfaces and buffers remain on the initializing COM thread.
-type audioCOM struct{ vtable *[16]uintptr }
+type audioCOM struct{ vtable *[27]uintptr }
 
 //go:uintptrescapes
 func (c *audioCOM) invoke(index int, args ...uintptr) int32 {

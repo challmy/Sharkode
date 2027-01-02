@@ -41,6 +41,7 @@ type Link struct {
 	vid          videoPath
 	mic          *w.DataChannel
 	micQ         chan []byte
+	voice        voiceTransport
 	input        *w.DataChannel
 	inputQ       chan inputPacket
 	pc           *w.PeerConnection
@@ -203,7 +204,7 @@ func configuredLink(stun, ifacePrefix, preference string, thorough bool, base tr
 	if mayMap {
 		network.lease = newPortSession(!thorough)
 	}
-	p := &Link{passive: passive, network: network, planner: planner, thorough: thorough, micQ: make(chan []byte, 48), inputQ: make(chan inputPacket, 64), pc: pc, opened: make(chan struct{}), done: make(chan struct{}), incoming: make(chan []byte, 2)}
+	p := &Link{passive: passive, network: network, planner: planner, thorough: thorough, micQ: make(chan []byte, 48), voice: voiceTransport{wake: make(chan struct{}, 1)}, inputQ: make(chan inputPacket, 64), pc: pc, opened: make(chan struct{}), done: make(chan struct{}), incoming: make(chan []byte, 2)}
 	if len(relay) > 0 {
 		p.node = relay[0].id
 		p.privateOnly = only
@@ -249,13 +250,8 @@ func (p *Link) attach(d *w.DataChannel) {
 			if len(m.Data) == 0 || len(m.Data) > 700 {
 				return
 			}
-			// Preserve the old six-frame latency bound for raw Skydive only.
-			// Do not trim numbered Pilot audio on a following release or ping.
-			if m.Data[0] == 8 && len(m.Data) == 657 && len(p.micQ) >= 6 {
-				select {
-				case <-p.micQ:
-				default:
-				}
+			if p.voice.receive(d, m.Data, time.Now()) {
+				return
 			}
 			select {
 			case p.micQ <- m.Data:
@@ -323,6 +319,15 @@ func (p *Link) attach(d *w.DataChannel) {
 		}
 		p.buf = append(p.buf, b...)
 		if len(p.buf) == p.want {
+			if p.want >= 4 && string(p.buf[:4]) == "\x00SP1" {
+				if p.want <= 49152 {
+					now := time.Now()
+					p.vid.enqueue(receivedVideo{p.buf, now, now}, false)
+				}
+				p.buf = nil
+				p.want = 0
+				return
+			}
 			if p.want == len(captureFailure) && string(p.buf) == captureFailure && p.canReportCapture() {
 				p.wire.captureFailed.Store(true)
 				p.buf = nil

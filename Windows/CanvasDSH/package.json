@@ -1,0 +1,1 @@
+{"name":"@sharkode/canvas","version":"0.2.0","private":true,"type":"module","exports":{".":"./index.js","./locale/*.json":"./locale/*.json","./icon":"./icon.svg"},"dsh":{"bundle":{"patch":"./cordis.patch.yml"}}}

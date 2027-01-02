@@ -31,21 +31,23 @@ type windowTarget struct {
 	Title               string `json:"title"`
 }
 type desktop interface {
-	windows() []windowTarget
+	windows(windowListMode) []windowTarget
 	captureWindow(string) ([]byte, screenContext, string, error)
 	capture() ([]byte, screenContext, string, error)
 	control(map[string]json.RawMessage, screenContext) error
 }
 type host struct {
-	canvas      canvasClient
-	signalMu    sync.Mutex
-	signals     map[string]float64
-	privacy     privacySession
-	sky         skyGate
-	pathMu      sync.Mutex
-	videoPath   string
-	videoSeen   time.Time
-	attachments map[string]*receivedAttachment
+	topics       *cherrySnapshot
+	topicVersion uint64
+	canvas       canvasClient
+	signalMu     sync.Mutex
+	signals      map[string]float64
+	privacy      privacySession
+	sky          skyGate
+	pathMu       sync.Mutex
+	videoPath    string
+	videoSeen    time.Time
+	attachments  map[string]*receivedAttachment
 	sync.Mutex
 	capturing            bool
 	paused               bool
@@ -60,7 +62,7 @@ type host struct {
 
 func newHost(d desktop) *host {
 	name, _ := os.Hostname()
-	return &host{sky: skyGate{open: openSky}, privacy: privacySession{exitKey: readPrivacyExitKey()}, instance: uuid(), name: name, desktop: d, frames: map[string]screenContext{}, receipts: map[string]object{}}
+	return &host{sky: skyGate{open: openSky, protect: platformSkyProtection}, privacy: privacySession{exitKey: readPrivacyExitKey()}, instance: uuid(), name: name, desktop: d, frames: map[string]screenContext{}, receipts: map[string]object{}}
 }
 func reject(s string) object { return object{"rejected": object{"_0": s}} }
 func (h *host) state(frame object) object {
@@ -93,6 +95,8 @@ func (h *host) setAllowed(allowed bool) {
 	h.sky.set(false)
 	h.sky.pilot.disable()
 	h.paused = !allowed
+	h.topics = nil
+	h.topicVersion++
 	h.instance = uuid()
 	h.frames = map[string]screenContext{}
 	h.lastPointerInput = ""
@@ -119,7 +123,7 @@ func (h *host) process(req map[string]json.RawMessage) object {
 	case req["windows"] != nil:
 		state := h.privacyState()
 		info := state["state"].(object)["_0"].(object)
-		info["windows"] = h.desktop.windows()
+		info["windows"] = h.desktop.windows(pickerMode())
 		return state
 	case req["revealWindow"] != nil:
 		var p struct {

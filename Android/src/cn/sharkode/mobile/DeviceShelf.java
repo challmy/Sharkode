@@ -10,7 +10,7 @@ final class DeviceShelf {
     private JSONArray devices=new JSONArray();
     void restore(JSONObject session){
         JSONArray saved=session.optJSONArray("computers");
-        if(saved!=null)devices=saved;
+        devices=saved==null?new JSONArray():saved;
         remember(session);
     }
     void remember(JSONObject session){
@@ -53,6 +53,44 @@ final class DeviceShelf {
         });
         edit.show();
     }
+    void directory(Main app,StationSheet sheet){
+        HostClient owner=app.host;
+        String token=owner.voiceToken();
+        if(token.isEmpty())return;
+        JSONObject names=new JSONObject();
+        java.util.Set<String> local=new java.util.HashSet<>();
+        for(int i=0;i<devices.length();i++){
+            JSONObject d=devices.optJSONObject(i);
+            String id=d.optString("device").toLowerCase(java.util.Locale.ROOT),name=d.optString("computer");
+            local.add(id);
+            if(names.length()<128 && !name.isEmpty() && name.length()<=96 && !name.equals("连接电脑")&&!name.equals("已绑定电脑")&&!name.matches("(?s).*\\p{Cntrl}.*")){
+                try{names.put(id,name);}catch(JSONException ignored){}
+            }
+        }
+        LinearLayout pending=sheet.group();pending.setVisibility(View.GONE);
+        app.network.execute(()->{
+            JSONArray list=null;
+            try{list=owner.post("commerce/devices",Main.obj("names",names)).getJSONArray("devices");}catch(Exception ignored){}
+            final JSONArray result=list;
+            app.main.post(()->{
+                if(app.isDestroyed()||!sheet.isShowing()||app.host!=owner||!token.equals(owner.voiceToken()))return;
+                if(result==null){
+                    pending.setVisibility(View.VISIBLE);
+                    sheet.action(pending,"设备同步失败，点此重试",0xff626265,()->{sheet.dismiss();show(app);});return;
+                }
+                for(int i=0;i<result.length();i++){
+                    JSONObject d=result.optJSONObject(i);if(d==null)continue;
+                    String id=d.optString("id");if(id.length()!=36||local.contains(id))continue;
+                    String name=d.optString("name");
+                    pending.setVisibility(View.VISIBLE);
+                    app.rowIcon(sheet.action(pending,name.isEmpty()?"电脑 · "+id.substring(32):name,0xff171719,()->{
+                        sheet.dismiss();
+                        if(app.host==owner && token.equals(owner.voiceToken()))app.connectAccountDevice(id,name);
+                    }),"laptop",0xff171719);
+                }
+            });
+        });
+    }
     void show(Main app){
         if(devices.length()==0){app.pair();return;}
         StationSheet sheet=new StationSheet(app,"切换电脑");
@@ -94,6 +132,7 @@ final class DeviceShelf {
             });
             ((ImageButton)remove).setColorFilter(0xffd63331);
         }
+        directory(app,sheet);
         LinearLayout pairing=sheet.group();
         app.rowIcon(sheet.action(pairing,"扫描二维码",0xff171719,()->{sheet.dismiss();app.scanPair();}),"scan",0xff171719);
         app.rowIcon(sheet.action(pairing,"粘贴配对链接",0xff171719,()->{sheet.dismiss();app.manualPair();}),"laptop",0xff171719);

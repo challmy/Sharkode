@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -26,7 +26,12 @@ type acpRoom struct {
 	summary      object
 	load, resume bool
 }
+type acpFetch struct {
+	done chan struct{}
+	err  error
+}
 type acpCache struct {
+	fetch   *acpFetch
 	version string
 	source  os.FileInfo
 	used    time.Time
@@ -60,32 +65,13 @@ func (c *canvasClient) historyFor(id string) *acpCache {
 // Resolve only known local entry points. Do not execute shell shims, npm install
 // commands, or command strings obtained from the phone.
 func acpPrograms() []acpProgram {
-	var out []acpProgram
-	base := os.Getenv("APPDATA")
-	node, nodeErr := exec.LookPath("node.exe")
-	for _, spec := range []struct {
-		name, exe, entry string
-		args             []string
-	}{
-		{"DeepSeek Harness", "dsh.exe", "@deepseek-ai/dsh/lib/bin.js", []string{"--profile", "acp"}},
-		{"Antigravity ACP", "agy.exe", "", []string{"acp", "--process-per-session"}},
-		{"OpenCode", "opencode.exe", "", []string{"acp"}},
-		{"Gemini CLI", "gemini.exe", "@google/gemini-cli/bundle/gemini.js", []string{"--acp"}},
-		{"Qwen Code", "qwen.exe", "@qwen-code/qwen-code/cli-entry.js", []string{"--acp"}},
-	} {
-		if path, err := exec.LookPath(spec.exe); err == nil && localClaudePath(path) {
-			out = append(out, acpProgram{spec.name, path, spec.args})
-			continue
-		}
-		if spec.entry == "" || !localClaudePath(base) || nodeErr != nil || !localClaudePath(node) {
-			continue
-		}
-		entry := filepath.Join(base, "npm", "node_modules", filepath.FromSlash(spec.entry))
-		if st, err := os.Lstat(entry); err == nil && st.Mode().IsRegular() {
-			out = append(out, acpProgram{spec.name, node, append([]string{entry}, spec.args...)})
+	programs := acpCatalogPrograms()
+	if cherryConfigPath() != "" {
+		if exe, err := os.Executable(); err == nil {
+			programs = append(programs, acpProgram{cherryBridgeName, exe, []string{"--canvas-cherry-acp"}})
 		}
 	}
-	return out
+	return programs
 }
 
 type acpReadPipe struct {
@@ -97,6 +83,16 @@ type acpReadPipe struct {
 	permission func(object) object
 }
 
+var acpLoginRequired = errors.New("ACP login required")
+
+func acpLoginHint(name string) string {
+	if name == "Antigravity ACP" {
+		return "Antigravity ACP · 请在 Windows 终端运行 agy 完成登录，然后刷新 Canvas。"
+	}
+	return name + " · 请在电脑登录命令行客户端后刷新。"
+}
+
+var acpNoListing = errors.New("ACP session listing unsupported")
 var badACP = errors.New("ACP response unavailable")
 
 func (p *acpReadPipe) call(method string, params object, onUpdate func(object)) (object, error) {
@@ -131,6 +127,12 @@ func (p *acpReadPipe) call(method string, params object, onUpdate func(object)) 
 			continue
 		}
 		if msg["id"] == float64(p.seq) {
+			if message := strings.ToLower(cs(co(msg["error"])["message"])); strings.Contains(message, "authentication required") || strings.Contains(message, "not authenticated") {
+				return nil, acpLoginRequired
+			}
+			if method == "session/list" && co(msg["error"])["code"] == float64(-32601) {
+				return nil, acpNoListing
+			}
 			if msg["error"] != nil || co(msg["result"]) == nil {
 				return nil, badACP
 			}
@@ -139,15 +141,27 @@ func (p *acpReadPipe) call(method string, params object, onUpdate func(object)) 
 	}
 	return nil, badACP
 }
+
+// The phone allows 16 seconds. Leave room for transport and process reaping.
+const acpForegroundLimit = 10 * time.Second
+const acpDiscoveryLimit = 6 * time.Second
+
 func (program acpProgram) read(ctx context.Context, run func(*acpReadPipe, bool) error) error {
-	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, acpForegroundLimit)
 	defer cancel()
-	return program.connect(ctx, run)
+	err := program.connect(ctx, run)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 func (program acpProgram) connect(ctx context.Context, run func(*acpReadPipe, bool) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, program.path, program.args...)
+	if useHarnessDesktop(program) {
+		cmd.Env = append(os.Environ(), "ELECTRON_RUN_AS_NODE=1")
+	}
 	hideCanvas(cmd)
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -187,79 +201,188 @@ func (program acpProgram) connect(ctx context.Context, run func(*acpReadPipe, bo
 	p.resume = co(co(caps["sessionCapabilities"])["resume"]) != nil
 	return run(p, caps["loadSession"] == true || co(co(caps["sessionCapabilities"])["load"]) != nil)
 }
+func acpTimestamp(s object) int64 {
+	for _, key := range []string{"updatedAt", "updated_at", "lastUpdatedAt", "createdAt", "created_at"} {
+		v, ok := s[key]
+		if !ok {
+			continue
+		}
+		text := strings.TrimSpace(fmt.Sprint(v))
+		if date, err := time.Parse(time.RFC3339Nano, text); err == nil && date.Unix() >= 1e9 {
+			return date.Unix()
+		}
+		if seconds, err := strconv.ParseFloat(text, 64); err == nil {
+			if seconds >= 1e12 {
+				seconds /= 1000
+			}
+			if seconds >= 1e9 && seconds < 4102444800 {
+				return int64(seconds)
+			}
+		}
+	}
+	return 0
+}
+
 func (a acpProgram) list(ctx context.Context) (map[string]acpRoom, error) {
+	return a.inspect(ctx, nil, nil)
+}
+func (a acpProgram) inspect(ctx context.Context, reusable, localIndex *bool) (map[string]acpRoom, error) {
 	rooms := map[string]acpRoom{}
 	err := a.read(ctx, func(p *acpReadPipe, load bool) error {
-		params := object{}
-		for i := 0; i < 4 && len(rooms) < 24; i++ {
-			r, e := p.call("session/list", params, nil)
-			if e != nil {
-				return e
+		if reusable != nil {
+			*reusable = (load || p.resume) && a.name != cherryBridgeName
+		}
+		scopes := []string{""}
+		if a.name == "Qwen Code" {
+			scopes = append(scopes, qwenProjects(ctx)...)
+		}
+		for _, scope := range scopes {
+			params := object{}
+			if scope != "" {
+				params["cwd"] = scope
 			}
-			for _, v := range ca(r["sessions"]) {
-				s := co(v)
-				native, cwd := cs(s["sessionId"]), cs(s["cwd"])
-				if native == "" || !localClaudePath(cwd) || len(native) > 2048 || len(cwd) > 4096 {
-					continue
+			for i := 0; i < 4 && len(rooms) < 24; i++ {
+				r, e := p.call("session/list", params, nil)
+				if errors.Is(e, acpNoListing) && a.name == "Gemini CLI" && load && i == 0 {
+					if localIndex != nil {
+						*localIndex = true
+					}
+					r = object{"sessions": geminiSessions(ctx)}
+				} else if e != nil {
+					return e
 				}
-				id := "acp/" + canvasKey(a.name+"\x00"+native+"\x00"+cwd)
-				title := short(canvasRedact(cs(s["title"])), 80)
-				if title == "" {
-					title = a.name
+				for _, v := range ca(r["sessions"]) {
+					s := co(v)
+					native, cwd := cs(s["sessionId"]), cs(s["cwd"])
+					if scope != "" && cwd != scope || native == "" || !localClaudePath(cwd) || len(native) > 2048 || len(cwd) > 4096 {
+						continue
+					}
+					id := "acp/" + canvasKey(a.name+"\x00"+native+"\x00"+cwd)
+					title := short(canvasRedact(cs(s["title"])), 80)
+					stamp := acpTimestamp(s)
+					if a.name == "DeepSeek Harness" && (stamp == 0 || title == "") {
+						date, label := dshMetadata(native, cwd)
+						if stamp == 0 {
+							stamp = date
+						}
+						if title == "" {
+							title = label
+						}
+					}
+					if title == "" {
+						title = a.name
+					}
+					access := "只读"
+					if !load {
+						access = "仅摘要"
+					}
+					row := object{"id": id, "provider": a.name, "title": title, "preview": "", "owned": false, "updated": stamp, "phase": "idle", "access": access}
+					rooms[id] = acpRoom{a, native, cwd, row, load, p.resume}
+					if len(rooms) >= 24 {
+						break
+					}
 				}
-				stamp, _ := time.Parse(time.RFC3339Nano, cs(s["updatedAt"]))
-				access := "只读"
-				if !load {
-					access = "仅摘要"
-				}
-				row := object{"id": id, "provider": a.name, "title": title, "preview": "", "owned": false, "updated": max(stamp.Unix(), 0), "phase": "idle", "access": access}
-				rooms[id] = acpRoom{a, native, cwd, row, load, p.resume}
-				if len(rooms) >= 24 {
+				cursor := cs(r["nextCursor"])
+				if cursor == "" || params["cursor"] == cursor {
 					break
 				}
+				params["cursor"] = cursor
 			}
-			cursor := cs(r["nextCursor"])
-			if cursor == "" || params["cursor"] == cursor {
-				break
-			}
-			params["cursor"] = cursor
 		}
 		return nil
 	})
 	return rooms, err
 }
-func (c *canvasClient) discoverACP(ctx context.Context, page object) []object {
+func (c *canvasClient) scanACP(ctx context.Context, page object, programs []acpProgram) []object {
+	return c.scanACPUpdates(ctx, page, programs, nil)
+}
+func (c *canvasClient) scanACPUpdates(ctx context.Context, page object, programs []acpProgram, publish func([]string)) []object {
 	c.acpRooms = map[string]acpRoom{}
+	c.acpProviders = map[string]acpProgram{}
+	c.acpNoList = map[string]bool{}
 	c.acpHistory = nil
-	programs := acpPrograms()
 	hints, _ := page["detected"].([]string)
 	if len(programs) == 0 {
-		hints = append(hints, "ACP · 未找到 dsh、agy、opencode、gemini 或 qwen 命令")
+		hints = append(hints, "ACP · 未找到支持的命令行工具。请在电脑安装对应 CLI 并重启 Sharkode Host")
 	}
 	type result struct {
-		name  string
-		rooms map[string]acpRoom
-		err   error
+		program              acpProgram
+		reusable, localIndex bool
+		rooms                map[string]acpRoom
+		err                  error
 	}
+	// Limit simultaneous CLI startups and keep one shared list deadline.
+	ctx, cancel := context.WithTimeout(ctx, acpDiscoveryLimit)
+	defer cancel()
+	slots := make(chan struct{}, 5)
 	results := make(chan result, len(programs))
 	for _, a := range programs {
-		go func() { rooms, e := a.list(ctx); results <- result{a.name, rooms, e} }()
+		go func(a acpProgram) {
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-ctx.Done():
+				results <- result{a, false, false, nil, ctx.Err()}
+				return
+			}
+			var reusable, localIndex bool
+			rooms, e := a.inspect(ctx, &reusable, &localIndex)
+			if e != nil && ctx.Err() != nil {
+				e = ctx.Err()
+			}
+			results <- result{a, reusable, localIndex, rooms, e}
+		}(a)
 	}
 	var rows []object
-	for range programs {
+	for i := range programs {
 		r := <-results
-		if r.err != nil {
-			hints = append(hints, r.name+" · 无法读取 ACP 列表，请检查登录状态和命令版本")
+		noList := errors.Is(r.err, acpNoListing) && len(r.rooms) == 0
+		if (noList || r.localIndex && r.err == nil) && r.reusable {
+			c.acpNoList[r.program.name] = true
+		}
+		if r.reusable && (r.err == nil || noList) {
+			c.acpProviders[r.program.name] = r.program
+		}
+		if errors.Is(r.err, acpLoginRequired) {
+			hints = append(hints, acpLoginHint(r.program.name))
+			continue
+		}
+		if noList {
+			hint := "不支持列出历史，也无法恢复会话"
+			if r.reusable {
+				hint = "不支持导入历史，可在授权后尝试新建。仅保留本次连接新建的会话"
+			}
+			hints = append(hints, r.program.name+" · "+hint)
+			if publish != nil && r.reusable && i+1 < len(programs) {
+				publish(hints)
+			}
+			continue
+		}
+		if r.err != nil && len(r.rooms) > 0 {
+			hints = append(hints, r.program.name+" · 后续分页读取失败，已保留部分会话，请刷新重试")
+		} else if errors.Is(r.err, context.DeadlineExceeded) {
+			hints = append(hints, r.program.name+" · 会话发现超时，请刷新重试")
+			continue
+		} else if r.err != nil {
+			hints = append(hints, r.program.name+" · 无法读取 ACP 列表，请检查登录状态和命令版本")
 			continue
 		}
 		if len(r.rooms) == 0 {
-			hints = append(hints, r.name+" · 已发现工具，暂无可读取的本机项目会话")
+			hints = append(hints, r.program.name+" · 已发现工具，暂无可读取的本机项目会话")
 		}
 		for k, room := range r.rooms {
 			c.acpRooms[k] = room
 			rows = append(rows, room.view(sharingPreference(canvasACPWrite)))
 		}
+		if publish != nil && i+1 < len(programs) && (len(r.rooms) > 0 || r.reusable) {
+			publish(hints)
+		}
 	}
+	sortACPRows(rows)
+	page["detected"] = hints
+	return rows
+}
+func sortACPRows(rows []object) {
 	sort.Slice(rows, func(i, j int) bool {
 		a, b := rows[i], rows[j]
 		if a["updated"] != b["updated"] {
@@ -267,8 +390,6 @@ func (c *canvasClient) discoverACP(ctx context.Context, page object) []object {
 		}
 		return cs(a["id"]) < cs(b["id"])
 	})
-	page["detected"] = hints
-	return rows
 }
 func (r acpRoom) replay(p *acpReadPipe) ([]canvasLocalLine, error) {
 	var rows []canvasLocalLine
@@ -301,6 +422,9 @@ func (r acpRoom) replay(p *acpReadPipe) ([]canvasLocalLine, error) {
 			return
 		}
 		text := cs(content["text"])
+		if r.program.name == "Gemini CLI" && next == "user" && role == "" && geminiSetup(text) {
+			return
+		}
 		size += len(text)
 		if size > 4<<20 {
 			overflow = true
@@ -312,6 +436,9 @@ func (r acpRoom) replay(p *acpReadPipe) ([]canvasLocalLine, error) {
 		}
 		b.WriteString(text)
 	})
+	if err == acpLoginRequired {
+		return nil, err
+	}
 	if err != nil || overflow {
 		return nil, badACP
 	}

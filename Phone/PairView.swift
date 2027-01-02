@@ -98,9 +98,27 @@ struct PairView: View {
         .presentationDetents(page == .devices ? [.medium,.fraction(0.93)] : [.large])
         .presentationDragIndicator(page == .devices ? .visible : .hidden)
         .interactiveDismissDisabled(working)
-        .alert(locale.interfaceText("未能绑定设备"),isPresented:Binding(get:{bindError != nil},set:{if !$0 {bindError=nil}})) {
+        .alert(locale.interfaceText("未能连接电脑"),isPresented:Binding(get:{bindError != nil},set:{if !$0 {bindError=nil}})) {
             Button(locale.interfaceText("好")){bindError=nil; if page == .scanner {dismiss()}}
         } message:{Text(locale.interfaceText(bindError ?? ""))}
+    }
+    private struct AccountComputer: Decodable, Identifiable {let id:String;let name:String}
+    @State private var pending:[AccountComputer] = []
+    @State private var connectingID:String?
+    private func refreshDirectory() async {
+        guard let owner=account else {pending=[];return}
+        let local=model.computers
+        let ids=Set(local.map{$0.id.lowercased()})
+        var names=[String:String]()
+        for item in local.prefix(128) where item.pair.device != nil && !item.name.hasPrefix("电脑 · ") {
+            names[item.id.lowercased()]=String(item.name.unicodeScalars.filter{!CharacterSet.controlCharacters.contains($0)}.prefix(96).map(Character.init))
+        }
+        do {
+            let data=try await owner.post("commerce/devices",data:JSONEncoder().encode(["names":names]))
+            let list=try JSONDecoder().decode([String:[AccountComputer]].self,from:data)["devices"] ?? []
+            guard !Task.isCancelled,owner.token==account?.token else{return}
+            pending=list.filter{!ids.contains($0.id.lowercased()) && UUID(uuidString:$0.id) != nil}
+        } catch {if !Task.isCancelled && owner.token==account?.token {note="账号设备暂未同步，可下拉重试。"}}
     }
     private var devices: some View {
             Form {
@@ -163,6 +181,29 @@ struct PairView: View {
                     }
                 }
 
+                if !pending.isEmpty {
+                    Section {
+                        ForEach(pending) { item in
+                            Button {
+                                guard !working,let id=UUID(uuidString:item.id) else{return}
+                                working=true
+                                connectingID=item.id
+                                Task {
+                                    defer {working=false;connectingID=nil}
+                                    do {try await model.connectAccountDevice(id,name:item.name);didBind(id.uuidString)}
+                                    catch is CancellationError {}
+                                    catch {bindError=error.localizedDescription}
+                                }
+                            } label:{
+                                HStack {
+                                    Label(item.name.isEmpty ? "电脑 · "+item.id.suffix(4).uppercased() : item.name,systemImage:"desktopcomputer")
+                                    Spacer()
+                                    if connectingID==item.id {ProgressView()}
+                                }
+                            }.disabled(working || model.sending)
+                        }
+                    } header:{Text("账号中的电脑")}
+                }
                 Section {
                     Button { cameraReady = false; note = ""; page = .scanner } label: { Label(locale.interfaceText("扫描二维码"), systemImage: "qrcode.viewfinder") }
                         .disabled(working)
@@ -170,6 +211,8 @@ struct PairView: View {
                 CompanionHelp()
                 if !note.isEmpty { Text(locale.interfaceText(note)) }
             }
+            .task(id:model.computers.map(\.id)+[account?.token ?? ""]) {pending=[];await refreshDirectory()}
+            .refreshable {note="";await refreshDirectory()}
             .confirmationDialog(locale.interfaceText("移除这台电脑？"),isPresented:Binding(get:{removing != nil},set:{if !$0 { removing=nil }}),titleVisibility:.visible,presenting:removing) { item in
                 Button(locale.interfaceText("移除设备"),role:.destructive) {
                     Task {
@@ -305,7 +348,208 @@ private struct CoreSwitchStyle: ToggleStyle {
     }
 }
 
+private struct SettingsBanner: Decodable {
+    let Version: Int
+    let End: Int64
+    let Position, Kind, Title, Detail, Action, Value, Image: String
+    var expired: Bool { End > 0 && Date().timeIntervalSince1970 >= Double(End) }
+
+    static let endpoint = URL(string: "https://gateway.example.invalid/v1/settings-banner")!
+    #if SHARKODE_BANNER_PREVIEW
+    private static var preview: URL {
+        URL.cachesDirectory.appendingPathComponent("settings-banner-preview")
+    }
+    #endif
+    static func load() async throws -> [SettingsBanner] {
+        #if SHARKODE_BANNER_PREVIEW
+        if let data = try? Data(contentsOf:preview.appendingPathComponent("ads.json")) {
+            return try JSONDecoder().decode([Self].self,from:data)
+        }
+        #endif
+        var request = URLRequest(url:endpoint,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:5)
+        request.httpShouldHandleCookies = false
+        let (data,response) = try await URLSession.shared.data(for:request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200, data.count < 32768 else { return [] }
+        return try JSONDecoder().decode([Self].self,from:data)
+    }
+    static func prepare(_ ad:Self) async throws -> (SettingsBanner, UIImage?)? {
+        guard !ad.expired, ["top","bottom"].contains(ad.Position),
+              ["none","copy","web"].contains(ad.Action) else { return nil }
+        if ad.Kind == "text" { return (ad,nil) }
+        guard ad.Kind == "image", ad.Image.range(of:"^[a-f0-9]{64}$",options:.regularExpression) != nil else { return nil }
+        #if SHARKODE_BANNER_PREVIEW
+        if let raw = try? Data(contentsOf:preview.appendingPathComponent(ad.Image)),
+           raw.count <= 524288, SHA256.hash(data:raw).map({String(format:"%02x",$0)}).joined() == ad.Image,
+           let image = UIImage(data:raw) { return (ad,image) }
+        #endif
+        var asset = URLRequest(url:endpoint.appendingPathComponent(ad.Image),timeoutInterval:7)
+        asset.httpShouldHandleCookies = false
+        let (raw,result) = try await URLSession.shared.data(for:asset)
+        guard (result as? HTTPURLResponse)?.statusCode == 200, raw.count <= 524288,
+              SHA256.hash(data:raw).map({String(format:"%02x",$0)}).joined() == ad.Image,
+              let image = UIImage(data:raw), !ad.expired else { return nil }
+        return (ad,image)
+    }
+}
+
+private struct SettingsBannerCard: View {
+    let account: CloudAccount
+    let ad: SettingsBanner
+    let picture: UIImage?
+    @Environment(\.openURL) private var openURL
+    @State private var details = false
+    @State private var report = false
+    @State private var copied = false
+    @State private var failed = false
+
+    private func activate() {
+        guard !ad.expired else { return }
+        if ad.Action == "copy" {
+            UIPasteboard.general.string = ad.Value
+            copied = true
+        } else if ad.Action == "web", let url = URL(string:ad.Value),
+                  url.scheme?.lowercased() == "https", url.host != nil, url.user == nil {
+            openURL(url) { ok in if !ok { failed = true } }
+        }
+    }
+    @ViewBuilder private var creative: some View {
+        if let picture {
+            Image(uiImage:picture).resizable().scaledToFit().accessibilityLabel(Text(verbatim:ad.Title))
+        } else {
+            VStack(alignment:.leading,spacing:5) {
+                Text(verbatim:ad.Title).font(.headline)
+                if !ad.Detail.isEmpty { Text(verbatim:ad.Detail).font(.subheadline).foregroundStyle(.secondary) }
+            }.multilineTextAlignment(.leading).frame(maxWidth:.infinity,alignment:.leading)
+             .padding(.horizontal,16).padding(.top,15)
+        }
+    }
+    var body: some View {
+        VStack(spacing:0) {
+            if ad.Action == "none" { creative }
+            else { Button(action:activate) { creative.contentShape(Rectangle()) } }
+            HStack(spacing:8) {
+                Button { details=true } label: {
+                    HStack(spacing:5) {
+                        Text("广告").font(.caption2).fixedSize().padding(.horizontal,4).padding(.vertical,1)
+                            .overlay(RoundedRectangle(cornerRadius:3).stroke(.secondary.opacity(0.36),lineWidth:0.75))
+                        Text("为什么看到此广告？").font(.caption)
+                    }.frame(maxWidth:.infinity,minHeight:32,alignment:.leading).contentShape(Rectangle())
+                }
+                if ad.Action != "none" {
+                    Button(action:activate) {
+                        HStack(spacing:4) {
+                            Text(ad.Action == "copy" ? (copied ? "已复制":"复制") : "了解详情")
+                                .font(.footnote.weight(.regular))
+                            Image(systemName:ad.Action == "copy" ? (copied ? "checkmark":"doc.on.doc") : "arrow.up.right")
+                                .font(.caption2).accessibilityHidden(true)
+                        }.padding(.leading,6).frame(minHeight:32).contentShape(Rectangle())
+                    }.layoutPriority(1)
+                }
+            }.foregroundStyle(.secondary).padding(.horizontal,14)
+        }.buttonStyle(.plain)
+        .alert("关于这条广告",isPresented:$details) {
+            Button("举报广告") { report=true }
+            Button("关闭",role:.cancel) {}
+        } message: { Text("这是设置页统一展示的赞助内容，未根据你的个人资料、对话或操作记录定向投放。") }
+        .alert("无法打开网页",isPresented:$failed) { Button("好") {} }
+        .sheet(isPresented:$report) { PhoneFeedback(account:account,prefill:"设置页广告举报 \(ad.Position) #\(ad.Version) · \(ad.Title)\n") }
+    }
+}
+
+private struct AccountRemoval: View {
+    let account: CloudAccount
+    @ObservedObject var model: PhoneModel
+    let didRemove: () -> Void
+    @Environment(\.locale) private var locale
+    @State private var confirmation = false
+    @State private var removing = false
+    @State private var failure: String?
+    @State private var status: MembershipStatus?
+    @State private var checked = false
+    @State private var storePro = false
+
+    private var membership: String {
+        if status?.Lifetime == true { return locale.interfaceText("永久 Pro") }
+        if let until = status?.Until, until > Int64(Date().timeIntervalSince1970) {
+            let date = Date(timeIntervalSince1970: Double(until))
+            return locale.interfaceText("Pro 有效期至 %@", date.formatted(.dateTime.year().month().day().hour().minute().locale(locale)))
+        }
+        if storePro { return locale.interfaceText("App Store 中仍有有效的 Pro 购买。") }
+        if !checked { return locale.interfaceText("正在核对会员权益…") }
+        return status == nil ? locale.interfaceText("暂时无法核对权益，请先检查 Apple 订阅。") : ""
+    }
+
+    private var warning: String {
+        locale.interfaceText("删除账号会移除会员权益，不会退款或取消 Apple 自动续订。")
+    }
+
+    var body: some View {
+        List {
+            Section {
+                if !membership.isEmpty {
+                    Label(membership, systemImage: "creditcard").font(.headline)
+                }
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange).font(.callout.weight(.medium))
+                Link(locale.interfaceText("管理 Apple 订阅"), destination: ReviewLinks.subscriptions)
+                Link(locale.interfaceText("向 Apple 申请退款"), destination: URL(string:"https://reportaproblem.apple.com/")!)
+            }
+            Section {
+                Text(locale.interfaceText("删除后将清除账号、设备绑定和本机草稿。此操作不可撤销。"))
+                Text(locale.interfaceText("为核账和恢复购买，我们会保留与账号分离的订单和核验凭据。"))
+                    .font(.footnote).foregroundStyle(.secondary)
+                Link(locale.interfaceText("管理 Apple 登录授权"), destination: URL(string:"https://account.apple.com/")!)
+            }
+            Button(role: .destructive) { confirmation = true } label: {
+                Label(locale.interfaceText("删除账号"), systemImage: "person.crop.circle.badge.minus")
+            }.disabled(removing || model.sending)
+        }
+        .navigationTitle(locale.interfaceText("删除账号"))
+        .task {
+            do {
+                let data = try await account.post(await StoreDelivery.statusPath(), timeout: 8)
+                status = try JSONDecoder().decode(MembershipStatus.self, from: data)
+            } catch { status = nil }
+            checked = true
+        }
+        .task {
+            for await result in StoreKit.Transaction.currentEntitlements {
+                if case .verified(let tx) = result, ProCatalog.supported.contains(tx.productID) {
+                    storePro = true
+                    return
+                }
+            }
+        }
+        .alert(locale.interfaceText("永久删除当前账号？"), isPresented: $confirmation) {
+            Button(locale.interfaceText("取消"), role: .cancel) {}
+            Button(locale.interfaceText("删除账号"), role: .destructive) {
+                Task {
+                    guard model.account?.token == account.token, !removing else { return }
+                    removing = true
+                    defer { removing = false }
+                    do { try await model.deleteCurrentAccount(); didRemove() }
+                    catch { failure = error.localizedDescription }
+                }
+            }
+        } message: {
+            Text([membership, warning].filter { !$0.isEmpty }.joined(separator: "\n"))
+        }
+        .alert(locale.interfaceText("未能删除账号"), isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button(locale.interfaceText("好")) {}
+        } message: { Text(failure ?? "") }
+    }
+}
+
 struct PhoneSettings: View {
+    @State private var banners: [String:(SettingsBanner,UIImage?)] = [:]
+    @ViewBuilder private func bannerSection(_ position:String) -> some View {
+        if let (ad,picture)=banners[position], let account=model.account {
+            Section {
+                SettingsBannerCard(account:account,ad:ad,picture:picture).id(ad.Version)
+                    .listRowInsets(EdgeInsets())
+            }
+        }
+    }
     @State private var scrolled=false
     @Environment(\.locale) private var locale
     @ObservedObject var model: PhoneModel
@@ -317,10 +561,11 @@ struct PhoneSettings: View {
     private enum Detail {case membership, friends, preferences, connection, notifications}
     @State private var detail:Detail = .membership
     @State private var showingDetail=false
+    init(model: PhoneModel, startInMembership: Bool = false) {
+        self.model = model
+        _showingDetail = State(initialValue: startInMembership)
+    }
     @State private var friendSnapshot:FriendPage.Snapshot?
-    @State private var confirmErase = false
-    @State private var erasingAccount = false
-    @State private var eraseError:String?
     @State private var confirmLogout = false
     @State private var legacyLink = false
     @State private var signOutError: String?
@@ -339,6 +584,7 @@ struct PhoneSettings: View {
     @AppStorage(CoreAppearance.nightKey) private var night = CoreAppearance.nightDefault
     @AppStorage(CoreAppearance.dayKey) private var day = CoreAppearance.dayDefault
     @AppStorage(CoreAppearance.key) private var appearance = CoreAppearance.system
+    @AppStorage("voiceEffect") private var voiceEffect=0
     @AppStorage("preferManualInput") private var preferManualInput=false
     @AppStorage(ConnectionPreference.key) private var connectionPreference = ConnectionPreference.auto
     @AppStorage(BackgroundConnection.key) private var backgroundConnection = BackgroundConnection.minute
@@ -408,6 +654,13 @@ struct PhoneSettings: View {
                         } label: {
                             Label(locale.interfaceText("默认输入方式"),systemImage:"keyboard")
                         }.pickerStyle(.menu).accessibilityIdentifier("preferred-input")
+                        Picker(selection:$voiceEffect) {
+                            Text(locale.interfaceText("冷白字符")).tag(0)
+                            Text(locale.interfaceText("琥珀光点")).tag(1)
+                            Text(locale.interfaceText("经典语音球")).tag(2)
+                        } label: {
+                            Label(locale.interfaceText("语音动效"),systemImage:"sparkles")
+                        }.pickerStyle(.menu).accessibilityIdentifier("voice-effect")
                         Button {gainSheet=true} label:{
                             HStack{Label("触摸板灵敏度",systemImage:"cursorarrow.rays");Spacer();Text(pointerGain,format:.percent.precision(.fractionLength(0))).foregroundStyle(.secondary);Image(systemName:"chevron.right").font(.caption).foregroundStyle(.secondary)}
                         }.sheet(isPresented:$gainSheet){PointerGainPreview(gain:$pointerGain).presentationDetents([.height(290)]).presentationDragIndicator(.visible)}
@@ -506,6 +759,9 @@ struct PhoneSettings: View {
                 }
             case .notifications:
                 settingsForm("通知与语音") {
+                    if UIDevice.current.userInterfaceIdiom == .phone, let owner = model.historyAccount {
+                        WristPreferences(owner: owner).id(owner)
+                    }
                     Section(locale.interfaceText("灵动岛")) {
                         Toggle(isOn:$watchIsland) {Label(locale.interfaceText("灵动岛显示关注窗口"),systemImage:"bell.badge")}
                         Toggle(isOn:$island) {Label(locale.interfaceText("灵动岛回执"),systemImage:"capsule")}
@@ -587,11 +843,13 @@ struct PhoneSettings: View {
                         }
                     }.buttonStyle(SettingsPress()).listRowInsets(EdgeInsets()).alignmentGuide(.listRowSeparatorLeading){_ in 0}
                 }
+                bannerSection("top")
                 Section {
                     settingsButton(.preferences, "用户偏好", "slider.horizontal.3")
                     settingsButton(.connection, "连接与画质", "network")
                     settingsButton(.notifications, "通知与语音", "bell")
                 }.buttonStyle(SettingsPress()).listRowInsets(EdgeInsets()).alignmentGuide(.listRowSeparatorLeading){_ in 0}
+                bannerSection("bottom")
                 Section {
                     LegalLinks()
                 }
@@ -609,21 +867,10 @@ struct PhoneSettings: View {
                     }
                     if model.account != nil {
                         NavigationLink {
-                            List {
-                                Section {
-                                    Text(locale.interfaceText("删除后将清除账号、设备绑定和本机草稿。此操作不可撤销。"))
-                                    Text(locale.interfaceText("删除账号不会取消 Apple 订阅。请另行管理续订。"))
-                                    Link(locale.interfaceText("管理 Apple 订阅"),destination:ReviewLinks.subscriptions)
-                                    Link(locale.interfaceText("管理 Apple 登录授权"),destination:URL(string:"https://account.apple.com/")!)
-                                }
-                                Button(role:.destructive){confirmErase=true} label:{Label(locale.interfaceText("删除账号"),systemImage:"person.crop.circle.badge.minus")}.disabled(erasingAccount || model.sending)
-                            }.navigationTitle(locale.interfaceText("删除账号")).alert(locale.interfaceText("永久删除当前账号？"),isPresented:$confirmErase){
-                                Button(locale.interfaceText("取消"),role:.cancel){}
-                                Button(locale.interfaceText("删除账号"),role:.destructive){Task{
-                                    erasingAccount=true;defer{erasingAccount=false}
-                                    do{try await model.deleteCurrentAccount();dismiss()}catch{eraseError=error.localizedDescription}
-                                }}
-                            }.alert(locale.interfaceText("未能删除账号"),isPresented:Binding(get:{eraseError != nil},set:{if !$0{eraseError=nil}})){Button(locale.interfaceText("好")){}} message:{Text(eraseError ?? "")}
+                            if let account = model.account {
+                                AccountRemoval(account: account, model: model, didRemove: { dismiss() })
+                                    .id(account.token)
+                            }
                         } label:{Label(locale.interfaceText("删除账号"),systemImage:"person.crop.circle.badge.minus")}
                         Button { confirmLogout=true } label: {
                             Label(locale.interfaceText("退出登录"),systemImage:"rectangle.portrait.and.arrow.right")
@@ -648,6 +895,22 @@ struct PhoneSettings: View {
                             .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.plain)
+                }
+            }
+            .task(id:model.account?.token) {
+                banners.removeAll()
+                guard model.account != nil, let ads=try? await SettingsBanner.load(), !Task.isCancelled else {return}
+                await withTaskGroup(of: Void.self) { group in
+                    for ad in ads.prefix(2) {
+                        group.addTask { @MainActor in
+                            guard let result=try? await SettingsBanner.prepare(ad), !Task.isCancelled else {return}
+                            banners[ad.Position]=result
+                            if ad.End>0 {
+                                try? await Task.sleep(for:.seconds(max(0,Double(ad.End)-Date().timeIntervalSince1970)))
+                                if !Task.isCancelled {banners[ad.Position]=nil}
+                            }
+                        }
+                    }
                 }
             }
             .task(id:model.account?.token) {
@@ -770,6 +1033,10 @@ private struct PointerStylePreview: View {
 }
 
 struct PhoneFeedback: View {
+    init(account:CloudAccount,prefill:String="") {
+        self.account=account
+        _message=State(initialValue:prefill)
+    }
     let account:CloudAccount
     @Environment(\.locale) private var locale
     @Environment(\.dismiss) private var dismiss

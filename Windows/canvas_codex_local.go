@@ -94,7 +94,7 @@ func (c *canvasClient) discoverCodexLocal(online map[string]bool) []object {
 
 func (h *host) codexLocalRPC(ctx context.Context, q canvasRequest, page object) string {
 	if !sharingPreference("canvas-allowed") || !sharingPreference(canvasExtra) || !sharingPreference(canvasHistory) {
-		return "Codex 本机历史共享已关闭，请在电脑「连接与隐私」开启「共享其他 AI 窗口与摘要」与「共享 Antigravity 与 CLI 对话正文（只读）」。"
+		return "Codex 本机历史共享已关闭，请在电脑「连接与隐私 → Sharkode Canvas」开启「共享其他 AI 窗口与摘要」与「Antigravity → 共享对话正文」。"
 	}
 	if q.Op != "read" || q.ChatOptions != "" || len(q.FileIDs)+len(q.MacIDs) > 0 || ctx.Err() != nil {
 		return "本机 Codex 历史仅支持只读查看，续聊请在在线 Codex 会话中操作。"
@@ -336,18 +336,20 @@ func probeOneCodexCandidate(dir string, cand codexCandidate) codexProbeResult {
 		return codexProbeResult{}
 	}
 	rows := codexRolloutLines(tail, start)
-	if len(rows) == 0 {
+	// A truncated preview can contain only tool output while earlier chat is still readable.
+	if len(rows) == 0 && start == 0 {
 		return codexProbeResult{}
 	}
-	title, preview := "", rows[len(rows)-1].Text
-	for _, row := range rows {
-		if row.Role == "user" {
-			title = row.Text
-			break
-		}
-	}
-	if title == "" {
+	title, preview := "Codex 会话", ""
+	if len(rows) > 0 {
+		preview = rows[len(rows)-1].Text
 		title = preview
+		for _, row := range rows {
+			if row.Role == "user" {
+				title = row.Text
+				break
+			}
+		}
 	}
 	key := codexLocalPrefix + canvasKey("local-codex/"+native)
 	thread := object{

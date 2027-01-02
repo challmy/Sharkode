@@ -11,17 +11,184 @@ struct StationProvider: TimelineProvider {
     }
 }
 
+extension StationShortcut {
+    var glyph: String {
+        switch self {
+        case .canvas: "text.bubble"
+        case .windows: "macwindow.on.rectangle"
+        case .devices: "desktopcomputer"
+        case .history: "clock.arrow.circlepath"
+        case .scanner: "qrcode.viewfinder"
+        case .search: "magnifyingglass"
+        case .membership: "creditcard"
+        }
+    }
+
+    var title: LocalizedStringKey {
+        switch self {
+        case .canvas: "Canvas"
+        case .windows: "窗口"
+        case .devices: "电脑"
+        case .history: "指令记录"
+        case .scanner: "扫码配对"
+        case .search: "搜索会话"
+        case .membership: "会员中心"
+        }
+    }
+}
+
+// The fine lines are part of the widget snapshot. No timer or background work.
+struct StationCurrent: View {
+    var body: some View {
+        Canvas { context, size in
+            let w = size.width, h = size.height
+            let light = Color(red: 0.76, green: 0.94, blue: 1)
+            let blue = Color(red: 0.31, green: 0.58, blue: 0.92)
+            for i in 0..<56 {
+                let t = CGFloat(i) / 55
+                var curve = Path()
+                curve.move(to: CGPoint(x: -0.1*w, y: (0.36 + t*0.38)*h))
+                curve.addCurve(to: CGPoint(x: 1.1*w, y: (0.34 + 0.28*t)*h),
+                    control1: CGPoint(x: (0.28 + 0.5*t)*w, y: (1.3 - t*1.08)*h),
+                    control2: CGPoint(x: (0.53 + 0.25*t)*w, y: (-0.5 + t*1.55)*h))
+                let gradient = Gradient(colors: [blue.opacity(0.1), light.opacity(0.67),
+                                                  .white.opacity(0.94), blue.opacity(0.44), light.opacity(0.08)])
+                context.stroke(curve, with: .linearGradient(gradient, startPoint: .zero,
+                    endPoint: CGPoint(x: w, y: 0)), lineWidth: i.isMultiple(of: 4) ? 0.66 : 0.28)
+            }
+        }.accessibilityHidden(true)
+    }
+}
+
+struct StationBackdrop: View {
+    let paper: Bool
+    var wide = false
+    var body: some View {
+        if paper {
+            Color(red: 0.973, green: 0.969, blue: 0.953)
+                .overlay {
+                    Image("OceanStill").resizable().scaledToFit()
+                        .scaleEffect(0.76)
+                        .mask(RadialGradient(colors: [.black, .black, .clear],
+                                             center: .center, startRadius: 38, endRadius: 70))
+                }
+        } else {
+            ZStack {
+                Color(red: 0.015, green: 0.022, blue: 0.04)
+                RadialGradient(colors: [Color(red: 0.16, green: 0.28, blue: 0.42), .clear],
+                               center: UnitPoint(x: 0.65, y: 0.39), startRadius: 0, endRadius: 110)
+                StationCurrent().scaleEffect(x: 1, y: wide ? 0.88 : 0.68)
+                    .offset(y: wide ? -18 : 5)
+            }
+        }
+    }
+}
+
+private struct StationSignature: View {
+    var body: some View {
+        HStack(spacing: 4) {
+            Image("PulseMark").renderingMode(.template).resizable().scaledToFit().frame(width: 22, height: 22)
+            Image("SharkodeWordmark").renderingMode(.template).resizable().scaledToFit().frame(width: 76)
+        }.accessibilityElement(children: .ignore).accessibilityLabel("Sharkode")
+    }
+}
+
+struct StationTile: View {
+    let route: StationShortcut
+    @Environment(\.widgetRenderingMode) private var rendering
+    @Environment(\.showsWidgetContainerBackground) private var background
+    @Environment(\.widgetFamily) private var family
+    var body: some View {
+        Group {
+            if family == .accessoryCircular {
+                Image(systemName: route.glyph).font(.title3.weight(.medium))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(AccessoryWidgetBackground())
+            } else if family == .accessoryRectangular {
+                VStack(alignment: .leading, spacing: 6) {
+                    StationSignature()
+                    Label(route == .canvas ? "Canvas" : "我的电脑", systemImage: route.glyph).font(.headline)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    StationSignature()
+                    Spacer()
+                    HStack(spacing: 4) {
+                        Text(route == .canvas ? "Canvas" : "我的电脑")
+                            .font(.system(size: route == .canvas ? 20 : 18, weight: .semibold, design: .rounded))
+                            .lineLimit(1).minimumScaleFactor(0.7)
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.up.right").font(.system(size: 15, weight: .semibold))
+                    }
+                }
+                .foregroundStyle(rendering == .fullColor && background ? (route == .canvas ? Color.white : .black) : .primary)
+            }
+        }.accessibilityElement(children: .ignore)
+            .accessibilityLabel(route == .canvas ? "打开 Canvas" : "我的电脑")
+    }
+}
+
+struct StationDeck: View {
+    @Environment(\.widgetRenderingMode) private var rendering
+    @Environment(\.showsWidgetContainerBackground) private var background
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            StationSignature()
+            Spacer(minLength: 0)
+            HStack(spacing: 6) {
+                ForEach(StationShortcut.deck, id: \.self) { shortcut in
+                    Link(destination: shortcut.url) {
+                        VStack(spacing: 5) {
+                            Image(systemName: shortcut.glyph).font(.system(size: 19, weight: .medium))
+                                .frame(height: 22)
+                            Text(shortcut.title).font(.system(size: 12, weight: .medium))
+                                .lineLimit(1).minimumScaleFactor(0.68)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 57)
+                        .background(.foreground.opacity(0.09), in: RoundedRectangle(cornerRadius: 17))
+                        .overlay(RoundedRectangle(cornerRadius: 17).stroke(.foreground.opacity(0.12), lineWidth: 0.6))
+                        .contentShape(Rectangle())
+                    }
+                }
+            }.buttonStyle(.plain)
+        }.foregroundStyle(rendering == .fullColor && background ? Color.white : .primary)
+    }
+}
+
 struct DevicesWidget: Widget {
-    let kind = "PulseLink.Devices"
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: StationProvider()) { _ in
-            VStack(alignment: .leading) {
-                HStack { Image("PulseMark").resizable().frame(width: 27, height: 27); Text("Sharkode").font(.subheadline.weight(.semibold)) }
-                Spacer()
-                HStack { Text("我的电脑").font(.title3.weight(.medium)); Spacer(); Image(systemName: "arrow.up.right") }
-            }.foregroundStyle(.black).containerBackground(Color(red: 0.973, green: 0.969, blue: 0.953), for: .widget)
-                .widgetURL(URL(string: "sharkode://devices"))
-        }.configurationDisplayName("我的电脑").description("打开已绑定的电脑列表。").supportedFamilies([.systemSmall])
+        StaticConfiguration(kind: "PulseLink.Devices", provider: StationProvider()) { _ in
+            StationTile(route: .devices)
+                .containerBackground(for: .widget) { StationBackdrop(paper: true) }
+                .widgetURL(StationShortcut.devices.url)
+        }.configurationDisplayName("我的电脑").description("打开已绑定的电脑列表。")
+            .supportedFamilies([.systemSmall, .accessoryCircular, .accessoryRectangular])
+    }
+}
+
+struct ConversationsWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "Sharkode.Canvas", provider: StationProvider()) { _ in
+            StationTile(route: .canvas)
+                .containerBackground(for: .widget) { StationBackdrop(paper: false) }
+                .widgetURL(StationShortcut.canvas.url)
+        }.configurationDisplayName("Canvas").description("回到 Canvas，继续电脑上的 AI 会话。")
+            .supportedFamilies([.systemSmall, .accessoryCircular, .accessoryRectangular])
+    }
+}
+
+struct StationWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "Sharkode.Station", provider: StationProvider()) { _ in
+            StationDeck()
+                .containerBackground(for: .widget) {
+                    StationBackdrop(paper: false, wide: true)
+                        .overlay(LinearGradient(colors: [.clear, .black.opacity(0.9)],
+                                                startPoint: UnitPoint(x: 0.5, y: 0.32), endPoint: .bottom))
+                }
+                .widgetURL(StationShortcut.canvas.url)
+        }.configurationDisplayName("Sharkode").description("快速打开 Canvas、窗口、电脑和指令记录。")
+            .supportedFamilies([.systemMedium])
     }
 }
 
@@ -261,5 +428,14 @@ struct ReceiptActivity: Widget {
 }
 
 @main struct PulseWidgets: WidgetBundle {
-    var body: some Widget { DevicesWidget(); ReceiptActivity() }
+    var body: some Widget {
+        DevicesWidget()
+        ConversationsWidget()
+        StationWidget()
+        DiamondWidget()
+        ChromeWidget()
+        PearlWidget()
+        SunsetWidget()
+        ReceiptActivity()
+    }
 }

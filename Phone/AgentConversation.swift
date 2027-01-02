@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 import SwiftUI
 import WebKit
 
-private let gravityDesktopProvider = "Antigravity 桌面"
+let gravityDesktopProvider = "Antigravity 桌面"
 
 // One canvas for the entire mode. Updates to the conversation must not reset its clock.
 private struct ChatDither: UIViewRepresentable {
@@ -78,6 +78,87 @@ private struct StationActionStyle: ButtonStyle {
   }
 }
 
+// Read pages can be snapshots, overlapping history tails or unchanged heartbeats.
+// Never apply a send acknowledgement as a replacement for chat history.
+enum CanvasHistory {
+  static func merge(_ old: [ChatLine], _ page: ChatPage, revision: String?) -> (lines: [ChatLine], more: Bool)? {
+    guard !page.lines.isEmpty else {
+      if let next = page.revision, next != revision, !page.more {
+        return ([], false)
+      }
+      return (old, page.more)
+    }
+    var byID = [String:ChatLine]()
+    // Only the latest 20 IDs are advertised in the read request.
+    for line in old.suffix(20) { byID[line.id] = line }
+    var incoming = page.lines
+    for i in incoming.indices {
+      guard let offset = incoming[i].offset else { continue }
+      guard let base = byID[incoming[i].id], base.role == incoming[i].role,
+            base.text.utf8.count == offset else { return nil }
+      incoming[i].text = base.text + incoming[i].text
+      incoming[i].offset = nil
+    }
+    if !page.more && page.partialLine != true { return (incoming, false) }
+    let ids = Set(incoming.map(\.id))
+    guard let first = old.firstIndex(where: { ids.contains($0.id) }) else {
+      return (incoming, page.more)
+    }
+    return (Array(old[..<first]) + incoming, page.more)
+  }
+}
+
+struct CanvasReceiptChecks {
+  private var attempts = 0
+  private var next = Date.distantPast
+  func due(_ now: Date = Date()) -> Bool { now >= next }
+  mutating func deferCheck(_ state: String?, now: Date = Date()) -> Bool {
+    attempts += 1
+    let uncertain = attempts >= (state == "pending" ? 12 : 3)
+    next = now.addingTimeInterval(uncertain ? 8 : 0.4)
+    return uncertain
+  }
+}
+
+@MainActor enum CanvasReminder {
+    static func arm(account: CloudAccount, path: String, target: WindowTarget, token: String, options: Set<String>) async throws {
+        let fields: [String: Any] = [
+          "token": token, "environment": WatchNotifications.environment, "source": target.app,
+          "window": target.id, "completed": options.contains("completed"), "muteApproval": !options.contains("approval"), "muteInput": !options.contains("input"),
+          "muteFailure": !options.contains("failure"),
+        ]
+        _ = try await account.post(
+          path + "arm", data: JSONSerialization.data(withJSONObject: fields))
+    }
+}
+
+private extension ChatThread {
+  var listPreview: String {
+    [project, preview.isEmpty ? agentName : preview].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator:" · ")
+  }
+}
+
+enum CanvasChronology {
+  // A live window is a shortcut. The time it was discovered is not a message date.
+  static func timestamp(_ row: ChatThread, now: Int) -> Int {
+    guard row.liveID == nil else { return 0 }
+    let seconds = row.updated >= 1_000_000_000_000 ? row.updated / 1000 : row.updated
+    return seconds >= 1_000_000_000 && seconds <= now + 300 ? seconds : 0
+  }
+
+  static func ordered(_ rows: [ChatThread], now: Int = Int(Date().timeIntervalSince1970)) -> [ChatThread] {
+    rows.sorted { a,b in
+      if (a.liveID == nil) != (b.liveID == nil) { return a.liveID == nil }
+      let left = timestamp(a,now:now), right = timestamp(b,now:now)
+      return left == right ? a.id < b.id : left > right
+    }
+  }
+
+  static func featured(_ ordered: [ChatThread]) -> [ChatThread] {
+    ordered.filter { $0.liveID == nil && ["approval", "input_required", "running"].contains($0.phase) }
+  }
+}
+
 @MainActor final class AgentInbox: ObservableObject {
   struct FileItem: Identifiable {
     let id: UUID
@@ -110,7 +191,7 @@ private struct StationActionStyle: ButtonStyle {
     do {
       let page = try await call(ChatCall(op:.read,thread:item.id,chatOptions:"models"))
       guard current == epoch, room?.id == item.id, !Task.isCancelled else { return }
-      guard let list = page.models else { throw LinkError("请更新 Mac 端后使用模型与附件。") }
+      guard let list = page.models else { throw LinkError("请更新电脑端后使用模型与附件。") }
       configuredModel = page.configuredModel
       configuredEffort = page.configuredEffort
       models = list
@@ -179,7 +260,7 @@ private struct StationActionStyle: ButtonStyle {
   func browse(_ folder: UUID?, cursor: String?) async throws -> ChatPage {
     guard let item = room else { throw CancellationError() }
     let page = try await call(ChatCall(op:.read,thread:item.id,chatOptions:"browse",folderID:folder,cursor:cursor))
-    guard page.chosenFiles != nil else { throw LinkError("请更新 Mac 端后浏览文件。") }
+    guard page.chosenFiles != nil else { throw LinkError("请更新电脑端后浏览文件。") }
     return page
   }
   private func upload(_ file:FileItem) async throws {
@@ -230,7 +311,10 @@ private struct StationActionStyle: ButtonStyle {
   @Published var sending = false
   @Published var more = false
   @Published var cursor: String?
-  @Published var pending: UUID?
+  private var receiptChecks = CanvasReceiptChecks()
+  @Published var pending: UUID? {
+    didSet { if oldValue != pending { receiptChecks = CanvasReceiptChecks() } }
+  }
   @Published var uncertain = false
   @Published var reply = ""
   @Published var answers = [String:String]()
@@ -252,7 +336,7 @@ private struct StationActionStyle: ButtonStyle {
   @Published var arming = false
   private var revision: String?
   fileprivate private(set) var eventCursor: String?
-  fileprivate private(set) var readingSuffix = false
+  @Published fileprivate private(set) var readingSuffix = false
   private var needsSnapshot = false
   private var updateSerial = 0
   @Published private(set) var windowsHost = false
@@ -362,7 +446,7 @@ private struct StationActionStyle: ButtonStyle {
     defer { if current == epoch { loading = false } }
     do {
       var request = ChatCall(op: .list, cursor: next ? cursor : nil)
-      if !next { request.chatOptions = "includeWindows" }
+      if !next { request.chatOptions = "includeWindows"; request.progressiveList = true }
       var windows = [ChatThread]()
       var result = next ? threads : []
       var seen = Set(result.map(\.id))
@@ -377,6 +461,12 @@ private struct StationActionStyle: ButtonStyle {
           workspaces = data.workspaces ?? []
           detected = data.detected ?? []
         }
+        if request.cursor?.hasPrefix("acp-page/") == true {
+          providers = data.providers ?? providers
+          workspaces = data.workspaces ?? workspaces
+          if windowsHost { detected += data.detected ?? [] }
+          else { detected = data.detected ?? [] }
+        }
         let incoming = data.threads.filter { seen.insert($0.id).inserted }
         let cleaned = await Task.detached(priority:.userInitiated) {
           incoming.map { thread in
@@ -387,9 +477,24 @@ private struct StationActionStyle: ButtonStyle {
         }.value
         guard current == epoch, !Task.isCancelled else { return }
         result += cleaned
+        if windowsHost {
+          let replaced = Set(cleaned.compactMap { item -> String? in
+            guard item.provider == "Antigravity ACP", item.id.hasPrefix("acp/"),
+                  let id = item.replacesLocalID, id.hasPrefix("history/") else { return nil }
+            return id
+          })
+          if !replaced.isEmpty {
+            result.removeAll { $0.provider == "Antigravity" && replaced.contains($0.id) }
+          }
+        }
         cursor = data.cursor
-        if request.cursor == nil && !windows.isEmpty { threads = result + windows }
+        if request.cursor == nil || request.cursor?.hasPrefix("acp-page/") == true { threads = result + windows }
         else if threads.isEmpty { threads = result }
+        if let focus, !focus.isEmpty, let match = cleaned.first(where: { ChatCall.watch($0.id) == focus }) {
+          threads = result + windows
+          open(match)
+          return
+        }
         guard let after = data.cursor, visited.insert(after).inserted else { break }
         request = ChatCall(op: .list, cursor: after)
       } while true
@@ -426,19 +531,20 @@ private struct StationActionStyle: ButtonStyle {
     loading = true
     defer { if current == epoch { loading = false } }
     do {
-      if let pending, !uncertain {
-        let receipt = try await call(ChatCall(op: .receipt, thread: item.id, id: pending)).receipt
-        guard self.pending == pending, serial == updateSerial else { return }
+      if let pending, receiptChecks.due() {
+        // An unavailable receipt must not block the history refresh.
+        let receipt = try? await call(ChatCall(op: .receipt, thread: item.id, id: pending)).receipt
+        guard current == epoch, !Task.isCancelled, self.pending == pending, serial == updateSerial else { return }
         if receipt == "accepted" { delivered() }
         else if receipt == "rejected" { unlock() }
-        else if receipt != "pending" { uncertain = true }
+        else if receiptChecks.deferCheck(receipt) { uncertain = true }
       }
       var q = ChatCall(op: .read, thread: item.id)
       q.offsets = [:]
       if older {
         q.before = lines.first?.id
       } else {
-        q.revision = revision
+        q.revision = needsSnapshot ? nil : revision
         if !needsSnapshot && pending == nil { q.eventCursor = eventCursor }
         if !needsSnapshot { q.offsets = Dictionary(
           uniqueKeysWithValues: lines.suffix(20).map { ($0.id, ChatPosition($0.text)) }) }
@@ -479,16 +585,21 @@ private struct StationActionStyle: ButtonStyle {
         more = data.more
       } else {
         eventCursor = data.eventCursor
-        apply(data)
+        apply(data, fromRead: true)
         readingSuffix = data.partialLine == true && !needsSnapshot && !data.lines.isEmpty
       }
-    } catch { if current == epoch && !Task.isCancelled { self.error = error.localizedDescription } }
+    } catch { if current == epoch && serial == updateSerial && !Task.isCancelled { self.error = error.localizedDescription } }
   }
-  private func apply(_ page: ChatPage) {
+  private func apply(_ page: ChatPage, fromRead: Bool = false) {
     if let item = page.thread {
       room = item
       if let i = threads.firstIndex(where: { $0.id == item.id }) {
         if threads[i].phase != item.phase { threads[i].phase = item.phase }
+        // A connected desktop bridge may change access without changing the message revision.
+        if threads[i].access != item.access { threads[i].access = item.access }
+        if threads[i].desktopTextOnly != item.desktopTextOnly { threads[i].desktopTextOnly = item.desktopTextOnly }
+        if threads[i].canSearch != item.canSearch { threads[i].canSearch = item.canSearch }
+        if item.updated > threads[i].updated { threads[i].updated = item.updated }
         if threads[i].title != item.title { threads[i].title = item.title }
       } else {
         threads.insert(item, at:0)
@@ -504,7 +615,7 @@ private struct StationActionStyle: ButtonStyle {
       optionError = ""
     }
     if question?.id != page.question?.id { reply = ""; answers.removeAll() }
-    if room?.liveID != nil, let stamp = page.revision {
+    if fromRead, room?.liveID != nil, let stamp = page.revision {
       if revision != stamp { lines = page.lines }
       revision = stamp
       notice = page.note ?? ""
@@ -516,34 +627,15 @@ private struct StationActionStyle: ButtonStyle {
     let waiting = page.waitingForDesktop == true || legacy
     if waitingForDesktop != waiting { waitingForDesktop = waiting }
     notice = legacy ? "" : (page.note ?? "")
-    if lines.isEmpty { more = page.more }
-    if !page.lines.isEmpty {
-      // A long disconnect can leave a gap. Keep the newest contiguous page and
-      // let the history cursor recover earlier pages instead of hiding the gap.
-      let ids = Set(page.lines.map(\.id))
-      let gap = page.more && !lines.contains { ids.contains($0.id) }
-      if gap { more = true }
-      if page.lines.contains(where: { line in
-        guard let offset = line.offset else { return false }
-        return !lines.contains { $0.id == line.id && $0.text.utf8.count == offset }
-      }) {
+    if fromRead && (!page.lines.isEmpty || (page.revision != nil && (needsSnapshot || revision != page.revision))) {
+      guard let result = CanvasHistory.merge(lines, page, revision: needsSnapshot ? nil : revision) else {
         revision = nil
         needsSnapshot = true
         return
       }
       needsSnapshot = false
-      var merged = gap ? [] : lines
-      for var line in page.lines {
-        if let i = merged.lastIndex(where: { $0.id == line.id }) {
-          if line.offset != nil {
-            line.text = merged[i].text + line.text
-            line.offset = nil
-          }
-          merged[i] = line
-        } else {
-          merged.append(line)
-        }
-      }
+      let merged = result.lines
+      if !result.more || lines.isEmpty || merged.first?.id != lines.first?.id { more = result.more }
       lines = merged
       if let id = room?.id, let index = threads.firstIndex(where:{$0.id == id}),
          let latest = merged.last(where:{$0.role == "assistant" || $0.role == "user"}) {
@@ -551,7 +643,7 @@ private struct StationActionStyle: ButtonStyle {
         if !preview.isEmpty && threads[index].preview != preview { threads[index].preview = preview }
       }
     }
-    revision = page.revision
+    if fromRead { revision = page.revision } else { eventCursor = nil }
   }
   private func delivered() {
     if let id = flight?.id {
@@ -617,6 +709,11 @@ private struct StationActionStyle: ButtonStyle {
     if op == .send {
       if !files.isEmpty {
         guard !picking else { return }
+        guard item.desktopTextOnly != true, item.liveID == nil, item.agentName != "DeepSeek Harness",
+              item.agentName != gravityDesktopProvider, !windowsHost || item.owned else {
+          error = "当前会话不支持附件，请先移除附件。"
+          return
+        }
         cancelledUpload = false
         if effectiveModel?.images == false && files.contains(where:{ $0.thumbnail != nil }) {
           error = "当前模型不支持图片，请切换模型。"
@@ -652,7 +749,7 @@ private struct StationActionStyle: ButtonStyle {
       guard current == epoch else { return }
       if op == .send { flight = nil }
       if let failure = error as? RemoteRejection {
-        if failure.reason.contains("未核实发送结果") || failure.reason.contains("无法确认本轮是否收到补充") { uncertain = true } else { unlock() }
+        if failure.reason.contains("尚未收到 DeepSeek Harness 后台回执") || failure.reason.contains("未核实发送结果") || failure.reason.contains("无法确认本轮是否收到补充") { uncertain = true } else { unlock() }
       }
       let message = error.localizedDescription
       if op == .send && (message.localizedCaseInsensitiveContains("active writer") || message.contains("电脑端 Codex 正在使用")) {
@@ -688,13 +785,7 @@ private struct StationActionStyle: ButtonStyle {
       if change && !options.isEmpty {
         let token = try await WatchNotifications.token()
         guard current == epoch else { return }
-        let fields: [String: Any] = [
-          "token": token, "environment": WatchNotifications.environment, "source": item.agentName,
-          "window": target.id, "completed": options.contains("completed"), "muteApproval": !options.contains("approval"), "muteInput": !options.contains("input"),
-          "muteFailure": !options.contains("failure"),
-        ]
-        _ = try await account.post(
-          path + "arm", data: JSONSerialization.data(withJSONObject: fields))
+        try await CanvasReminder.arm(account: account, path: path, target: target, token: token, options: options)
         enabled = true
       } else if change {
         _ = try await account.post(path + "cancel", data: Data("{}".utf8))
@@ -881,16 +972,18 @@ struct AgentConversation: View {
   @State private var pickWindow = false
   @State private var revealed: Bool
   init(
-    model: PhoneModel, duoOpen: Bool = false, focus: String?, entering: Bool = false, fallback: (() -> Void)? = nil,
+    model: PhoneModel, duoOpen: Bool = false, focus: String?, entering: Bool = false, searchFromWidget: Binding<Bool> = .constant(false), fallback: (() -> Void)? = nil,
     close: @escaping () -> Void
   ) {
     self.duoOpen = duoOpen
+    _searchFromWidget = searchFromWidget
     _revealed = State(initialValue: !entering)
     _box = StateObject(wrappedValue: AgentInbox(model))
     self.fallback = fallback
     self.focus = focus
     self.close = close
   }
+  @Binding private var searchFromWidget: Bool
   @State private var followedLink = false
 
   @State private var jump: String?
@@ -932,7 +1025,7 @@ struct AgentConversation: View {
             .contentShape(Rectangle())
         }.accessibilityLabel("返回对话列表，" + room.title).disabled(box.sending)
         if room.access == nil && room.liveID == nil && room.agentName != gravityDesktopProvider && !(box.windowsHost && room.desktopTextOnly == true) {
-          if room.desktopTextOnly != true { ChatModelButton(box:box) }
+          if room.desktopTextOnly != true && room.agentName != "DeepSeek Harness" { ChatModelButton(box:box) }
           Button {
             options = box.watchOptions
             confirmWatch = true
@@ -981,7 +1074,7 @@ struct AgentConversation: View {
   }
   private func sidebar(_ width:CGFloat) -> some View {
     let term = sidebarSearch.trimmingCharacters(in:.whitespacesAndNewlines)
-    let rows = box.threads.filter { term.isEmpty || ($0.title + $0.preview + $0.label + $0.canvasGroup).localizedCaseInsensitiveContains(term) }
+    let rows = box.threads.filter { term.isEmpty || ($0.title + $0.preview + $0.label + $0.canvasGroup + ($0.project ?? "")).localizedCaseInsensitiveContains(term) }
     return VStack(alignment:.leading,spacing:12) {
       HStack {
         Text("会话").font(.title2.bold())
@@ -999,9 +1092,7 @@ struct AgentConversation: View {
       ScrollView {
         LazyVStack(alignment:.leading,spacing:5) {
           if rows.isEmpty { Text("没有匹配的会话").font(.callout).foregroundStyle(.secondary).padding(10) }
-          ForEach(groups(rows),id:\.key) { section in
-            Text(section.name).font(.caption.bold()).foregroundStyle(.secondary).lineLimit(1).padding(.leading,10).padding(.top,10)
-            ForEach(section.items) { item in
+          ForEach(CanvasChronology.ordered(rows)) { item in
               let selected = item.id == box.room?.id
               Button {
                 guard canSwitch, !selected else {return}
@@ -1012,7 +1103,7 @@ struct AgentConversation: View {
                   AgentEmblem(name:item.agentName,size:22)
                   VStack(alignment:.leading,spacing:4) {
                     Text(item.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    Text(item.preview.isEmpty ? item.agentName : item.preview).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(item.listPreview).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                   }
                   Spacer(minLength:0)
                   if ["approval","input_required"].contains(item.phase) {
@@ -1022,7 +1113,6 @@ struct AgentConversation: View {
                   .background(selected ? chatAmber.opacity(0.26) : .clear,in:RoundedRectangle(cornerRadius:15))
                   .contentShape(Rectangle())
               }.disabled(!canSwitch).accessibilityAddTraits(selected ? .isSelected : [])
-            }
           }
         }
       }.scrollDismissesKeyboard(.immediately)
@@ -1033,7 +1123,8 @@ struct AgentConversation: View {
       .modifier(ChatGlass(radius:26)).padding(.leading,14).padding(.bottom,12).frame(width:width)
   }
   private func content(_ layout:CanvasLayout) -> some View {
-    stage(layout).safeAreaInset(edge:.top,spacing:0) {
+    // Keep scrollable cards outside the header hit region on iOS 26.
+    VStack(spacing: 0) {
       VStack(spacing: 4) {
         header(layout).modifier(ChatGlass(radius: 18)).padding(.horizontal, layout.size.width < 380 ? 10 : 20)
           .modifier(ModeReveal(shown: revealed, delay: 0))
@@ -1046,7 +1137,8 @@ struct AgentConversation: View {
           }
           .padding(12).modifier(ChatGlass(radius: 18)).padding(.horizontal, layout.size.width < 380 ? 10 : 20)
         }
-      }
+      }.zIndex(1)
+      stage(layout).frame(maxHeight: .infinity).clipped().contentShape(Rectangle())
     }
   }
   private func stage(_ layout: CanvasLayout) -> some View {
@@ -1091,7 +1183,7 @@ struct AgentConversation: View {
               }.padding().modifier(ChatGlass(radius:22))
             } else {
               AgentComposer(box: box) {
-                if item.liveID == nil && item.desktopTextOnly != true {
+                if item.liveID == nil && (item.desktopTextOnly != true || item.agentName == "Antigravity" || item.agentName == gravityDesktopProvider) {
                   Task { await box.commit(.send) }
                 } else {
                   confirmWindowSend = true
@@ -1118,6 +1210,16 @@ struct AgentConversation: View {
       .modifier(ModeTipLayer(target:.core,seen:tipSeen))
       .environment(\.colorScheme, .dark)
       .buttonStyle(.plain).tint(chatAmber)
+      .onChange(of: searchFromWidget, initial: true) { _, requested in
+        guard requested else { return }
+        searchFromWidget = false
+        guard !box.sending, !showSetup, !showNew, !showTimeline else { return }
+        followedLink = true
+        if box.room != nil { closeRoom(box.epoch) }
+        filter = ""
+        searching = true
+        searchFocus = true
+      }
       .sheet(isPresented: $showNew) { newChat }
       .sheet(
         isPresented: $showSetup,
@@ -1129,7 +1231,7 @@ struct AgentConversation: View {
         }
       ) { setup }
       .onChange(of: box.threads.map(\.canvasGroup)) { _, names in
-        if !names.contains(filter) { filter = "" }
+        if box.cursor == nil && !names.contains(filter) { filter = "" }
       }
       .task {
         if !revealed {
@@ -1151,7 +1253,8 @@ struct AgentConversation: View {
           await box.list(focus: followedLink ? nil : focus)
           if !box.threads.isEmpty { followedLink = true }
           while !Task.isCancelled && box.room == nil {
-            do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            let active = box.threads.contains { $0.phase == "running" }
+            do { try await Task.sleep(for: .seconds(active ? 15 : 60)) } catch { return }
             if !searching && !showSetup && !showNew && (box.windowsHost || !box.project.isEmpty) { await box.list() }
           }
         } else {
@@ -1163,7 +1266,7 @@ struct AgentConversation: View {
               box.readingSuffix && box.error.isEmpty && !box.sending && !box.loading ? 20 :
               streaming && box.error.isEmpty ? 100 :
               box.error.isEmpty
-              ? (box.room?.phase == "running" || box.pending != nil || box.waitingForDesktop ? 450 : (box.room?.agentName == "Codex" ? 1500 : 3500)) : 6000
+              ? (box.room?.phase == "running" || (box.pending != nil && !box.uncertain) || box.waitingForDesktop ? 450 : (box.room?.agentName == "Codex" ? 1500 : 3500)) : 6000
             do { try await Task.sleep(for: .milliseconds(ms)) } catch { return }
           }
         }
@@ -1171,7 +1274,7 @@ struct AgentConversation: View {
       .task(id: box.epoch) {
         guard box.room != nil else { return }
         do { try await Task.sleep(for:.milliseconds(275)) } catch { return }
-        if box.room?.desktopTextOnly != true && (!box.windowsHost || box.room?.owned == true) && box.room?.liveID == nil && box.room?.agentName != gravityDesktopProvider { await box.loadOptions() }
+        if box.room?.agentName != "DeepSeek Harness" && box.room?.desktopTextOnly != true && (!box.windowsHost || box.room?.owned == true) && box.room?.liveID == nil && box.room?.agentName != gravityDesktopProvider { await box.loadOptions() }
       }
       .task(id: box.epoch) {
         if box.room != nil && box.room?.liveID == nil && box.room?.agentName != gravityDesktopProvider && box.room?.access == nil && !(box.windowsHost && box.room?.desktopTextOnly == true) { await box.watch(change: false) }
@@ -1227,21 +1330,25 @@ struct AgentConversation: View {
   @State private var searching = false
   @FocusState private var searchFocus: Bool
   @Environment(\.accessibilityReduceMotion) private var reduce
-  private var activeRooms: [ChatThread] {
-    let urgent = visible.filter { ["approval", "input_required"].contains($0.phase) }
-    let active = urgent + visible.filter { $0.phase == "running" }
-    return active.isEmpty ? Array(visible.prefix(1)) : active
-  }
   private var list: some View {
-    let featured = activeRooms
-    let reduce = self.reduce
-    let rest = visible.filter { item in
-      searching
-        ? query.isEmpty
-          || (item.title + item.preview + item.label + item.canvasGroup).localizedCaseInsensitiveContains(query)
-        : !featured.contains(where: { $0.id == item.id })
+    let now = Int(Date().timeIntervalSince1970)
+    let ordered = CanvasChronology.ordered(visible,now:now)
+    let featured = CanvasChronology.featured(ordered)
+    let featuredIDs = Set(featured.map(\.id))
+    let rest = ordered.filter { item in
+      searching ? query.isEmpty || (item.title + item.preview + item.label + item.canvasGroup + (item.project ?? "")).localizedCaseInsensitiveContains(query)
+        : !featuredIDs.contains(item.id)
     }
-    return ZStack {
+    return VStack(spacing: 0) {
+        if searching {
+          TextField("搜索已载入的对话", text: $query).focused($searchFocus)
+            .padding(.horizontal, 18).frame(height: 48).modifier(ChatGlass(radius: 24))
+            .padding(.horizontal, 20).padding(.top, 10).task {
+              await Task.yield()
+              searchFocus = true
+            }
+        }
+      ZStack {
       ScrollView {
       LazyVStack(alignment: .leading, spacing: 0) {
         Color.clear.frame(height: 14)
@@ -1278,12 +1385,8 @@ struct AgentConversation: View {
         if searching && rest.isEmpty && !box.loading {
           Text("没有匹配的对话").foregroundStyle(.secondary).padding(22)
         }
-        ForEach(groups(rest), id: \.key) { section in
-          Text(section.name).font(.caption.bold()).padding(.horizontal, 12).padding(.vertical, 6)
-            .background(.black.opacity(0.62), in: Capsule()).padding(.leading, 22).padding(
-              .top, 14
-            ).padding(.bottom, 4)
-          ForEach(section.items) { item in
+        ForEach(rest) { item in
+            let timestamp = CanvasChronology.timestamp(item,now:now)
             Button {
               box.open(item)
             } label: {
@@ -1299,15 +1402,14 @@ struct AgentConversation: View {
                       Text("失败").font(.caption).foregroundStyle(chatAmber)
                     } else if let access = item.access {
                       Text(access).font(.caption2).lineLimit(1)
-                    } else {
+                    } else if timestamp > 0 {
                       Text(
-                        Date(timeIntervalSince1970: TimeInterval(item.updated)), style: .relative
+                        Date(timeIntervalSince1970: TimeInterval(timestamp)), style: .relative
                       ).font(.caption2).foregroundStyle(.secondary)
                     }
                   }
                   Text(
-                    item.preview.isEmpty
-                      ? item.agentName : item.preview
+                    item.listPreview
                   )
                   .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -1316,7 +1418,6 @@ struct AgentConversation: View {
             }.padding(.horizontal, 18).modifier(ChatGlass(radius: 24)).padding(.horizontal, 20)
               .padding(.vertical, 4)
               .modifier(ModeReveal(shown: revealed, delay: 0.65))
-          }
         }
         if box.cursor != nil && !box.loading {
           Button("更多对话") { Task { await box.list(next: true) } }.padding().disabled(box.loading)
@@ -1347,22 +1448,12 @@ struct AgentConversation: View {
         removal:.offset(y:-12).combined(with:.opacity)))
     }.animation(reduce ? .linear(duration:0.15) : .smooth(duration:0.36),value:filter)
       .onChange(of: filter) { _, _ in deckID = nil }
-      .safeAreaInset(edge: .top, spacing: 0) {
-        if searching {
-          TextField("搜索已载入的对话", text: $query).focused($searchFocus)
-            .padding(.horizontal, 18).frame(height: 48).modifier(ChatGlass(radius: 24))
-            .padding(.horizontal, 20).padding(.top, 10).task {
-              await Task.yield()
-              searchFocus = true
-            }
-        }
-      }
       .overlay {
         if !box.threads.isEmpty && !searching && revealed {
           AgentFan(threads: box.threads, selection: $filter)
         }
       }
-      .safeAreaInset(edge: .bottom, spacing: 0) {
+      .frame(maxHeight: .infinity).clipped().contentShape(Rectangle())
         Button {
           if box.project.isEmpty {
             retry += 1
@@ -1395,27 +1486,6 @@ struct AgentConversation: View {
             color: .black.opacity(0.28), radius: 8, y: 3)
       }
   }
-  private struct SectionRows {
-    let key: String
-    let name: String
-    var items: [ChatThread]
-  }
-  private func groups(_ rows: [ChatThread]) -> [SectionRows] {
-    var order = [String]()
-    var table = [String: SectionRows]()
-    for row in rows {
-      let key = row.liveID == nil ? (row.workspace ?? row.canvasGroup) : "live/"
-      if table[key] == nil {
-        order.append(key)
-        table[key] = SectionRows(
-          key: key,
-          name: row.liveID != nil ? "当前窗口" : box.workspaces.first { $0.id == key }?.name ?? row.project ?? row.canvasGroup,
-          items: [])
-      }
-      table[key]?.items.append(row)
-    }
-    return order.compactMap { table[$0] }
-  }
   private var setup: some View {
     NavigationStack {
       List {
@@ -1427,7 +1497,7 @@ struct AgentConversation: View {
           Section("其他工具") { ForEach(box.detected, id: \.self) { Text($0) } }
         }
         Section("手动接入") {
-          Text(box.windowsHost ? "在 Windows 端「连接与隐私」允许 Canvas。查看 Antigravity 等应用时，开启「共享其他 AI 窗口与摘要」，打开目标窗口后刷新列表。续聊本机 Claude Code 会话请单独开启「允许 Claude Code 续聊」。" : "在 Mac 的 Sharkode Host 设置中打开「连接与隐私 → AI 对话」。开启自动发现，或在「手动接入」添加项目、ACP 程序或 JSONL 记录。")
+          Text(box.windowsHost ? "在 Windows 端「连接与隐私」允许 Canvas。查看 Antigravity 等应用时，开启「共享其他 AI 窗口与摘要」，打开目标窗口后刷新。查看命令行工具的历史会话，请开启「启动本机 ACP 工具并共享会话」。发送消息需另行授权。续聊本机 Claude Code 会话请单独开启「允许 Claude Code 续聊」。" : "在 Mac 的 Sharkode Host 设置中打开「连接与隐私 → AI 对话」。开启自动发现，或在「手动接入」添加项目、ACP 程序或 JSONL 记录。")
           Text("项目文件夹可用于新建对话。只能读取摘要的工具无法直接续聊。")
           if fallback != nil {
             Button {
@@ -1461,7 +1531,7 @@ struct AgentConversation: View {
           }.pickerStyle(.inline).labelsHidden()
         }
         if selectedProvider == gravityDesktopProvider {
-          Section { Text("发送第一条文字后在电脑上创建独立会话，不关联项目。后续请在 Antigravity 查看。") }
+          Section { Text("首条消息会创建独立会话，不关联项目。电脑开启正文共享后可读取本地回复。启用 Antigravity 的 Sharkode Canvas 后台组件后可在此续聊。") }
         } else {
           Section("工作目录") {
             ForEach(box.workspaces) { p in
@@ -1492,11 +1562,10 @@ struct AgentConversation: View {
   }
   private func hero(_ item: ChatThread) -> some View {
     let status =
-      item.access
-      ?? [
+      [
         "approval": "需要审批", "input_required": "等待补充", "running": "正在执行", "failed": "任务失败",
         "turn_finished": "已完成",
-      ][item.phase]
+      ][item.phase] ?? item.access
     return VStack(alignment: .leading, spacing: 12) {
       HStack(spacing: 8) {
         AgentEmblem(name: item.canvasGroup, size: 23)
@@ -2229,8 +2298,13 @@ private struct ChatModelButton: View {
   }
   var body: some View {
     Group {
-      if !box.models.isEmpty || !box.optionError.isEmpty || (!box.ready && ["Claude Code","Codex"].contains(box.room?.agentName ?? "")) {
-        Button { show = true } label: {
+      if !box.models.isEmpty || !box.optionError.isEmpty || (!box.ready && ["Claude Code","Codex","DeepSeek Harness"].contains(box.room?.agentName ?? "")) {
+        Button {
+          show = true
+          if !box.ready && box.room?.agentName == "DeepSeek Harness" {
+            Task { await box.loadOptions() }
+          }
+        } label: {
           Image(systemName:"slider.horizontal.3").foregroundStyle(box.selected == nil ? Color.white : chatAmber)
             .frame(width:40,height:44)
         }.accessibilityLabel("选择模型").disabled(box.sending || box.pending != nil)
@@ -2630,7 +2704,7 @@ private struct AgentComposer: View {
       }
       ChatAttachmentTray(box: box)
       HStack(alignment:.center,spacing: 1) {
-        if box.room?.desktopTextOnly != true && (!box.windowsHost || box.room?.owned == true) && box.room?.liveID == nil && box.room?.agentName != gravityDesktopProvider { ChatAdd(box:box).disabled(held || box.pending != nil || voice.preparing || box.sending) }
+        if box.room?.agentName != "DeepSeek Harness" && box.room?.desktopTextOnly != true && (!box.windowsHost || box.room?.owned == true) && box.room?.liveID == nil && box.room?.agentName != gravityDesktopProvider { ChatAdd(box:box).disabled(held || box.pending != nil || voice.preparing || box.sending) }
         Button {
           keyboard.toggle()
           editing = keyboard
@@ -3231,7 +3305,7 @@ private struct ForwardPanel:View {
             }
           }
           Section("已有空闲对话") {
-            ForEach(box.threads.filter { $0.id != source && $0.forwardAvailable }) { t in
+            ForEach(CanvasChronology.ordered(box.threads.filter { $0.id != source && $0.forwardAvailable })) { t in
               Button { choose(t.label + " · " + t.title,t,nil,nil) } label: {
                 VStack(alignment:.leading) { Text(t.title); Text(t.label).font(.caption).foregroundStyle(.secondary) }
               }

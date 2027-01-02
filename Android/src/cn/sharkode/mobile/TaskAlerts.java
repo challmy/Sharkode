@@ -27,6 +27,7 @@ public final class TaskAlerts extends Service {
     };
     public void onCreate(){
         super.onCreate();
+        if(!PrivacyEntry.agreed(this))return;
         getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(networks);
         lease=getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"Sharkode:TaskWatch");
         lease.setReferenceCounted(false);
@@ -155,6 +156,7 @@ public final class TaskAlerts extends Service {
     }
     public IBinder onBind(Intent i){return null;}
     @Override public int onStartCommand(Intent intent,int flags,int startId){
+        if(lease==null||!PrivacyEntry.agreed(this)){stopSelf();return START_NOT_STICKY;}
         NotificationManager nm=getSystemService(NotificationManager.class);
         channels(nm);
         startForeground(1,monitor());
@@ -193,7 +195,13 @@ public final class TaskAlerts extends Service {
                 synchronized(retry){epoch=networkEpoch;}
                 try{
                     long cursor=prefs(this).getLong(key,0);
-                    JSONObject r=host.post("android/watch/"+device+"/poll",Main.obj("install",installation,"after",cursor,"progress",progress.version()));
+                    JSONObject request=Main.obj("install",installation,"after",cursor,"progress",progress.version());
+                    String reg=VivoRoute.current(this);
+                    if(reg!=null){
+                        request.put("vivo",reg);
+                        if(!prefs(this).getBoolean("vivo.used",false))prefs(this).edit().putBoolean("vivo.used",true).apply();
+                    }
+                    JSONObject r=host.post("android/watch/"+device+"/poll",request);
                     if(stopped||!available(this)||!prefs(this).getStringSet(ACTIVE,Collections.emptySet()).contains(device)||!prefs(this).contains("session")||!installation.equals(prefs(this).getString("watch.install","")))break;
                     // The optional snapshot must not block approval or completion alerts.
                     try{progress.update(r);}catch(JSONException|RuntimeException ignored){}
@@ -210,7 +218,12 @@ public final class TaskAlerts extends Service {
                         cursor=seq;
                     }
                     prefs(this).edit().putLong("watch.sync."+device,System.currentTimeMillis()).apply();
-                    if(!r.getBoolean("active")){track(this,device,false);break;}
+                    if(!r.getBoolean("active")){
+                        if(reg!=null&&!ordered.isEmpty())try{
+                            host.post("android/watch/"+device+"/push-ack",Main.obj("install",installation,"after",cursor));
+                        }catch(Exception ignored){}
+                        track(this,device,false);break;
+                    }
                     backoff=1000;
                 }catch(HostClient.AccessDenied denied){
                     // A revoked device cannot recover by polling. Keep subscriptions on login expiry.
@@ -238,7 +251,7 @@ public final class TaskAlerts extends Service {
                 .setCategory(Notification.CATEGORY_EVENT).setAutoCancel(true).build());
     }
     public void onDestroy(){stopped=true;workers.shutdownNow();
-        getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networks);
-        if(lease.isHeld())lease.release();
+        if(lease!=null)getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networks);
+        if(lease!=null&&lease.isHeld())lease.release();
         super.onDestroy();}
 }

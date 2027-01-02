@@ -32,6 +32,9 @@ final class SkyPad extends View {
             new int[]{0xff5b6470,0xff9ba5b3,0xffb8dfff,Color.WHITE,0xffc9a8e1,0xff616372,0xff5b6470},
             new float[]{0,65/360f,110/360f,138/360f,167/360f,210/360f,1}));
     }
+    private final VoiceGravity gravity=new VoiceGravity();
+    private final int effect=appPref();
+    private int appPref(){return ((Main)getContext()).getPreferences(0).getInt("voiceEffect",0);}
     @Override protected void onDraw(Canvas c){
         float mid=getHeight()/2f;
         boolean animate=isShown() && getWindowVisibility()==VISIBLE && android.animation.ValueAnimator.areAnimatorsEnabled();
@@ -44,6 +47,7 @@ final class SkyPad extends View {
         rim.setShadowLayer(app.dp(4),0,0,sky.active?0x595856d6:0x245856d6);
         c.drawRoundRect(box,mid,mid,fill);rim.setStrokeWidth(2*inset);c.drawRoundRect(box,mid,mid,rim);
         String label=orb?"":getContentDescription().toString();
+        if(gravity.draw(this,c,label,orb,sky.power,sky.active,effect))return;
         float room=Math.max(1,getWidth()-app.dp(58));
         ink.setTextSize(app.dp(17));
         float width=ink.measureText(label);

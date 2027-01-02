@@ -9,7 +9,9 @@ import (
 )
 
 const gapRepairBudget = 60 * time.Millisecond
-const videoRepairPackets = 256
+
+// 32 bursts at 4ms spacing cover the 120ms ceiling, below the 1024-packet sender history.
+const videoRepairPackets = 32 * videoBurst
 
 // A quiet desktop may send no more packets after losing the end of a frame.
 // A sequence gap deserves early feedback, but a missing marker alone might
@@ -20,6 +22,7 @@ type pictureWatch struct {
 	mu            sync.Mutex
 	timer         *time.Timer
 	refreshTimer  *time.Timer
+	quietRetry    bool
 	due           time.Time
 	gap           bool
 	nackSupported bool
@@ -59,12 +62,32 @@ func (w *pictureWatch) repair(at time.Time, missing []uint16) {
 func (w *pictureWatch) observe(order *videoPacketOrder, partial bool, missing []uint16) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.quietRetry {
+		w.stopLocked()
+	}
 	gap := len(order.pending) > 0
 	if w.gap && len(w.missing) > 0 {
 		remaining := w.missing[:0]
 		for _, seq := range w.missing {
 			if uint16(seq-order.next) < videoBurst && order.pending[seq] == nil {
 				remaining = append(remaining, seq)
+			}
+		}
+		// Include disjoint holes observed during the same 2ms reorder window.
+		// Never speculate beyond an observed packet or send a second NACK.
+		if gap && !w.fallback.IsZero() {
+			for offset := uint16(videoBurst); offset > 0; offset-- {
+				if order.pending[order.next+offset] == nil {
+					continue
+				}
+				remaining = remaining[:0]
+				for i := uint16(0); i < offset; i++ {
+					seq := order.next + i
+					if order.pending[seq] == nil {
+						remaining = append(remaining, seq)
+					}
+				}
+				break
 			}
 		}
 		if len(remaining) == 0 {
@@ -87,7 +110,10 @@ func (w *pictureWatch) observe(order *videoPacketOrder, partial bool, missing []
 	if gap {
 		delay = gapRepairBudget
 		if len(missing) > 0 {
-			w.fallback = now.Add(delay)
+			w.fallback = order.repairUntil
+			if w.fallback.IsZero() {
+				w.fallback = now.Add(delay)
+			}
 			w.missing = missing
 			delay = 2 * time.Millisecond
 		}
@@ -174,6 +200,7 @@ func (w *pictureWatch) stopLocked() {
 		return
 	}
 	w.timer.Stop()
+	w.quietRetry = false
 	w.due = time.Time{}
 	w.gap = false
 	w.missing = nil
@@ -184,7 +211,7 @@ func (w *pictureWatch) check() {
 	refresh, missing := w.expired()
 	if len(missing) > 0 {
 		w.repair(time.Now(), missing)
-	} else if refresh {
+	} else if refresh && !w.link.CaptureFailed() {
 		w.link.RequestRefresh()
 	}
 }
@@ -205,7 +232,7 @@ func (w *pictureWatch) expired() (refresh bool, missing []uint16) {
 		return false, nil
 	}
 	if !w.fallback.IsZero() {
-		// Never extend the original 60/160 ms deadline for a clean frame.
+		// Never extend the original repair deadline for a clean frame.
 		missing = w.missing
 		if !w.gap {
 			missing = []uint16{w.tail}
@@ -224,6 +251,14 @@ func (w *pictureWatch) expired() (refresh bool, missing []uint16) {
 		w.timer.Reset(delay)
 		return false, nil
 	}
+	// A quiet desktop may never reveal a lost PLI. Retry once, only if
+	// there was no subsequent RTP and no independent decoder recovery.
+	retry := !w.quietRetry && w.refreshTimer == nil && !w.link.CaptureFailed()
 	w.stopLocked()
+	if retry {
+		w.quietRetry = true
+		w.due = time.Now().Add(time.Second)
+		w.timer.Reset(time.Second)
+	}
 	return true, nil
 }

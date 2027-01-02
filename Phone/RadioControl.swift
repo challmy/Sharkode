@@ -109,7 +109,7 @@ struct RadioControl: View {
     private var talkKey: some View {
         let phase:VoicePhase = cancelled ? .error : voice.finalizing ? .thinking : voice.recording ? .listening : voice.preparing ? .connecting : model.sending ? .disabled : .idle
         let label=locale.interfaceText(cancelled ? "松开取消" : holding ? "上滑取消" : voice.finalizing ? "正在转写…" : "按住说话")
-        return VoicePill(orb:orb,level:CGFloat(voice.levels.last ?? 0),phase:phase,text:label,embedded:showsActions || orb,standardVoice:true)
+        return VoicePill(orb:orb,level:CGFloat(voice.levels.last ?? 0),phase:phase,text:label,embedded:showsActions || orb,standardVoice:true,pressed:holding)
                     .environment(\.colorScheme,showsActions || orb ? .dark:scheme)
                     .frame(maxWidth:.infinity,minHeight:orb ? 48 : keyHeight)
                     .contentShape(Rectangle())
@@ -279,6 +279,10 @@ struct TranscriptBalloon: View {
     let maximumHeight: CGFloat
     let solid: Bool
     var dark = false
+    var emitting = false
+    var departure:Date? = nil
+    @AppStorage("voiceEffect") private var effect=0
+    @Environment(\.accessibilityReduceMotion) private var reduce
     @Environment(\.colorScheme) private var scheme
     private var blackBubble:Bool { !dark && scheme == .light }
     private var ink: Color { dark || blackBubble ? .white : Station.ink }
@@ -294,9 +298,11 @@ struct TranscriptBalloon: View {
         let measure = max(1,width-gutter-18)
         let rect = (text as NSString).boundingRect(with:CGSize(width:measure,height:10000),
             options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:[.font:font],context:nil)
-        let height = min(maximumHeight,max(font.lineHeight,ceil(rect.height)+4))
+        let height = min(maximumHeight,max(ceil(font.lineHeight),ceil(rect.height)))
         HStack(alignment:.top,spacing:0) {
-            transcript(width:measure,height:height)
+            if emitting && !reduce && effect != 2 {
+                SpeechFlight(text:text,measure:measure,height:height,fontSize:fontSize,ink:ink,amber:effect==1)
+            } else {transcript(width:measure,height:height)}
             if canClear {
                 Button(action:clear) {
                     Image(systemName:"xmark").font(.system(size:10,weight:.semibold)).foregroundStyle(ink)
@@ -305,7 +311,7 @@ struct TranscriptBalloon: View {
                         .frame(width:44,height:44).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityLabel(locale.interfaceText("清除草稿"))
             } else { Color.clear.frame(width:gutter,height:1) }
-        }.padding(.bottom,7)
+        }.frame(minHeight:44,alignment:.center).padding(.bottom,7)
          .background {
             if blackBubble { BalloonShape().fill(.black) }
             else if dark { BalloonShape().fill(Color(white:0.14)) }
@@ -314,6 +320,7 @@ struct TranscriptBalloon: View {
          }
          .overlay { BalloonShape().stroke(ink.opacity(0.22),lineWidth:0.7).allowsHitTesting(false) }
          .shadow(color:(blackBubble ? Color.black:ink).opacity(0.10),radius:7,y:3)
+         .modifier(BalloonDeparture(start:departure,effect:effect,text:text,fontSize:fontSize,measure:measure,height:height))
     }
     private func transcript(width measure:CGFloat,height:CGFloat) -> some View {
         ScrollViewReader { proxy in
@@ -326,7 +333,7 @@ struct TranscriptBalloon: View {
                 }.scrollIndicators(.hidden).scrollBounceBehavior(.basedOnSize).frame(width:measure,height:height)
                  .onAppear { proxy.scrollTo("tail",anchor:.bottom) }
                  .onChange(of:text) { _,_ in proxy.scrollTo("tail",anchor:.bottom) }
-            }.padding(.leading,18).padding(.vertical,13)
+            }.padding(.leading,18).padding(.vertical,12)
              .contentShape(Rectangle()).onTapGesture(perform:edit)
              .accessibilityElement(children:.ignore).accessibilityLabel(text).accessibilityAddTraits(.isButton)
              .accessibilityIdentifier("transcript-balloon").accessibilityHint(locale.interfaceText("轻点编辑草稿"))
@@ -515,9 +522,225 @@ struct SkyPad:View {
         }
         .frame(maxWidth:orb ? 48:.infinity)
         .padding(.horizontal,orb ? 0:20)
-        .onChange(of:phase){_,v in if v != .active {mic.stop()}}
-        .onChange(of:model.attachmentRevision){_,_ in mic.stop()}
-        .onChange(of:model.online && !model.switchingPreview && model.snapshot?.inputEnabled==true){_,valid in if !valid {mic.stop()}}
+        .onChange(of:phase){_,v in if v != .active && !mic.handsFree {mic.stop()}}
+        .onChange(of:model.attachmentRevision){_,_ in if !mic.handsFree {mic.stop()}}
+        .onChange(of:model.online && !model.switchingPreview && model.snapshot?.inputEnabled==true){_,valid in if !valid && !mic.handsFree {mic.stop()}}
         .onDisappear {if !mic.handsFree {mic.stop()}}
+    }
+}
+
+// Only a pure suffix extension can launch new particles.
+private struct TranscriptDelta {
+    let append:Bool
+    let changed:Range<Int>
+    init(_ old:String,_ new:String) {
+        let prefix=zip(old,new).prefix(while:{$0==$1}).count
+        append=prefix == old.count
+        let suffix=zip(old.dropFirst(prefix).reversed(),new.dropFirst(prefix).reversed()).prefix(while:{$0==$1}).count
+        changed=prefix..<(new.count-suffix)
+    }
+}
+
+private struct SpeechFlight:View {
+    let text:String
+    let measure,height,fontSize:CGFloat
+    let ink:Color
+    let amber:Bool
+    @Environment(\.verticalSizeClass) var vertical
+    struct Letter {
+        let birth:Double
+        let points:GravityInk
+        let center:CGPoint
+    }
+    @State private var flights=[Int:Letter]()
+    @State private var correction=0..<0
+    @State private var correctedAt:Double=0
+    @State private var previousLength=0
+    @State private var prior=""
+    private func transcript(_ now:Double)->Text {
+        let current=prior == text
+        let visible=current ? (flights.filter{now-$0.value.birth<0.32}.keys.min() ?? text.count) : (text.hasPrefix(prior) ? prior.count:text.count)
+        let cut=text.index(text.startIndex,offsetBy:min(text.count,visible))
+        let progress=min(1,max(0,(now-correctedAt)/0.24))
+        let tail=Text(String(text[cut...])).foregroundColor(.clear)
+        guard current,progress<1,!correction.isEmpty,correction.upperBound<=visible else {
+            return Text(String(text[..<cut])).foregroundColor(ink)+tail
+        }
+        let start=text.index(text.startIndex,offsetBy:correction.lowerBound)
+        let end=text.index(start,offsetBy:correction.count)
+        let base=Text(String(text[..<start])).foregroundColor(ink)
+        let revised=String(text[start..<end])
+        let glow:Color=amber ? Color(red:1,green:0.81,blue:0.48):Color(red:0.58,green:0.86,blue:1)
+        return base + Text(revised).foregroundColor(progress<0.32 ? glow.opacity(0.65+progress):ink.opacity(0.8+0.2*progress)) + Text(String(text[end..<cut])).foregroundColor(ink) + tail
+    }
+    @State private var finish:Double=0
+    @State private var resting=true
+    var body:some View {
+        TimelineView(.animation(paused:resting)) { tick in
+            let now=tick.date.timeIntervalSinceReferenceDate
+            transcript(now)
+                .font(.system(size:fontSize)).fixedSize(horizontal:false,vertical:true)
+                .frame(width:measure,height:height,alignment:.bottomLeading).clipped()
+                .overlay(alignment:.top) {
+                    Canvas { ctx,size in
+                        let compact=vertical == .compact
+                        let sx=size.width/2+(compact ? -38:-48)
+                        let sy=height+(compact ? 60:90)
+                        var white=Path(),color=Path()
+                        for (_,item) in flights {
+                            let p=CGFloat((now-item.birth)/0.32)
+                            if p<0 || p>=1 {continue}
+                            for (i,d) in item.points.dots.enumerated() {
+                                let seed=CGFloat((i*709)%991)/991
+                                let u=max(0,min(1,(p-seed*0.19)/0.81))
+                                let v=u*u*(3-2*u)
+                                let wave=sin(.pi*u)
+                                let x=80+sx+(item.center.x+d.x-sx)*v+wave*(10+seed*14)*sin(5*u)
+                                let y=sy+(item.center.y+d.y-sy)*v-wave*(5+seed*10)
+                                let q=0.38+seed*0.38
+                                let rect=CGRect(x:x-q,y:y-q,width:2*q,height:2*q)
+                                if i%2==0{white.addEllipse(in:rect)}else{color.addEllipse(in:rect)}
+                            }
+                        }
+                        ctx.fill(color,with:.color(amber ? .orange:.cyan))
+                        ctx.fill(white,with:.color(.white))
+                    }.frame(width:measure+160,height:height+130).allowsHitTesting(false)
+                }
+        }
+        .padding(.leading,18).padding(.vertical,12)
+        .onChange(of:text,initial:true){_,new in update(new)}
+        .task(id:finish){
+            guard finish>0 else{return}
+            try? await Task.sleep(for:.seconds(max(0,finish-Date.timeIntervalSinceReferenceDate)))
+            if !Task.isCancelled {flights.removeAll();resting=true}
+        }
+        .accessibilityElement(children:.ignore).accessibilityLabel(text)
+    }
+    private func update(_ value:String) {
+        let now=Date.timeIntervalSinceReferenceDate
+        let delta=TranscriptDelta(prior,value)
+        // A revised hypothesis already belongs in the bubble, even if it grew.
+        // Speech recognition may retract words and immediately restore them.
+        let restoring=now-correctedAt<0.65 && prior.count<previousLength
+        guard delta.append && !restoring else {
+            previousLength=max(restoring ? previousLength:0,prior.count)
+            prior=value
+            flights.removeAll()
+            correction=delta.changed
+            correctedAt=now
+            resting=correction.isEmpty
+            finish=now+0.25
+            return
+        }
+        let common=delta.changed.lowerBound
+        let chars=Array(value)
+        let first=max(0,chars.count-18)
+        let storage=NSTextStorage(string:value,attributes:[.font:UIFont.systemFont(ofSize:fontSize)])
+        let layout=NSLayoutManager()
+        let container=NSTextContainer(size:CGSize(width:measure,height:100000))
+        container.lineFragmentPadding=0
+        layout.addTextContainer(container);storage.addLayoutManager(layout);layout.ensureLayout(for:container)
+        let offset=height-ceil(layout.usedRect(for:container).height)
+        var next=[Int:Letter]()
+        var index=String(chars.prefix(first)).utf16.count
+        for n in first..<chars.count {
+            let glyph=String(chars[n])
+            defer {index+=glyph.utf16.count}
+            let existing=n<common ? flights[n]:nil
+            if n<common && existing==nil {continue}
+            let birth=existing?.birth ?? now+Double(n-max(first,common))*min(0.048,0.32/Double(max(1,chars.count-common)))
+            if now-birth>=0.32 {continue}
+            let range=layout.glyphRange(forCharacterRange:NSRange(location:index,length:glyph.utf16.count),actualCharacterRange:nil)
+            let rect=layout.boundingRect(forGlyphRange:range,in:container)
+            next[n]=Letter(birth:birth,points:existing?.points ?? GravityInk(glyph,size:fontSize),center:CGPoint(x:rect.midX,y:offset+rect.midY))
+        }
+        prior=value;flights=next;resting=next.isEmpty
+        finish=(next.values.map(\.birth).max() ?? now)+0.33
+    }
+}
+
+// The disappearing copy exists only after acknowledgement. Sample visible
+// strokes once, keeping the amount of work independent of the draft length.
+private struct BalloonDeparture:ViewModifier {
+    let start:Date?
+    let effect:Int
+    let text:String
+    let fontSize,measure,height:CGFloat
+    @State private var points=[CGPoint]()
+
+    @ViewBuilder func body(content:Content)->some View {
+        if let start {
+            let particles=points
+            TimelineView(.animation) { tick in
+                let p=min(1,max(0,tick.date.timeIntervalSince(start)/0.5))
+                content
+                    .mask {
+                        LinearGradient(colors:[.clear,.white],
+                            startPoint:UnitPoint(x:1.48*p-0.32,y:0.5),
+                            endPoint:UnitPoint(x:1.48*p,y:0.5))
+                    }
+                    .overlay {
+                        Canvas { ctx,size in
+                            let glyphs=effect == 0 ? ["0","1","+","X"].map {
+                                ctx.resolve(Text($0).font(.system(size:5,weight:.medium,design:.monospaced)).foregroundColor(.white))
+                            } : []
+                            var dust=Path(),stars=Path()
+                            for (i,d) in particles.enumerated() {
+                                let seed=Double((i*773)%997)/997
+                                let age=(p-0.59*d.x/size.width-seed*0.06)/0.35
+                                guard age>0,age<1 else {continue}
+                                let theta=Double(i)*2.39996
+                                let drift=age*(8+seed*29)
+                                let x=d.x+drift*(0.85+cos(theta))
+                                let y=d.y+drift*(sin(theta)-0.55)
+                                if !glyphs.isEmpty && i%9==0 {
+                                    var stamp=ctx
+                                    stamp.opacity=1-age
+                                    stamp.draw(glyphs[i%4],at:CGPoint(x:x,y:y))
+                                } else {
+                                    let r=(0.72+seed*0.95)*(1-age*age)
+                                    let rect=CGRect(x:x-r,y:y-r,width:r*2,height:r*2)
+                                    if i%4==0 { stars.addEllipse(in:rect) } else {dust.addEllipse(in:rect)}
+                                }
+                            }
+                            let tint:Color=effect == 1 ? .orange : effect == 0 ? .cyan:.mint
+                            ctx.fill(dust,with:.color(tint.opacity(0.85)))
+                            ctx.fill(stars,with:.color(effect == 1 ? .yellow:.white))
+                        }
+                    }
+            }
+            .onAppear { points=sample() }
+        } else { content }
+    }
+
+    private func sample()->[CGPoint] {
+        let font=UIFont.systemFont(ofSize:fontSize)
+        let string=text as NSString
+        let options:NSStringDrawingOptions=[.usesLineFragmentOrigin,.usesFontLeading]
+        let attributes:[NSAttributedString.Key:Any]=[.font:font,.foregroundColor:UIColor.white]
+        let lines=ceil(string.boundingRect(with:CGSize(width:measure,height:100000),options:options,attributes:attributes,context:nil).height)
+        let size=CGSize(width:ceil(measure+62),height:ceil(max(44,height+24)+7))
+        let w=Int(size.width),h=Int(size.height)
+        let format=UIGraphicsImageRendererFormat()
+        format.scale=1
+        let image=UIGraphicsImageRenderer(size:size,format:format).image { context in
+            let cg=context.cgContext
+            cg.setStrokeColor(UIColor.white.cgColor)
+            cg.addPath(BalloonShape().path(in:CGRect(origin:.zero,size:size)).cgPath)
+            cg.strokePath()
+            cg.clip(to:CGRect(x:18,y:12,width:measure,height:height))
+            string.draw(with:CGRect(x:18,y:12+height-lines,width:measure,height:lines),options:options,attributes:attributes,context:nil)
+        }
+        guard let cg=image.cgImage,let ctx=CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:w,space:CGColorSpaceCreateDeviceGray(),bitmapInfo:0),let data=ctx.data else{return []}
+        ctx.draw(cg,in:CGRect(origin:.zero,size:size))
+        let pixels=data.assumingMemoryBound(to:UInt8.self)
+        var samples=[CGPoint]()
+        for y in 0..<h {
+            for x in 0..<w where pixels[y*w+x]>65 && (x+3*y)%4==0 {
+                samples.append(CGPoint(x:x,y:y))
+            }
+        }
+        let step=max(1,(samples.count+1199)/1200)
+        return stride(from:0,to:samples.count,by:step).map {samples[$0]}
     }
 }

@@ -57,9 +57,21 @@ func TestCanvasClaude(t *testing.T) {
 		response := h.canvasRPC(context.Background(), raw, func(_, phase string) error { phases += phase; return nil })
 		return co(co(co(response["state"])["_0"])["agentPage"])
 	}
+	for _, key := range []string{canvasExtra} {
+		disabled := false
+		if _, err := panelSwitch(key, &disabled); err != nil {
+			t.Fatal(err)
+		}
+	}
 	list := canvasRequest{Op: "list", ChatOptions: "includeWindows"}
+	for _, key := range []string{canvasClaude} {
+		disabled := false
+		if _, err := panelSwitch(key, &disabled); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if len(rpc(list)["threads"].([]object)) != 0 {
-		t.Fatal("shared by default")
+		t.Fatal("shared despite opt-out")
 	}
 	enable := func(v bool) {
 		if _, e := panelSwitch(canvasClaude, &v); e != nil {

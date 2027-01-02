@@ -281,6 +281,44 @@ struct RemoteDesktopView: View {
         if prefersChat { model.enterChat() } else { model.chatFocus=nil }
     }
 
+    @State private var searchFromWidget = false
+    private func openShortcut(_ shortcut: StationShortcut) {
+        guard model.account != nil, !model.sending, !voice.recording, !voice.preparing,
+              !holding, !attachmentSheet, !confirmSky, !membershipPrompt, !settingsSheet,
+              !pairingSheet, !watchSheet, !historySheet else { return }
+        if shortcut == .scanner {
+            windowSheet = false
+            pairDestination = .scanner
+            return
+        }
+        if shortcut == .membership {
+            guard !windowSheet else { return }
+            startInMembership = true
+            settingsSheet = true
+            return
+        }
+        if shortcut == .devices || model.pairing == nil {
+            windowSheet = false
+            pairDestination = .devices
+            return
+        }
+        switch shortcut {
+        case .search:
+            windowSheet = false
+            searchFromWidget = true
+            if model.chatFocus == nil { model.enterChat() }
+        case .canvas:
+            if model.chatFocus == nil { model.enterChat() }
+        case .windows:
+            model.chatFocus = nil
+            if !windowSheet { openWindowPicker() }
+        case .history:
+            windowSheet = false
+            historySheet = true
+        case .devices, .membership, .scanner: break
+        }
+    }
+
     @Environment(\.locale) private var locale
     @StateObject private var model = PhoneModel()
     #if DEBUG && targetEnvironment(simulator)
@@ -335,7 +373,7 @@ struct RemoteDesktopView: View {
     private func selectVoice(_ selection:VoiceChoices.Selection) {
         confirmSky=false
         if selection.pilot && windowsSky && model.snapshot?.remotePilot != true {
-            announce("这台电脑未报告 Pilot 支持，请更新 Windows 端并重新连接。Pilot 无需 VB-CABLE。",kind:.notice)
+            announce("这台电脑未报告 Pilot 支持，请更新 Windows 端并重新连接。",kind:.notice)
             return
         }
         if UserDefaults.standard.bool(forKey:consentKey(selection.pilot)) {enterSky(selection)}
@@ -363,6 +401,7 @@ struct RemoteDesktopView: View {
             let cover=reduce || (fullscreen && selection.badge == nil) ? nil : windowWave.coverForStar(source)
             touchpad=false
             sky.windowsHost=windowsSky
+            sky.liveModel=model
             sky.usageAccount=model.account
             sky.prepare(device,pilot:selection.pilot)
             guard let cover else {return}
@@ -390,7 +429,8 @@ struct RemoteDesktopView: View {
         guard voicePreviewRevision != nil,!sky.enabled,model.recentVoiceChoice==nil else {return}
         Task { _=await model.voiceChoiceAvailable() }
     }
-    private func toggleSky(){
+    private func toggleSky(){ requestVoiceMode() }
+    private func requestVoiceMode(fromWatch requested: Bool? = nil){
         guard voiceAccess == nil, !checkingBenefit else {return}
         controlTick()
         choiceSource=fullscreen ? moreStarBounds:starBounds
@@ -415,6 +455,27 @@ struct RemoteDesktopView: View {
             return false
         }
         voiceAccess=access
+        if let requested {
+            starWaveTask?.cancel()
+            starWaveTask=Task { @MainActor in
+                guard await access.value,!access.isCancelled,!Task.isCancelled else { return }
+                defer { voiceAccess=nil }
+                guard revision==model.attachmentRevision,scene == .active,model.account?.token==account.token,
+                      !sky.enabled,!settingsSheet,!voice.recording,!voice.preparing,!holding,!phoneIME else {return}
+                if requested && windowsSky && model.snapshot?.remotePilot != true {
+                    announce("请更新 Windows 端以使用 Pilot。",kind:.notice)
+                    return
+                }
+                if !requested && !windowsSky {
+                    let available = await model.voiceChoiceAvailable()
+                    guard !Task.isCancelled,revision==model.attachmentRevision,scene == .active else {return}
+                    guard available else {announce("请先在电脑打开支持 SkyDive 的 ChatGPT 窗口。",kind:.notice);return}
+                }
+                // Always ask locally, even when this phone has previously granted consent.
+                consentMode = .init(pilot:requested)
+            }
+            return
+        }
         if windowsSky || model.recentVoiceChoice == true {confirmSky=true;return}
         starWaveTask?.cancel()
         starWaveTask=Task { @MainActor in
@@ -500,6 +561,7 @@ struct RemoteDesktopView: View {
     private var pairingSheet: Bool { pairDestination != nil }
     @State private var historySheet = false
     @State private var settingsSheet = false
+    @State private var startInMembership = false
     @AppStorage("PulseLink.WindowFraction") private var windowFraction = 0.0
     @State private var padHeight: CGFloat = 300
     @State private var manualFraction: Double?
@@ -544,6 +606,12 @@ struct RemoteDesktopView: View {
     @State private var holding = false
     @State private var cancellingVoice = false
     @State private var sendingPulse = false
+    private struct DraftFrame:Equatable {
+        let delivery:Int
+        let text:String
+        let visible:Bool
+    }
+    @State private var sentBubble:(text:String,start:Date)?
     @State private var editor = false
     @State private var feedback: String?
     private enum FeedbackKind { case history, delivery, notice, obstruction, pilot }
@@ -637,7 +705,47 @@ struct RemoteDesktopView: View {
     @State private var homeSettled = true
     @State private var homeInteractive = true
     private var pinned: Bool { model.target?.isDisplay == false }
+    @State private var accessRevision=0
+    @State private var checkingAccess=false
+    @State private var accessError=""
     var body: some View {
+        Group {
+            if model.account != nil, let notice=model.suspension {
+                ScrollView {
+                    VStack(spacing:20) {
+                        Image(systemName:"lock.circle.fill").font(.system(size:56))
+                        Text("账号已停用").font(.title.bold())
+                        Text(notice.reason ?? "此账号目前无法使用 Sharkode。如有疑问，请联系支持。")
+                        if let until=notice.until, until>0 {
+                            Text("预计恢复时间 " + Date(timeIntervalSince1970:Double(until)).formatted()).foregroundStyle(.secondary)
+                        }
+                        Button(checkingAccess ? "正在检查…" : "重新检查") {accessRevision += 1}
+                            .buttonStyle(.borderedProminent).disabled(checkingAccess)
+                        Link("联系支持",destination:URL(string:"https://gateway.example.invalid/support/")!)
+                        Button("退出登录"){model.signOut()}
+                        Text(accessError).font(.footnote).foregroundStyle(.secondary)
+                    }.multilineTextAlignment(.center).frame(maxWidth:420).padding(32).padding(.top,72).frame(maxWidth:.infinity)
+                }.preferredColorScheme(coreScheme)
+                .onAppear {cancelVoicePicker();sky.detach();speaker.stop();voice.stop();fullscreen=false;windowSheet=false;companion=nil}
+            } else { desktopContent }
+        }.task(id: "\(scene == .active)-\(model.account?.token ?? "")-\(accessRevision)") {
+            guard scene == .active, !layoutTest, let account=model.account else {return}
+            while !Task.isCancelled {
+                checkingAccess=true
+                accessError=""
+                do {
+                    try await model.refreshAccess(account)
+                    if model.suspension != nil { accessError="账号仍处于停用状态" }
+                } catch {
+                    guard !Task.isCancelled else {return}
+                    accessError=error.localizedDescription
+                }
+                checkingAccess=false
+                do {try await Task.sleep(nanoseconds:60_000_000_000)} catch {return}
+            }
+        }
+    }
+    private var desktopContent: some View {
         ZStack {
             Station.paper.ignoresSafeArea()
             if model.account == nil && !layoutTest {
@@ -660,16 +768,9 @@ struct RemoteDesktopView: View {
                     let portrait = fullyOpen && !landscape
                     let nativeBar = !pad && !fullscreen && (outerDisplay || landscape)
                     NavigationStack {
-                        WorkspaceLayer { AnyView(workspace(safeBottom:bounds.safeAreaInsets.bottom, seated:seated && !fullscreen, wide:wide || fullscreen, landscape:landscape || fullscreen)) }
-                            // Keep both landscape sensor insets even when the system bars are hidden.
-                            .ignoresSafeArea(.container,edges:fullscreen ? (directTouch ? .vertical : .all) : [])
-                            .overlay(alignment:.bottomTrailing) {
-                                if fullscreen && !phoneIME {
-                                    GeometryReader { area in
-                                        fullscreenControls.padding(.horizontal,directTouch ? DirectControlLayout.rail(area.size) : 0)
-                                    }
-                                }
-                            }
+                        WorkspaceLayer { AnyView(workspace(padExtension:fullscreen && directTouch ? bounds.safeAreaInsets.leading : 0,safeBottom:bounds.safeAreaInsets.bottom, seated:seated && !fullscreen, wide:wide || fullscreen, landscape:landscape || fullscreen)) }
+                            // Extend the pad through the leading inset, keeping its legend and video clear.
+                            .ignoresSafeArea(.container,edges:fullscreen ? (directTouch ? [.vertical,.leading] : .all) : [])
                             .safeAreaInset(edge:.top,spacing:0) {
                                 if pad && !fullscreen && !landscape && !phoneIME { tabletBar(width:bounds.size.width,collapsible:false).disabled(windowSheet) }
                             }
@@ -714,6 +815,12 @@ struct RemoteDesktopView: View {
                                 }
                             }
                         }
+                        .overlay {
+                            if fullscreen && !phoneIME {
+                                fullscreenControls(safe:bounds.safeAreaInsets)
+                                    .ignoresSafeArea(.container)
+                            }
+                        }
                 }.modifier(RemoteHingeObserver(closed:$outerDisplay, partial:$partiallyOpen, full:$fullyOpen))
                     .allowsHitTesting(homeInteractive).accessibilityHidden(!homeInteractive)
                     .task {
@@ -739,15 +846,18 @@ struct RemoteDesktopView: View {
             }
             Button("取消",role:.cancel){}
         } message:{selection in
-            Text(selection.pilot ? "普通模式按住说话，松手执行。实时模式会另行确认免提。电脑将向模型提供指令和电脑画面，可能产生费用。":"进入 SkyDive 后持续把麦克风声音传到电脑，使用该输入设备的应用也能听到。轻点底部光球结束，切到后台自动停止。")
+            Text(selection.pilot ? "普通模式按住说话，松手执行。实时模式会另行确认免提。电脑将向模型提供指令和电脑画面，可能产生费用。":"进入 SkyDive 后持续把麦克风声音传到电脑，使用该输入设备的应用也能听到。短暂断线恢复后自动继续，轻点底部光球或切到后台结束。")
         }
         .alert("开启 Pilot 免提？",isPresented:$sky.confirmHandsFree){
             Button("开启并记住"){sky.acceptHandsFree()}
             Button("取消",role:.cancel){sky.exitMode()}
         } message:{
-            Text("电脑已选择实时交互模式。以后进入此模式将持续把语音和电脑画面（可包含整块主屏幕、其他应用和通知）传给电脑上配置的实时服务，可能产生费用。周围说话也可能触发操作。轻点光球退出，锁屏、后台或断连会停止。")
+            Text("电脑已选择实时交互模式。以后进入此模式将持续把语音和电脑画面（可包含整块主屏幕、其他应用和通知）传给电脑上配置的实时服务，可能产生费用。周围说话也可能触发操作。短暂断线会暂停采音，连接恢复后自动继续。轻点光球、锁屏或切到后台即可退出。")
         }
         .alert(sky.pilot ? "配置 Sharkode Pilot":"配置 Skydive",isPresented:Binding(get:{sky.setup != nil},set:{if !$0 {sky.setup=nil}})){
+            if !sky.pilot {
+                Button("在电脑上开始配置"){sky.requestSkySetup(model.pairing?.device)}
+            }
             Button("重新检测"){sky.setup=nil;sky.prepare(model.pairing?.device,pilot:sky.pilot)}
             Button("稍后",role:.cancel){sky.setup=nil}
         } message:{ Text(sky.setup ?? "") }
@@ -765,7 +875,7 @@ struct RemoteDesktopView: View {
         .allowsHitTesting(model.chatFocus == nil).accessibilityHidden(model.chatFocus != nil)
         .overlay {
             if let focus=model.chatFocus {
-                AgentConversation(model:model,duoOpen:fullyOpen,focus:focus.isEmpty ? nil : focus, entering:passage != nil,fallback:{flipMode();openWindowPicker()},close:flipMode).environment(\.chatTipSeen,$modeHintSeen).id(watchDevice+focus)
+                AgentConversation(model:model,duoOpen:fullyOpen,focus:focus.isEmpty ? nil : focus, entering:passage != nil,searchFromWidget:$searchFromWidget,fallback:{flipMode();openWindowPicker()},close:flipMode).environment(\.chatTipSeen,$modeHintSeen).id(watchDevice+focus)
             }
         }
         .onPreferenceChange(ModeMarkFrames.self) { markFrames = $0 }
@@ -797,7 +907,7 @@ struct RemoteDesktopView: View {
                 do { try await Task.sleep(for: .seconds(20)) } catch { return }
             }
         }.onOpenURL { url in
-            if ["sharkode", "pulselink"].contains(url.scheme?.lowercased() ?? ""), url.host == "devices", url.port == nil { pairDestination = .devices; return }
+            if let shortcut = StationShortcut(url: url) { openShortcut(shortcut); return }
             if (try? Pairing(link: url.absoluteString)) != nil { pairDestination = .link(url.absoluteString) }
         }.preferredColorScheme(model.chatFocus == nil ? coreScheme : .dark)
         .onReceive(NotificationCenter.default.publisher(for:UIApplication.significantTimeChangeNotification)) { _ in
@@ -1080,6 +1190,8 @@ struct RemoteDesktopView: View {
     }
     @AppStorage("fullscreen.dock.x") private var dockX = 1.0
     @AppStorage("fullscreen.dock.y") private var dockY = 1.0
+    @AppStorage("fullscreen.dock.fullWidth") private var movedDock=false
+    @State private var dockEdge: DockEdge?
     @GestureState private var dockTranslation = CGSize.zero
 
     private var reviewVisible:Bool {
@@ -1158,11 +1270,38 @@ struct RemoteDesktopView: View {
         .position(x:box.midX,y:box.midY)
     }
 
-    private var fullscreenControls:some View {
-        GeometryReader { geo in
-            let layout = FloatingToolsLayout(bounds:geo.size, controls:fullscreenInput,
-                x:dockX, y:dockY, translation:dockTranslation)
-            let dock=layout.dock
+    static func virtualKeyboardTitle(_ locale:Locale) -> String {
+        let title=locale.interfaceText("虚拟键盘短标题")
+        return title == "虚拟键盘短标题" ? locale.interfaceText("虚拟键盘") : title
+    }
+
+    private func inputTool(virtual:Bool) -> some View {
+        VStack(spacing:3) {
+            Image(systemName:virtual ? "keyboard" : (tablet ? "ipad" : "iphone"))
+                .font(.system(size:17,weight:.medium)).frame(height:21)
+            Text(virtual ? Self.virtualKeyboardTitle(locale) : locale.interfaceText("输入法"))
+                .font(.system(size:10,weight:.medium)).lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .frame(width:44,height:48).contentShape(Rectangle())
+        .background(RoundedRectangle(cornerRadius:12).fill(Color.primary.opacity(virtual && fullscreenKeys ? 0.1:0)))
+    }
+
+    private func fullscreenControls(safe:EdgeInsets)->some View {
+        GeometryReader { screen in
+            let usable=CGSize(width:max(1,screen.size.width-safe.leading-safe.trailing),height:max(1,screen.size.height-safe.top-safe.bottom))
+            let rail=directTouch ? DirectControlLayout.rail(usable):0
+            let geo=CGRect(x:safe.leading+rail,y:safe.top,width:max(1,usable.width-2*rail),height:usable.height)
+            // Only the accessory panels reserve the side rails. Drag in window coordinates.
+            let travel=CGSize(width:screen.size.width,height:usable.height)
+            let start=FloatingToolsLayout.startX(dockX,fullWidth:movedDock,area:geo,width:travel.width,controls:fullscreenInput)
+            let rest=FloatingToolsLayout(bounds:travel,controls:fullscreenInput,x:start,y:dockY,translation:.zero)
+            let startY=rest.restingY(sideInset:max(safe.leading,safe.trailing),bounds:travel)
+            let layout=FloatingToolsLayout(bounds:travel,controls:fullscreenInput,x:start,y:startY,translation:dockTranslation)
+            let bar=layout.dock.offsetBy(dx:0,dy:geo.minY)
+            let dock=bar.offsetBy(dx:-geo.minX,dy:-geo.minY)
+            let tab=dockEdge?.center(bar,screen.size,
+                sideCutout:max(safe.leading,safe.trailing)>32,topCutout:safe.top>36)
+            ZStack(alignment:.topLeading) {
             ZStack(alignment:.topLeading) {
                 if fullscreenInput && fullscreenKeys {
                     DuoResizablePad(size:$floatingSize,avoiding:dock) {
@@ -1177,6 +1316,9 @@ struct RemoteDesktopView: View {
                         .position(x:box.midX,y:box.midY)
                         .transition(.opacity)
                 }
+            }
+            .frame(width:geo.width,height:geo.height,alignment:.topLeading)
+            .offset(x:geo.minX,y:geo.minY)
                 HStack(spacing:2) {
                     VStack(spacing:3) {
                         ForEach(0..<3,id: \.self) { _ in
@@ -1193,9 +1335,14 @@ struct RemoteDesktopView: View {
                         .gesture(DragGesture(minimumDistance:2,coordinateSpace:.global)
                             .updating($dockTranslation){value,drag,_ in drag=value.translation}
                             .onEnded{ value in
-                                let end=FloatingToolsLayout(bounds:geo.size,controls:fullscreenInput,
-                                    x:dockX,y:dockY,translation:value.translation)
-                                dockX=end.fraction.x; dockY=end.fraction.y
+                                let end=FloatingToolsLayout(bounds:travel,controls:fullscreenInput,
+                                    x:start,y:startY,translation:value.translation)
+                                movedDock=true
+                                dockX=end.fraction.x
+                                dockY=end.restingY(sideInset:max(safe.leading,safe.trailing),bounds:travel)
+                                if !holding && !voice.recording && !voice.preparing && !sky.active && !sky.connecting && !fullscreenKeys && !phoneIME && !reviewVisible {
+                                    dockEdge=DockEdge.resolve(end.dock,travel,value.translation)
+                                }
                             })
                     if fullscreenInput {
                         talkPad(true).frame(width:48,height:48)
@@ -1206,7 +1353,7 @@ struct RemoteDesktopView: View {
                                 fullscreenKeys=false
                                 openIME(video:geo.size.height,deck:geo.size.height)
                             } label: {
-                                Image(systemName:"keyboard").frame(width:44,height:48).contentShape(Rectangle())
+                                inputTool(virtual:false)
                             }.accessibilityLabel(locale.interfaceText(tablet ? "iPad 输入法":"手机输入法"))
                             .accessibilityIdentifier("fullscreen-ime")
                             Button {
@@ -1214,11 +1361,7 @@ struct RemoteDesktopView: View {
                                 phoneIME=false
                                 withAnimation(inputModeAnimation) { fullscreenKeys.toggle() }
                             } label: {
-                                Group {
-                                    if model.snapshot?.hostPlatform=="windows" { Text("Ctrl").font(.system(size:14,weight:.semibold)) }
-                                    else { Image(systemName:"command") }
-                                }.frame(width:44,height:48).contentShape(Rectangle())
-                                .background(Circle().fill(Color.primary.opacity(fullscreenKeys ? 0.09:0)).padding(3))
+                                inputTool(virtual:true)
                             }.accessibilityLabel(locale.interfaceText("虚拟键盘"))
                             .accessibilityIdentifier("fullscreen-keyboard")
                         }.disabled(holding || voice.recording || voice.preparing)
@@ -1237,6 +1380,7 @@ struct RemoteDesktopView: View {
                      .disabled(holding || voice.recording || voice.preparing || sky.active || sky.connecting)
                 }
                 .buttonStyle(.plain).padding(5)
+                .frame(width:bar.width,height:bar.height)
                 .background {
                     if solid { Capsule().fill(Station.paper) }
                     else if #available(iOS 26.0,*) { Color.clear.glassEffect(.regular,in:Capsule()) }
@@ -1244,17 +1388,45 @@ struct RemoteDesktopView: View {
                 }
                 .overlay { Capsule().strokeBorder(.white.opacity(0.32),lineWidth:0.7).allowsHitTesting(false) }
                 .shadow(color:.black.opacity(0.18),radius:8,y:3)
-                .position(x:dock.midX,y:dock.midY)
-                .accessibilityHidden(fullscreenMore)
+                .scaleEffect(x:tab == nil || reduce ? 1:0.13,y:tab == nil || reduce ? 1:0.42)
+                .position(reduce ? CGPoint(x:bar.midX,y:bar.midY) : tab ?? CGPoint(x:bar.midX,y:bar.midY))
+                .opacity(dockEdge == nil ? 1:0)
+                .allowsHitTesting(dockEdge == nil)
+                .accessibilityHidden(fullscreenMore || dockEdge != nil)
                 if fullscreenMore {
                     Color.clear.contentShape(Rectangle()).ignoresSafeArea()
                         .onTapGesture {showMore(false)}
                         .accessibilityHidden(true)
-                    morePanel(size:geo.size,dock:dock).transition(.opacity)
+                    morePanel(size:geo.size,dock:dock)
+                        .frame(width:geo.width,height:geo.height,alignment:.topLeading)
+                        .offset(x:geo.minX,y:geo.minY).transition(.opacity)
                 }
+            if let edge=dockEdge,let tab {
+                Button {
+                    if snapHaptics { UISelectionFeedbackGenerator().selectionChanged() }
+                    dockEdge=nil
+                } label: {
+                    Image(systemName:edge.icon).font(.system(size:13,weight:.bold))
+                        .frame(width:edge.side ? 22:52,height:edge.side ? 52:22)
+                        .background {
+                            Capsule().fill(.regularMaterial)
+                                .overlay(Capsule().strokeBorder(.white.opacity(0.36),lineWidth:0.7))
+                                .frame(width:edge.side ? 44:52,height:edge.side ? 52:44)
+                                .offset(x:edge.outward.width*11,y:edge.outward.height*11)
+                                .shadow(color:.black.opacity(0.22),radius:4)
+                        }
+                        .frame(width:48,height:48,alignment:edge.alignment)
+                        .contentShape(Rectangle())
+                }.buttonStyle(DockPressStyle(edge:edge,reduce:reduce))
+                    .accessibilityLabel(locale.interfaceText("展开工具栏"))
+                    .accessibilityIdentifier("fullscreen-expand")
+                    .position(tab)
+                    .transition(reduce ? .opacity:.offset(x:edge.outward.width*26,y:edge.outward.height*26).combined(with:.opacity))
             }
-            .frame(width:geo.size.width,height:geo.size.height,alignment:.topLeading)
-            .onDisappear {fullscreenMore=false}
+            }
+            .frame(width:screen.size.width,height:screen.size.height,alignment:.topLeading)
+            .animation(reduce ? .easeOut(duration:0.12):.spring(response:dockEdge == nil ? 0.39:0.33,dampingFraction:0.79),value:dockEdge)
+            .onDisappear {fullscreenMore=false;dockEdge=nil}
             .onChange(of:scene) { _,state in if state != .active {fullscreenMore=false} }
             .onChange(of:holding) { _,active in if active { fullscreenKeys=false;fullscreenMore=false } }
             .onChange(of:fullscreenInput) { _,enabled in if !enabled { fullscreenKeys=false } }
@@ -1361,17 +1533,17 @@ struct RemoteDesktopView: View {
     }
 
     @ViewBuilder private func draftBubble(width: CGFloat) -> some View {
-        let canClear = !holding && !voice.preparing && !voice.recording && !model.sending && !model.draft.isEmpty
+        let canClear = !holding && !voice.preparing && !voice.recording && !model.draft.isEmpty
         let bubble = TranscriptBalloon(text:model.draft,
                                        available:width, maximumHeight:vertical == .compact ? 70 : 155,
-                                       solid:solid, canClear:canClear, edit:{ showEditor(fromBubble:true) }) {
+                                       solid:solid, emitting:holding || voice.recording, canClear:canClear, edit:{ showEditor(fromBubble:true) }) {
             do { try model.archiveClearedDraft(); announce("草稿已清除，可在指令记录找回") }
             catch { model.error=error.localizedDescription }
         }
-        if #available(iOS 18.0,*) { bubble.matchedTransitionSource(id:"draft",in:draftAnimation) }
-        else { bubble }
+        if #available(iOS 18.0,*) { bubble.disabled(model.sending).matchedTransitionSource(id:"draft",in:draftAnimation) }
+        else { bubble.disabled(model.sending) }
     }
-    @ViewBuilder private func workspaceContents(safeBottom: CGFloat, seated: Bool, wide: Bool, landscape: Bool) -> some View {
+    @ViewBuilder private func workspaceContents(padExtension:CGFloat,safeBottom: CGFloat, seated: Bool, wide: Bool, landscape: Bool) -> some View {
         let displayed = model.snapshot
         let portraitDesk = wide && !landscape && model.snapshot?.supportsPointerPad == true && !portraitPadHidden
         let touchpad = wide ? portraitDesk : (self.touchpad && displayed?.supportsPointerPad == true)
@@ -1404,7 +1576,7 @@ struct RemoteDesktopView: View {
                         Button { pairDestination = .devices } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "laptopcomputer")
-                                Text(model.computers.first?.displayName ?? locale.interfaceText("绑定电脑")).lineLimit(1)
+                                Text(model.computers.first?.displayName ?? locale.interfaceText("我的电脑")).lineLimit(1)
                                 if model.computers.count > 1 { Text("\(model.computers.count)").font(.caption2.monospacedDigit()).padding(4).background(Station.ink.opacity(0.07), in: Circle()) }
                                 Image(systemName: "chevron.down").font(.caption2)
                             }.font(.subheadline.weight(.medium)).padding(.horizontal, 10).frame(height:34)
@@ -1445,7 +1617,8 @@ struct RemoteDesktopView: View {
                     let height = fullscreen ? geo.size.height : previewHeight
                     let padOverlay = landscape && !phoneIME && displayed?.supportsPointerPad == true
                     let direct = directTouch && padOverlay
-                    let rail:CGFloat = direct ? DirectControlLayout.rail(CGSize(width:geo.size.width,height:height)) : 0
+                    let rail:CGFloat = direct ? DirectControlLayout.rail(CGSize(width:geo.size.width-padExtension,height:height)) : 0
+                    let extra:CGFloat = rail>0 ? padExtension : 0
                     let inspect = fullscreen && useLoupe && inspectNext
                     VStack(spacing: 0) {
                         HStack(spacing:0) {
@@ -1463,7 +1636,7 @@ struct RemoteDesktopView: View {
                             guard canControl else { return false }
                             return await model.scroll(x: x, y: y, delta: delta, displayed: displayed)
                         }.id(model.target?.id)
-                            .padding(.horizontal,rail)
+                            .padding(.horizontal,rail).padding(.leading,extra)
                             .background(rail>0 ? Color.black : Color.clear)
                             .frame(width:fullscreen ? geo.size.width : nil,height:max(1,height),alignment:.topLeading)
                             .onChange(of:fullscreen){_,_ in inspectNext=false}
@@ -1471,7 +1644,7 @@ struct RemoteDesktopView: View {
                             .onChange(of:scene){_,s in if s != .active {inspectNext=false}}
                             .overlay {
                                 if padOverlay && !inspect {
-                                    ManualGlassPad(model:model,acceptsHardwareInput:allowHardware,showKeys:false,previewPinch:duoPinch,direct:direct,rail:rail).id(model.target?.id).id(direct)
+                                    ManualGlassPad(model:model,acceptsHardwareInput:allowHardware,showKeys:false,previewPinch:duoPinch,direct:direct,rail:rail,padExtension:extra).id(model.target?.id).id(direct)
                                 } else if inspect {
                                     Text("按住画面查看细节").font(.caption.bold()).padding(9).background(.regularMaterial,in:Capsule()).frame(maxHeight:.infinity,alignment:.top).allowsHitTesting(false)
                                 }
@@ -1571,15 +1744,15 @@ struct RemoteDesktopView: View {
                     if model.pairing != nil && model.target == nil {
                         HomeFocusTitle()
                     } else {
-                        Text(locale.interfaceText("绑定你的电脑"))
+                        Text(locale.interfaceText("连接你的电脑"))
                             .font(.largeTitle.weight(.semibold)).tracking(-1.2)
                         if !model.networkNote.isEmpty || model.pairing == nil {
-                            Text(locale.interfaceText(model.networkNote.isEmpty ? "打开电脑上的 Sharkode，扫描绑定码。" : model.networkNote))
+                            Text(locale.interfaceText(model.networkNote.isEmpty ? "选择账号中的电脑，或扫码添加新电脑。" : model.networkNote))
                                 .font(.body).foregroundStyle(.secondary)
                         }
                     }
-                    Button(locale.interfaceText(model.pairing == nil ? "扫描绑定码" : "选择窗口")) {
-                        if model.pairing == nil { pairDestination = .scanner } else { openWindowPicker() }
+                    Button(locale.interfaceText(model.pairing == nil ? "选择电脑" : "选择窗口")) {
+                        if model.pairing == nil { pairDestination = .devices } else { openWindowPicker() }
                     }.buttonStyle(StationKey(primary: true))
                 }.padding(.horizontal, 28).padding(.bottom, vertical == .compact ? 10 : 34)
                     .frame(maxWidth:tablet ? 520:.infinity)
@@ -1589,9 +1762,11 @@ struct RemoteDesktopView: View {
 
             }
             if phoneIME {
-                PhoneInputBar(model:model) {
+                PhoneInputBar(model:model,offersVirtualKeyboard:fullscreen && fullscreenInput) { virtual in
                     viewport.move(to:0,seconds:reduce ? 0:0.32)
-                    withAnimation(reduce ? nil : .easeInOut(duration:0.27)){imeExpanded=false;phoneIME=false}
+                    withAnimation(reduce ? nil : .easeInOut(duration:0.27)){imeExpanded=false;phoneIME=false
+                        fullscreenKeys=virtual && fullscreen && fullscreenInput
+                    }
                     Task { @MainActor in
                         try? await Task.sleep(for:.milliseconds(450))
                         if !phoneIME {imeReturnHeight=nil;imeDeckHeight=nil}
@@ -1722,22 +1897,40 @@ struct RemoteDesktopView: View {
                     // The pill already shows listening. Only real text needs a balloon.
                     let visible = !touchpad && !cancellingVoice && !model.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
                     let bottom = max(0,toolbar.minY - (vertical == .compact ? 15 : 38))
-                    if visible && bottom >= 58 {
-                        draftBubble(width:toolbar.width)
-                            .frame(maxWidth:.infinity)
-                            .frame(height:bottom,alignment:.bottom)
-                            .transition(.identity)
+                    ZStack(alignment:.bottom) {
+                        if visible && bottom >= 58 {
+                            draftBubble(width:toolbar.width).transition(.identity)
+                        } else if let sentBubble, bottom >= 58, !touchpad, !holding, model.draft.isEmpty {
+                            TranscriptBalloon(text:sentBubble.text,available:toolbar.width,
+                                              maximumHeight:vertical == .compact ? 70:155,
+                                              solid:solid,departure:sentBubble.start,
+                                              canClear:true,edit:{},clear:{})
+                                .allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    }
+                    .frame(maxWidth:.infinity)
+                    .frame(height:bottom,alignment:.bottom)
+                    .onChange(of:DraftFrame(delivery:model.delivery,text:model.draft,visible:visible)) { old,new in
+                        if old.delivery != new.delivery && old.visible && new.text.isEmpty && sendMotion && !reduce {
+                            sentBubble=(old.text,Date())
+                        } else if !new.text.isEmpty { sentBubble=nil }
+                    }
+                    .onChange(of:model.target?.id) { _,_ in sentBubble=nil }
+                    .task(id:sentBubble?.start) {
+                        guard sentBubble != nil else { return }
+                        do { try await Task.sleep(for:.milliseconds(520)) } catch { return }
+                        sentBubble=nil
                     }
                 }
             }
         }
     }
-    @ViewBuilder private func workspace(safeBottom: CGFloat, seated: Bool, wide: Bool, landscape: Bool) -> some View {
-        let surface = benefitDialogs(watchDecorated(WorkspaceLayer { AnyView(workspaceContents(safeBottom:safeBottom, seated:seated, wide:wide, landscape:landscape)) }))
+    @ViewBuilder private func workspace(padExtension:CGFloat,safeBottom: CGFloat, seated: Bool, wide: Bool, landscape: Bool) -> some View {
+        let surface = benefitDialogs(watchDecorated(WorkspaceLayer { AnyView(workspaceContents(padExtension:padExtension,safeBottom:safeBottom, seated:seated, wide:wide, landscape:landscape)) }))
         .overlay {
             if let target = model.target {
                 ConnectionProgressCard(progress:model.progress, policy:model.account?.privateRoute ?? "off",
-                    loading:!model.online || model.switchingPreview || model.picture == nil,
+                    loading:scene == .active && !waitingForForeground && (!model.online || model.switchingPreview || model.picture == nil),
                     display:target.isDisplay,note:model.networkNote)
                     .id(ObjectIdentifier(model.progress)).allowsHitTesting(false)
             }
@@ -1802,7 +1995,7 @@ struct RemoteDesktopView: View {
                  .transition(.move(edge:.top).combined(with:.scale(scale:0.84)).combined(with:.opacity))
             }
         }
-        .onChange(of:scene) { _,state in if state != .active {speaker.stop();if state == .background {cancelVoicePicker();if sky.pilot || sky.handsFree {sky.exitMode()}}} }
+        .onChange(of:scene) { _,state in if state == .background {speaker.stop();cancelVoicePicker();if sky.enabled {sky.exitMode()}} }
         .onChange(of:fullscreen) { _,active in if !active {speaker.stop()} }
         .task(id:voicePreviewRevision) {
             guard let revision=voicePreviewRevision else {return}
@@ -1814,16 +2007,16 @@ struct RemoteDesktopView: View {
         .onChange(of:holding || voice.preparing || voice.recording || sky.active || sky.connecting) { _,busy in
             if busy && speaker.enabled {speaker.stop()}
         }
-        .onDisappear {speaker.stop();cancelVoicePicker();if sky.handsFree {sky.exitMode()}}
+        .onDisappear {speaker.stop();cancelVoicePicker();if sky.enabled {sky.exitMode()}}
         .onChange(of:sky.handsFree){_,on in if on {speaker.stop()}}
         .onChange(of:model.online && !model.switchingPreview && model.snapshot?.inputEnabled==true){_,valid in
-            if !valid && sky.handsFree {sky.exitMode()}
+            if !valid && sky.handsFree {sky.recoverLive()}
         }
         .onChange(of:model.target?.id) { _,_ in
             cancelVoicePicker();consentMode=nil;fullscreenMore=false
             if feedbackKind == .obstruction { feedback=nil }
             if sky.handsFree {sky.exitMode()}
-            if model.target != PhoneModel.desktop { obstructedWindow=nil;if sky.pilot {sky.exitMode()} }
+            if model.target != PhoneModel.desktop { obstructedWindow=nil;if sky.enabled {sky.exitMode()} }
         }
         .onChange(of:model.computers.first?.id) { _,_ in
             showingReminderTip=false
@@ -1880,7 +2073,7 @@ struct RemoteDesktopView: View {
             await DeliveryActivity.show(language:locale.identifier, computer:model.currentName, window:window) { model.activityNote = $0 }
         }
         .tint(.primary)
-        .onChange(of: windowSheet || pairingSheet || settingsSheet || historySheet) { _, opened in if opened { sky.stop();voice.stop() } }
+        .onChange(of: windowSheet || pairingSheet || settingsSheet || historySheet) { _, opened in if opened { if !sky.handsFree {sky.stop()};voice.stop() } }
         .alert(locale.interfaceText("进入全屏？"),isPresented:$confirmFullscreen) {
             Button(locale.interfaceText("取消"),role:.cancel) {}
             Button(locale.interfaceText("进入全屏")) {
@@ -1895,7 +2088,9 @@ struct RemoteDesktopView: View {
         }
         .sheet(isPresented:$attachmentSheet) { AttachmentPanel(files:attachments, model:model).stationHalfSheet() }
         .sheet(isPresented: $historySheet) { HistorySheet(model:model).stationHalfSheet() }
-        .sheet(isPresented: $settingsSheet) { PhoneSettings(model:model).stationTallSheet().preferredColorScheme(coreScheme) }
+        .sheet(isPresented: $settingsSheet, onDismiss: { startInMembership = false }) {
+            PhoneSettings(model:model, startInMembership:startInMembership).stationTallSheet().preferredColorScheme(coreScheme)
+        }
         .onChange(of:model.pairing?.device) { _,_ in companion=nil }
         .overlay(alignment:.leading) {
             if tablet && wide && windowSheet {
@@ -1947,6 +2142,9 @@ struct RemoteDesktopView: View {
         .task { await measureWindowSwitch() }
         #endif
         .onChange(of: scene) { _, value in
+            #if canImport(SharkPeer)
+            if value != .background { WindowVideoRoute.systemOverlay(value == .inactive, pairing:model.pairing) }
+            #endif
             if value == .background {
                 waitingForForeground=true
                 model.suspend()
@@ -2057,6 +2255,17 @@ struct RemoteDesktopView: View {
         }
     }
     private func watchDecorated(_ content: some View)->some View {content
+        .onAppear { WristBridge.shared.phone = model }
+        .onChange(of:model.historyAccount) { _,_ in WristBridge.shared.reset() }
+        .onChange(of:watchDevice) { _,_ in WristBridge.shared.reset() }
+        .onReceive(NotificationCenter.default.publisher(for:.wristVoice)) { note in
+            guard let request = note.object as? WristVoiceRequest, !request.received,
+                  voiceAccess == nil, !checkingBenefit, scene == .active, model.online, !settingsSheet,
+                  model.target?.isDisplay == true, model.snapshot?.hostPlatform=="macos" || windowsSky,
+                  !sky.enabled,!voice.recording,!voice.preparing,!holding,!phoneIME,!confirmSky,consentMode == nil else {return}
+            request.received = true
+            requestVoiceMode(fromWatch:request.pilot)
+        }
         .task(id:"\(watchContext)|\(watchTask ?? "")|\(scene == .active)|\(pushRegistration.token)|\(model.historyAccount ?? "")|\(watchDirectory.removing.isEmpty)"){
             if !layoutTest && scene == .active && !settingsSheet && watchDirectory.removing.isEmpty {await refreshWatch()}
         }
@@ -2388,7 +2597,7 @@ private struct ConnectionProgressCard: View {
         .animation(reduce ? nil : .easeOut(duration:0.16),value:shown)
         .task(id:loading) {
             if loading {
-                do {try await Task.sleep(for:.milliseconds(180))} catch {return}
+                do {try await Task.sleep(for:.milliseconds(progress.restoringPeer ? 750 : 180))} catch {return}
                 since = .now
                 shown = true
             } else if shown {
@@ -2844,7 +3053,7 @@ struct WatchLink:Equatable{let device,window,task:String}
     final class Registration: ObservableObject { @Published var token = "" }
     static let registration = Registration()
     private static var failure=false
-    func application(_ application:UIApplication,didFinishLaunchingWithOptions options:[UIApplication.LaunchOptionsKey:Any]?=nil)->Bool{UNUserNotificationCenter.current().delegate=self;return true}
+    func application(_ application:UIApplication,didFinishLaunchingWithOptions options:[UIApplication.LaunchOptionsKey:Any]?=nil)->Bool{UNUserNotificationCenter.current().delegate=self;WristBridge.shared.start();return true}
     static var environment:String{
         // Development-signed Release builds also use the sandbox.
         if let url=Bundle.main.url(forResource:"embedded",withExtension:"mobileprovision"),
@@ -3404,15 +3613,77 @@ private struct RemoteHingeObserver: ViewModifier {
     }
 }
 
+private enum DockEdge {
+    case left,right,top,bottom
+    static func resolve(_ dock:CGRect,_ size:CGSize,_ delta:CGSize) -> Self? {
+        let x:Self? = delta.width <= -14 && dock.minX <= 18 ? .left :
+            delta.width >= 14 && size.width-dock.maxX <= 18 ? .right:nil
+        let y:Self? = delta.height <= -14 && dock.minY <= 18 ? .top :
+            delta.height >= 14 && size.height-dock.maxY <= 18 ? .bottom:nil
+        return abs(delta.width) >= abs(delta.height) ? x ?? y : y ?? x
+    }
+    var side:Bool {self == .left || self == .right}
+    var outward:CGSize {
+        CGSize(width:self == .left ? -1:self == .right ? 1:0,height:self == .top ? -1:self == .bottom ? 1:0)
+    }
+    func center(_ dock:CGRect,_ size:CGSize,sideCutout:Bool=false,topCutout:Bool=false)->CGPoint {
+        let length=side ? size.height:size.width
+        let margin=min(66,length/2)
+        var along=min(length-margin,max(margin,side ? dock.midY:dock.midX))
+        if (side ? sideCutout:self == .top && topCutout),abs(along-length/2)<104 {
+            along=along<length/2 ? margin:length-margin
+        }
+        return CGPoint(x:side ? (self == .left ? 24:size.width-24):along,
+                       y:side ? along:(self == .top ? 24:size.height-24))
+    }
+    var icon:String {
+        switch self {case .left:"chevron.right";case .right:"chevron.left";case .top:"chevron.down";case .bottom:"chevron.up"}
+    }
+    var alignment:Alignment {
+        switch self {case .left:.leading;case .right:.trailing;case .top:.top;case .bottom:.bottom}
+    }
+}
+
+private struct DockPressStyle:ButtonStyle {
+    let edge:DockEdge
+    let reduce:Bool
+    func makeBody(configuration:Configuration)->some View {
+        let pressed=configuration.isPressed
+        configuration.label
+            .scaleEffect(pressed && !reduce ? 0.91:1)
+            .offset(x:pressed && !reduce ? edge.outward.width*4:0,y:pressed && !reduce ? edge.outward.height*4:0)
+            .opacity(pressed ? 0.78:1)
+            .animation(reduce ? nil:.spring(response:0.21,dampingFraction:0.72),value:pressed)
+    }
+}
+
 // Store the fraction of available travel so the dock survives rotation and split view.
 struct FloatingToolsLayout {
     let dock:CGRect
     let fraction:CGPoint
+    static func startX(_ fraction:CGFloat,fullWidth:Bool,area:CGRect,width:CGFloat,controls:Bool)->CGFloat {
+        guard !fullWidth else {return fraction}
+        let bar:CGFloat=controls ? 278:136
+        let left=area.midX-bar/2 + (fraction-0.5)*max(0,area.width-bar-20)
+        return max(0,min(1,left/max(1,width-bar)))
+    }
+    // Avoid the camera only when parked. During a drag the handle must follow the finger.
+    func restingY(sideInset:CGFloat,bounds:CGSize)->CGFloat {
+        let parked=visibleBar(sideInset:sideInset,bounds:bounds)
+        return min(1,max(0,(parked.minY-10)/max(1,bounds.height-78)))
+    }
+    func visibleBar(sideInset:CGFloat,bounds:CGSize)->CGRect {
+        guard sideInset>32, dock.minX<sideInset || bounds.width-dock.maxX<sideInset,
+              abs(dock.midY-bounds.height/2)<104 else {return dock}
+        let y=dock.midY<bounds.height/2 ? max(10,bounds.height/2-104-dock.height/2)
+                                         : min(bounds.height-dock.height-10,bounds.height/2+104-dock.height/2)
+        return CGRect(x:dock.minX,y:y,width:dock.width,height:dock.height)
+    }
     init(bounds:CGSize,controls:Bool,x:CGFloat,y:CGFloat,translation:CGSize) {
         let width:CGFloat=controls ? 278:136
-        let dx=max(0,bounds.width-width-20),dy=max(0,bounds.height-78)
+        let dx=max(0,bounds.width-width),dy=max(0,bounds.height-78)
         let left=min(dx,max(0,x*dx+translation.width)),top=min(dy,max(0,y*dy+translation.height))
-        dock=CGRect(x:10+left,y:10+top,width:width,height:58)
+        dock=CGRect(x:left,y:10+top,width:width,height:58)
         fraction=CGPoint(x:dx>0 ? left/dx:x,y:dy>0 ? top/dy:y)
     }
 

@@ -10,7 +10,7 @@ import (
 
 type testDesktop struct{ calls int }
 
-func (d *testDesktop) windows() []windowTarget {
+func (d *testDesktop) windows(windowListMode) []windowTarget {
 	return []windowTarget{{ID: "test", App: "Test", Title: "Test window"}}
 }
 func (d *testDesktop) captureWindow(id string) ([]byte, screenContext, string, error) {

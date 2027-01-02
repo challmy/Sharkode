@@ -61,6 +61,7 @@ func (s *peerSession) stop() {
 }
 
 type mediaRequest struct {
+	OpeningStill                              bool `json:"openingStill,omitempty"`
 	MediaWindow, Selection, Quality           string
 	HoldSeconds                               int `json:"holdSeconds,omitempty"`
 	CompactVideo, PaceVideo, PrioritizeFrames bool
@@ -146,6 +147,9 @@ func (s *peerSession) runMedia(h *host, p *peer.Link, media mediaRequest, accoun
 	if media.Selection != "" {
 		go func() {
 			defer close(changes)
+			// The capture goroutine parks asynchronously. Stop accepting RPCs
+			// in wire order until a newly authorized selection arrives.
+			awaitingSelection := false
 			for ctx.Err() == nil {
 				raw, err := p.Read(60_000)
 				if err != nil {
@@ -159,6 +163,9 @@ func (s *peerSession) runMedia(h *host, p *peer.Link, media mediaRequest, accoun
 					Companion bool                       `json:"companion"`
 				}
 				if json.Unmarshal(raw, &call) == nil && call.RPC != nil {
+					if awaitingSelection {
+						continue
+					}
 					if len(accounts) != 1 || !s.valid(p) || !(directAllowed(call.RPC) || call.Companion && companionAllowed(call.RPC)) {
 						return
 					}
@@ -184,12 +191,14 @@ func (s *peerSession) runMedia(h *host, p *peer.Link, media mediaRequest, accoun
 				}
 				select {
 				case changes <- next:
+					awaitingSelection = next.HoldSeconds != 0
 				case <-ctx.Done():
 					return
 				}
 			}
 		}()
 	}
+	first := true
 	profileChange := false
 	for s.valid(p) {
 		if !profileChange && media.Selection != "" {
@@ -202,16 +211,33 @@ func (s *peerSession) runMedia(h *host, p *peer.Link, media mediaRequest, accoun
 		reduced := media.reduceForLoss(p.VideoCongested())
 		adjust := make(chan struct{}, 1)
 		capture, stop := context.WithCancel(ctx)
+		var streaming atomic.Bool
+		if first && media.allowStill() && !p.UsingPrivateRelay() {
+			go func(sel string) {
+				budget, end := context.WithTimeout(capture, 250*time.Millisecond)
+				defer end()
+				if !s.valid(p) {
+					return
+				}
+				data := h.openingPreview(budget, sel, &streaming)
+				if len(data) > 0 && s.valid(p) && !streaming.Load() && budget.Err() == nil && !p.UsingPrivateRelay() {
+					_ = p.Send(data)
+				}
+			}(media.Selection)
+		}
+		first = false
 		done := make(chan struct{})
 		go func(active mediaRequest) {
 			defer close(done)
 			var recovery videoRecovery
+			var stability encoderStability
 			var writeFailed bool
 			err := h.streamVideo(active.captureContext(capture, reduced), active.MediaWindow, func() bool { return s.valid(p) }, func(snap object, b []byte, sets [][]byte, t float64) error {
 				if !s.valid(p) {
 					return context.Canceled
 				}
-				if active.reduceForLoss(p.VideoCongested()) != reduced {
+				streaming.Store(true)
+				if stability.change(active.reduceForLoss(p.VideoCongested()), reduced, time.Now()) {
 					// Only the capture owner may replace the encoder. Preserve
 					// the current window, frame identities and control session.
 					select {
@@ -558,4 +584,50 @@ func (r *videoRecovery) allow(now time.Time, key, requested bool) bool {
 		r.until = time.Time{}
 	}
 	return !now.Before(r.until)
+}
+
+// Degrade immediately, but avoid restarting FFmpeg on every brief loss recovery.
+type encoderStability struct{ healthySince time.Time }
+
+func (v *encoderStability) change(loss, reduced bool, now time.Time) bool {
+	if loss || !reduced {
+		v.healthySince = time.Time{}
+		return loss != reduced
+	}
+	if v.healthySince.IsZero() {
+		v.healthySince = now
+	}
+	return now.Sub(v.healthySince) >= 4*time.Second
+}
+func (m mediaRequest) allowStill() bool {
+	return m.OpeningStill && len(m.Selection) == 36 && m.MediaWindow == mainDisplay && m.HoldSeconds == 0
+}
+func (h *host) openingPreview(ctx context.Context, sel string, streaming *atomic.Bool) []byte {
+	h.Lock()
+	d, ok := h.desktop.(interface {
+		openingStill() ([]byte, screenContext, string, error)
+	})
+	if !ok || h.paused || h.capturing || h.privacy.stop != nil || ctx.Err() != nil || streaming.Load() {
+		h.Unlock()
+		return nil
+	}
+	epoch := h.instance
+	h.capturing = true
+	h.Unlock()
+	jpg, sc, target, e := d.openingStill()
+	h.Lock()
+	defer h.Unlock()
+	h.capturing = false
+	if e != nil || sc.displayID != mainDisplay || len(jpg) == 0 || len(jpg) > 34000 || h.instance != epoch || h.paused || h.privacy.stop != nil || ctx.Err() != nil || streaming.Load() {
+		return nil
+	}
+	id := uuid()
+	state := h.state(object{"id": id, "jpeg": jpg, "target": target})["state"].(object)["_0"].(object)
+	state["videoSelection"] = sel
+	data, e := json.Marshal(state)
+	if e != nil || len(data) > 49148 {
+		return nil
+	}
+	h.frames[id] = sc
+	return append([]byte("\x00SP1"), data...)
 }

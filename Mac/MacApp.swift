@@ -4,7 +4,15 @@ import ServiceManagement
 import SystemConfiguration
 
 #if !HOST_INTEGRATION_TEST
-@main
+@main enum SharkodeHostEntry {
+    @MainActor static func main() {
+        if CommandLine.arguments == [CommandLine.arguments[0], SkyCaptureGuard.argument] {
+            SkyCaptureGuard.run()
+            return
+        }
+        PulseHostApp.main()
+    }
+}
 #endif
 struct PulseHostApp: App {
     @StateObject private var host = Host(account: Host.storedAccount())
@@ -18,6 +26,7 @@ struct PulseHostApp: App {
             PilotClickTrial.runIsolated(compare: mode == "--pilot-test-marks")
         }
         #endif
+        if HarnessIntegration.registered { try? HarnessIntegration.syncFiles() }
         // Website builds formerly stored preferences in the sandbox container.
         let defaults=UserDefaults.standard, domain="org.example.community.host", marker="Sharkode.websitePreferencesMigrated"
         guard Bundle.main.bundleIdentifier == domain, !defaults.bool(forKey:marker) else{return}
@@ -94,6 +103,17 @@ private struct MenuControls: View {
 }
 
 struct HostView: View {
+    @AppStorage(GravitySetup.preference) private var gravityEnabled = true
+    @State private var gravityExpanded = false
+    @State private var gravityReady = GravitySetup.ready
+    @State private var gravityInstalled = GravitySetup.installed
+    @State private var gravityError = ""
+    @State private var gravityFound = false
+    @State private var dshEnabled = HarnessIntegration.registered
+    @State private var topicsBusy=false
+    @State private var topicsError=""
+    @State private var dshBusy = false
+    @State private var dshResult = ""
     #if PILOT_HOST
     @ObservedObject private var pilot = RemotePilot.shared
     @State private var pilotHelp = false
@@ -119,6 +139,7 @@ struct HostView: View {
     private enum SettingsTab: String, CaseIterable {
         case general = "通用", connection = "连接与隐私", account = "账号与更新"
     }
+    @State private var canvasSettingsOpen = false
     @State private var settingsTab = SettingsTab.general
     @State private var page = Page.home
     @State private var confirmUnlink = false
@@ -175,6 +196,17 @@ struct HostView: View {
             case .home:
                 VStack { Spacer(minLength:0)
                 VStack(alignment: .leading, spacing: 12) {
+                    if host.online && gravityFound && gravityEnabled && gravityScope && !gravityReady {
+                        Button {
+                            settingsTab = .connection
+                            gravityExpanded = true
+                            canvasSettingsOpen = true
+                            page = .settings
+                        } label: {
+                            Label(gravityInstalled ? "Antigravity 后台续聊 · 待启用" : "Antigravity 后台续聊 · 待授权", systemImage:"bubble.left.and.text.bubble.right")
+                                .font(.callout).foregroundStyle(Color.accentColor)
+                        }.buttonStyle(.plain)
+                    }
                     if host.credentialExpired && host.account == nil {
                         Text("登录已失效，已退出这台 Mac。请在手机删除旧设备后重新扫码。").font(.callout).foregroundStyle(.secondary)
                     }
@@ -239,11 +271,14 @@ struct HostView: View {
                         VStack(alignment: .leading, spacing: 11) {
                             switch settingsTab {
                             case .general: generalSettings
-                            case .connection: connectionSettings
+                            case .connection:
+                                if canvasSettingsOpen { canvasSettings }
+                                else { connectionSettings }
                             case .account: accountSettings
                             }
                         }.padding(.bottom, 1)
-                    }.id(settingsTab)
+                    }.id(settingsTab).id(canvasSettingsOpen)
+                    .onChange(of: settingsTab) { _, _ in canvasSettingsOpen = false }
                 }
                 .transition(.asymmetric(insertion:.move(edge:.trailing).combined(with:.opacity),removal:.move(edge:.trailing).combined(with:.opacity)))
             }
@@ -281,6 +316,14 @@ struct HostView: View {
         .onChange(of:host.account?.username) { _, account in if account != nil { showingCode = false; navigate(.home) } else { verifiedCode=nil; codeRetry += 1; navigate(.home) } }
         .task {
             host.cleanRevokedCredentials()
+            if let started=UserDefaults.standard.object(forKey:"sky.resumeSetup") as? Date {
+                UserDefaults.standard.removeObject(forKey:"sky.resumeSetup")
+                if host.account != nil && Date().timeIntervalSince(started)<86400 {
+                    settingsTab = .connection
+                    page = .settings
+                    configuringSky=true
+                }
+            }
             while !Task.isCancelled {
                 refreshAccess()
                 try? await Task.sleep(for: .seconds(2))
@@ -415,19 +458,104 @@ struct HostView: View {
         }
     }
 
-    @ViewBuilder private var connectionSettings: some View {
+    private var gravityApp: URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.google.antigravity") }
+    private var gravityScope: Bool { host.agentAuto && host.agentGravity && host.agentPaths("excluded").isEmpty }
+    private var gravityStatus: String {
+        if !host.agentGravity { return "未共享" }
+        if !gravityEnabled { return "仅查看" }
+        if !gravityScope { return "已限制" }
+        return gravityReady ? "可续聊" : gravityInstalled ? "待启用" : "待授权"
+    }
+    private func connectGravity() {
+        gravityError = ""
+        guard gravityScope, let app = gravityApp else { gravityError="请先安装 Antigravity 并允许共享正文。"; return }
+        guard let source = Bundle.main.url(forResource:"CanvasGravity",withExtension:nil) else {
+            gravityError="未找到内置组件，请更新 Sharkode。"; return
+        }
+        do {
+            try GravitySetup.install(from:source,to:GravitySetup.directory)
+            gravityInstalled = true
+            gravityEnabled = true
+            gravityExpanded = true
+            NSWorkspace.shared.openApplication(at:app,configuration:.init()) { _,error in
+                if error != nil { Task { @MainActor in gravityError = "请手动打开 Antigravity。" } }
+            }
+        } catch { gravityError=error.localizedDescription }
+    }
+    private var gravitySettings: some View {
+        DisclosureGroup(isExpanded:$gravityExpanded) {
+            settingsRow("共享对话正文",icon:"text.bubble") {
+                Toggle("",isOn:Binding(get:{host.agentGravity},set:{host.updateAgentAccess("gravity",enabled:$0)}))
+                    .toggleStyle(.switch).disabled(host.savedPairing?.device==nil)
+            }
+            if host.agentGravity {
+                settingsRow("后台续聊",icon:"bubble.left.and.bubble.right") {
+                    Toggle("",isOn:$gravityEnabled).toggleStyle(.switch).disabled(!gravityScope)
+                }
+                if !gravityScope { settingsNote("已有排除目录，桌面续聊暂停。") }
+                else if gravityEnabled && !gravityFound { settingsNote("请先安装并打开 Antigravity 桌面版。") }
+                else if gravityEnabled && !gravityReady {
+                    settingsNote(gravityInstalled ? "打开 Antigravity → Automations，启用 Sharkode Canvas。列表未出现时请重启 Antigravity。" : "安装本地组件后，已配对手机可向已有桌面会话发送文字，可能消耗模型额度。")
+                    Button(gravityInstalled ? "打开 Antigravity" : "允许并接入") { connectGravity() }
+                }
+            }
+            if !gravityError.isEmpty { settingsNote(gravityError) }
+        } label: {
+            settingsRow("Antigravity",icon:"bubble.left.and.text.bubble.right") {
+                Text(gravityStatus).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private var canvasSettings: some View {
+        Button { canvasSettingsOpen = false } label: {
+            Label(locale.interfaceText("连接与隐私"), systemImage: "chevron.left")
+        }.buttonStyle(.plain).foregroundStyle(Color.accentColor).padding(.vertical, 5)
         settingsGroup("Sharkode Canvas") {
             settingsRow("自动发现所有项目",icon:"bubble.left.and.bubble.right") {
                 Toggle("",isOn:Binding(get:{host.agentAuto},set:{host.updateAgentAccess("discover",enabled:$0)}))
                   .toggleStyle(.switch).disabled(host.savedPairing?.device==nil)
             }
             settingsNote("允许已配对手机读取支持的本机会话、发起任务及审批。会启动已安装的 Codex 和受支持的 ACP 工具。更改范围会断开当前对话。")
+            if HarnessIntegration.app != nil || dshEnabled {
+                Divider()
+                settingsRow("DeepSeek Harness",icon:"bubble.left.and.text.bubble.right") {
+                    if dshBusy { ProgressView().controlSize(.small) }
+                    Button(dshEnabled ? "卸载插件" : "启用后台续聊") {
+                        let enable = !dshEnabled
+                        dshBusy = true
+                        dshResult = ""
+                        Task { @MainActor in
+                            defer { dshBusy=false; dshEnabled=HarnessIntegration.registered }
+                            do {
+                                try await HarnessIntegration.change(enable:enable)
+                                dshResult = enable ? "已安装，启动 Harness 后即可在授权范围内续聊。" : "已卸载 Canvas 插件。"
+                            } catch { dshResult=error.localizedDescription }
+                        }
+                    }.disabled(dshBusy)
+                }
+                settingsNote(dshEnabled ? "已安装本地插件，可后台切换会话。卸载会重启正在运行的 Harness，请先完成任务。" : "点击即同意安装本地插件并重启 Harness。允许本机当前用户向已有会话发送文字，请先完成正在运行的任务。")
+                if !dshResult.isEmpty { settingsNote(dshResult) }
+            }
             if host.agentAuto {
-                settingsRow("共享 Antigravity 本地对话正文",icon:"text.bubble") {
-                    Toggle("",isOn:Binding(get:{host.agentGravity},set:{host.updateAgentAccess("gravity",enabled:$0)}))
+                settingsRow("共享 Cherry Studio 智能体记录",icon:"text.bubble") {
+                    Toggle("",isOn:Binding(get:{host.agentCherry},set:{host.updateAgentAccess("cherry",enabled:$0)}))
                       .toggleStyle(.switch).disabled(host.savedPairing?.device==nil)
                 }
-                settingsNote("允许已配对手机只读查看桌面端和 CLI 留存的最近对话。缺少正文时仍显示摘要。")
+                settingsNote("已配对手机可只读查看近期智能体对话正文，不包含思考和工具记录。")
+                settingsRow("Cherry Studio 普通助手",icon:"bubble.left.and.bubble.right") {
+                    if host.cherryTopics != nil {Button("停止共享"){host.clearCherryTopics();topicsError=""}}
+                    Button(topicsBusy ? "导入中…" : host.cherryTopics == nil ? "导入并共享":"刷新") {
+                        topicsBusy=true
+                        topicsError=""
+                        Task { @MainActor in
+                            defer {topicsBusy=false}
+                            do {try await host.importCherryTopics()} catch {topicsError="导入失败，请检查 Chrome、Cherry Studio 和共享范围。"}
+                        }
+                    }.disabled(topicsBusy || host.savedPairing?.device==nil || !host.agentPaths("excluded").isEmpty)
+                }
+                settingsNote(topicsError.isEmpty ? "使用本机 Chrome 在临时副本中读取最近 32 个话题，每个最多 200 条。仅在内存中共享，暂停电脑端共享或点击停止共享可清除。已导入 \(host.cherryTopics?.count ?? 0) 个。" : topicsError)
+                gravitySettings
             }
             if host.agentAuto || !host.agentPaths("folders").isEmpty {
                 settingsRow("文件夹访问",icon:"folder") {
@@ -461,6 +589,38 @@ struct HostView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder private var connectionSettings: some View {
+        settingsGroup("语音控制") {
+            #if PILOT_HOST
+            pilotRow
+            Divider()
+            #endif
+            Button { configuringSky = true } label: {
+                HStack(spacing: 8) {
+                    SettingsIcon(name: "sparkles", tint: .blue)
+                    Text(locale.interfaceText("Skydive 实时传音"))
+                    Spacer(minLength: 0)
+                    SetupLink(status: locale.interfaceText(skyConsent.remembered != nil ? "已记住手机" : (host.microphoneAllowed ? "已允许传音" : "未开启")))
+                }.frame(minHeight: 35).contentShape(Rectangle())
+            }.buttonStyle(.plain).sheet(isPresented: $configuringSky) { SkySetup(host: host) }
+        }
+        settingsGroup("AI 对话") {
+            Button {
+                gravityReady = GravitySetup.ready
+                gravityInstalled = GravitySetup.installed
+                gravityExpanded = gravityEnabled && gravityScope && !gravityReady && gravityApp != nil
+                canvasSettingsOpen = true
+            } label: {
+                HStack(spacing: 8) {
+                    SettingsIcon(name: "bubble.left.and.bubble.right")
+                    Text("Sharkode Canvas")
+                    Spacer(minLength: 0)
+                    SetupLink(status: locale.interfaceText(host.savedPairing?.device == nil ? "未配对" : host.agentAuto ? "自动发现" : "手动接入"))
+                }.frame(minHeight: 35).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+        }
         settingsGroup("隐私屏") {
             settingsRow("允许手机开启隐私屏", icon: "eye.slash") {
                 Toggle("", isOn: Binding(get: { host.privacyAllowed }, set: { host.allowPrivacy($0) }))
@@ -472,7 +632,7 @@ struct HostView: View {
                     ForEach(PrivacyExitKey.choices, id: \.self) { Text(verbatim: $0).tag($0) }
                 }.frame(width: 144, alignment: .trailing).disabled(host.curtainLease != nil)
             }
-            settingsNote(locale.interfaceText("按退出键关闭隐私屏，本次共享不再允许手机开启。键鼠仍可使用。"))
+            settingsNote(locale.interfaceText("退出键只关闭当前隐私屏，手机仍可再次开启。"))
             if host.privacyExitKey != "Esc" { settingsNote(locale.interfaceText("长按 Esc 2 秒也可退出。")) }
         }
         settingsGroup("连接设置") {
@@ -489,19 +649,6 @@ struct HostView: View {
             settingsNote(locale.interfaceText("尝试直连时可向路由器申请一个临时 UDP 端口，停止共享时释放。请在不信任的网络上关闭此选项。"))
             Divider()
             #endif
-            #if PILOT_HOST
-            pilotRow
-            Divider()
-            #endif
-            Button { configuringSky = true } label: {
-                HStack(spacing: 8) {
-                    SettingsIcon(name: "sparkles", tint: .blue)
-                    Text(locale.interfaceText("Skydive 实时传音"))
-                    Spacer(minLength: 0)
-                    SetupLink(status: locale.interfaceText(skyConsent.remembered != nil ? "已记住手机" : (host.microphoneAllowed ? "已允许传音" : "快速配置")))
-                }.frame(minHeight: 35).contentShape(Rectangle())
-            }.buttonStyle(.plain).sheet(isPresented: $configuringSky) { SkySetup(host: host) }
-            Divider()
             VPNAssistant(server: host.account?.serviceHost ?? CloudAccount.service, port: Int(host.account?.port ?? 443))
                 .disclosureGroupStyle(SettingDisclosure())
             Divider()
@@ -598,6 +745,7 @@ struct HostView: View {
     }
 
     private func navigate(_ next: Page) {
+        canvasSettingsOpen = false
         showingCode = false
         withAnimation(reduceMotion ? nil : .spring(duration:0.38,bounce:0.10)) { page = next }
     }
@@ -616,6 +764,11 @@ struct HostView: View {
         }
     }
     private func refreshAccess() {
+        if phase == .active && (canvasSettingsOpen || host.online) {
+            gravityInstalled = GravitySetup.installed
+            gravityReady = GravitySetup.ready
+            gravityFound = gravityApp != nil
+        }
         screen = CGPreflightScreenCaptureAccess()
         input = AXIsProcessTrusted()
         loginStatus = SMAppService.mainApp.status
@@ -965,7 +1118,7 @@ final class SkyOutput: @unchecked Sendable {
         let format = read(id, kAudioDevicePropertyStreamFormat, AudioStreamBasicDescription(), scope: kAudioDevicePropertyScopeOutput)
         return checkFormat(format, device: id, speaker: read(1, kAudioHardwarePropertyDefaultOutputDevice, UInt32(0)))
     }
-    private static func lookup(_ name:String)->AudioDeviceID? {
+    fileprivate static func lookup(_ name:String)->AudioDeviceID? {
         var uid=name as CFString
         var addr=AudioObjectPropertyAddress(mSelector:kAudioHardwarePropertyTranslateUIDToDevice,mScope:kAudioObjectPropertyScopeGlobal,mElement:0)
         var id:AudioDeviceID=0,n:UInt32=4
@@ -977,26 +1130,12 @@ final class SkyOutput: @unchecked Sendable {
         return read(1,kAudioHardwarePropertyDefaultInputDevice,UInt32(0))==id &&
             read(1,kAudioHardwarePropertyDefaultOutputDevice,UInt32(0)) != id
     }
-    private var previousInput:AudioDeviceID?
-    private static func setInput(_ id:AudioDeviceID)->Bool {
+    fileprivate static func setInput(_ id:AudioDeviceID)->Bool {
         var address=AudioObjectPropertyAddress(mSelector:kAudioHardwarePropertyDefaultInputDevice,
             mScope:kAudioObjectPropertyScopeGlobal,mElement:0)
         var next=id
         return AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject),&address,0,nil,
             UInt32(MemoryLayout<AudioDeviceID>.size),&next)==noErr
-    }
-    @MainActor func routeInput() async -> Bool {
-        guard proc != nil, let source=Self.read(1,kAudioHardwarePropertyDefaultInputDevice,UInt32(0)),
-              source != 0, let speaker=Self.read(1,kAudioHardwarePropertyDefaultOutputDevice,UInt32(0)),
-              speaker != 0, speaker != device else {return false}
-        if source == device {return true}
-        guard Self.setInput(device) else {return false}
-        previousInput=source
-        for _ in 0..<30 {
-            if Self.selected {return true}
-            do {try await Task.sleep(for:.milliseconds(10))} catch {return false}
-        }
-        return false
     }
     func start() -> Bool {
         guard proc == nil, let id = Self.find(), Self.checkDevice(id) == .ready else { return false }
@@ -1037,17 +1176,168 @@ final class SkyOutput: @unchecked Sendable {
         head=(head+frames)%ring.count;count-=frames
     }
     func stop(){
-        if let original=previousInput {
-            previousInput=nil
-            // A manual device change during a press takes precedence.
-            if Self.read(1,kAudioHardwarePropertyDefaultInputDevice,UInt32(0))==device {
-                _=Self.setInput(original)
-            }
-        }
         if let proc {AudioDeviceStop(device,proc);AudioDeviceDestroyIOProcID(device,proc);self.proc=nil}
         lock.withLock {head=0;count=0}
     }
     deinit {stop()}
+}
+
+// This helper never records. Its parent holds the only writer to stdin.
+// A closed pipe also restores the route after the host is killed.
+final class SkyCaptureGuard {
+    static let argument = "--sky-input-guard"
+    private static let system = AudioObjectID(kAudioObjectSystemObject)
+    private let cable: AudioDeviceID
+    private let prior: String
+    private var changed = false
+    private let input = kAudioDevicePropertyScopeInput
+    private struct Control: Hashable {
+        let uid:String
+        let channel:UInt32
+        let selector:UInt32
+        var protectedValue:UInt32 {selector == kAudioDevicePropertyMute ? 1 : 0}
+    }
+    private var owned = [Control:UInt32]()
+    private static func uid(_ id:AudioDeviceID)->String? {
+        guard let cf=SkyOutput.read(id,kAudioDevicePropertyDeviceUID,nil as Unmanaged<CFString>?) ?? nil else{return nil}
+        return cf.takeRetainedValue() as String
+    }
+    private static var current:AudioDeviceID? {
+        SkyOutput.read(system,kAudioHardwarePropertyDefaultInputDevice,UInt32(0))
+    }
+    init?(){
+        guard let id=Self.current,let uid=Self.uid(id),let cable=SkyOutput.find(),SkyOutput.ready else{return nil}
+        self.prior=uid
+        self.cable=cable
+    }
+    static func ids(_ id:UInt32,_ key:UInt32,_ scope:UInt32=kAudioObjectPropertyScopeGlobal)->[UInt32]? {
+        var a=AudioObjectPropertyAddress(mSelector:key,mScope:scope,mElement:0)
+        var n:UInt32=0
+        guard AudioObjectGetPropertyDataSize(id,&a,0,nil,&n)==noErr,n%4==0,n<=65536 else{return nil}
+        if n==0{return []}
+        var values=[UInt32](repeating:0,count:Int(n/4))
+        guard AudioObjectGetPropertyData(id,&a,0,nil,&n,&values)==noErr else{return nil}
+        return Array(values.prefix(Int(n/4)))
+    }
+    private func value(_ id:UInt32,_ c:Control)->UInt32? {
+        var a=AudioObjectPropertyAddress(mSelector:c.selector,mScope:input,mElement:c.channel)
+        var v:UInt32=0,n:UInt32=4
+        return AudioObjectGetPropertyData(id,&a,0,nil,&n,&v)==noErr ? v:nil
+    }
+    private func write(_ id:UInt32,_ c:Control,_ v:UInt32)->Bool {
+        var a=AudioObjectPropertyAddress(mSelector:c.selector,mScope:input,mElement:c.channel)
+        var raw=v
+        guard AudioObjectSetPropertyData(id,&a,0,nil,4,&raw)==noErr else{return false}
+        for _ in 0..<10 {
+            if value(id,c)==v{return true}
+            usleep(3000)
+        }
+        return false
+    }
+    private func quiet(_ id:UInt32,_ uid:String,_ channel:UInt32)->Bool {
+        for selector in [kAudioDevicePropertyMute,kAudioDevicePropertyVolumeScalar] {
+            let key=Control(uid:uid,channel:channel,selector:selector)
+            guard let before=value(id,key) else{continue}
+            if before==key.protectedValue{return true}
+            var a=AudioObjectPropertyAddress(mSelector:selector,mScope:input,mElement:channel)
+            var settable:DarwinBoolean=false
+            guard AudioObjectIsPropertySettable(id,&a,&settable)==noErr,settable.boolValue else{continue}
+            if owned[key]==nil{owned[key]=before}
+            if write(id,key,key.protectedValue){return true}
+        }
+        return false
+    }
+    func protect()->Bool {
+        guard let devices=Self.ids(Self.system,kAudioHardwarePropertyDevices),devices.contains(cable),
+              SkyOutput.find()==cable, SkyOutput.ready,
+              SkyOutput.read(cable,kAudioDevicePropertyMute,UInt32(0),scope:input) != 1,
+              SkyOutput.read(cable,kAudioDevicePropertyVolumeScalar,Float32(0),scope:input) != 0 else{return false}
+        for id in devices where id != cable {
+            guard let streams=Self.ids(id,kAudioDevicePropertyStreams,input) else{return false}
+            if streams.isEmpty || SkyOutput.read(id,kAudioDevicePropertyDeviceIsAlive,UInt32(0))==0{continue}
+            guard let uid=Self.uid(id) else{return false}
+            if quiet(id,uid,0){continue}
+            var channels:UInt32=0
+            for stream in streams {
+                guard let f=SkyOutput.read(stream,kAudioStreamPropertyVirtualFormat,AudioStreamBasicDescription()),f.mChannelsPerFrame<=128 else{return false}
+                channels+=f.mChannelsPerFrame
+            }
+            guard channels>0,(1...channels).allSatisfy({quiet(id,uid,$0)}) else{return false}
+        }
+        if Self.current != cable {
+            guard !changed, let old=Self.current,Self.uid(old)==prior,SkyOutput.setInput(cable) else{return false}
+            changed=true
+            for _ in 0..<40 where Self.current != cable{usleep(5000)}
+        }
+        return Self.current==cable && SkyOutput.selected
+    }
+    func restore(){
+        for _ in 0..<5 {
+            if changed,Self.current==cable,let id=SkyOutput.lookup(prior){
+                _=SkyOutput.setInput(id)
+                for _ in 0..<20 where Self.current==cable{usleep(5000)}
+            }
+            for (control,previous) in owned {
+                guard let id=SkyOutput.lookup(control.uid),let v=value(id,control) else{continue}
+                if v != control.protectedValue || write(id,control,previous){owned.removeValue(forKey:control)}
+            }
+            if owned.isEmpty && (!changed || Self.current != cable){return}
+            usleep(40000)
+        }
+    }
+    static func run(){
+        var info=stat()
+        guard fstat(STDIN_FILENO,&info)==0,info.st_mode & S_IFMT == S_IFIFO,
+              let exe=Bundle.main.executablePath else{return}
+        let fd=open(exe,O_RDONLY)
+        guard fd>=0 else{return}
+        defer{close(fd)}
+        // A previous session may still be restoring its devices.
+        var locked=false
+        for _ in 0..<30 {
+            if flock(fd,LOCK_EX|LOCK_NB)==0 {locked=true;break}
+            usleep(10000)
+        }
+        guard locked,let guardMic=SkyCaptureGuard() else{return}
+        defer{guardMic.restore()}
+        guard guardMic.protect() else{return}
+        signal(SIGPIPE,SIG_IGN)
+        var marker:UInt8=1
+        guard Darwin.write(STDOUT_FILENO,&marker,1)==1 else{return}
+        var pipe=pollfd(fd:STDIN_FILENO,events:Int16(POLLIN),revents:0)
+        while true {
+            let status=poll(&pipe,1,200)
+            if status<0 && errno==EINTR{continue}
+            if status != 0 || !guardMic.protect(){return}
+        }
+    }
+}
+
+@MainActor final class SkyInputLease {
+    private let process=Process()
+    private let signal=Pipe()
+    private let reply=Pipe()
+    var alive:Bool {process.isRunning}
+    func start() async ->Bool {
+        guard let url=Bundle.main.executableURL else{return false}
+        process.executableURL=url
+        process.arguments=[SkyCaptureGuard.argument]
+        process.standardInput=signal
+        process.standardOutput=reply
+        do {try process.run()}catch{return false}
+        var fd=pollfd(fd:reply.fileHandleForReading.fileDescriptor,events:Int16(POLLIN),revents:0)
+        for _ in 0..<120 {
+            if poll(&fd,1,0)>0{
+                var marker:UInt8=0
+                return Darwin.read(fd.fd,&marker,1)==1 && marker==1 && alive
+            }
+            if !alive || Task.isCancelled{return false}
+            try? await Task.sleep(for:.milliseconds(10))
+        }
+        return false
+    }
+    func end(){try? signal.fileHandleForWriting.close()}
+    deinit{try? signal.fileHandleForWriting.close()}
 }
 
 #if canImport(SharkPeer)
@@ -1060,6 +1350,7 @@ import LocalAuthentication
     static let shared=SkyConsent()
     private let key="sky.trustedPhone.v1"
     @Published private(set) var remembered=UserDefaults.standard.data(forKey:"sky.trustedPhone.v1")
+    @Published var routeHint=""
     @Published private(set) var phone:Data?
     private var channel:UUID?
     func attach(_ channel:UUID) {self.channel=channel;phone=nil}
@@ -1142,7 +1433,7 @@ private struct PhoneAudioConsent: View {
                 HStack {
                     Text("仅允许 · "+SkyConsent.label(id)).monospacedDigit()
                     Spacer()
-                    Button("撤销"){host.allowMicrophone(false);consent.revoke()}.disabled(pending)
+                    Button("撤销"){host.allowPilotVoice(false);host.allowMicrophone(false);consent.revoke()}.disabled(pending)
                 }
             } else if let id=consent.phone {
                 HStack {
@@ -1154,6 +1445,7 @@ private struct PhoneAudioConsent: View {
                             defer {pending=false}
                             do {
                                 try await consent.remember(id)
+                                host.allowPilotVoice(false)
                                 host.allowMicrophone(false)
                             } catch {note=(error as? LinkError)?.message ?? "未保存授权，请重新验证。"}
                         }
@@ -1174,7 +1466,7 @@ private struct PhoneAudioConsent: View {
 @MainActor private extension PilotSetupState {
     init(modelName: String, screen: Bool, input: Bool, host: Host, consent: SkyConsent) {
         self.init(model: !modelName.isEmpty, screen: screen, input: input, paired: host.account != nil,
-                  connected: host.online, audio: Self.audioAuthorized(all: host.microphoneAllowed,
+                  connected: host.online, audio: Self.audioAuthorized(all: host.pilotVoiceAllowed,
                     remembered: consent.remembered, current: consent.phone))
     }
 }
@@ -1193,7 +1485,6 @@ private struct PilotSetup: View {
     @ObservedObject private var consent = SkyConsent.shared
     @Environment(\.dismiss) private var dismiss
     @State private var editing = false
-    @State private var pending = false
     @StateObject private var editor = Workspace()
     @AppStorage(BailianProfile.mode) private var realtime=false
     @State private var realtimeEditor=false
@@ -1236,7 +1527,10 @@ private struct PilotSetup: View {
                 HStack {
                     Text("允许手机唤醒 Pilot")
                     Spacer()
-                    Toggle("允许手机唤醒 Pilot", isOn: Binding(get: { remote.allowed }, set: { remote.allow($0) }))
+                    Toggle("允许手机唤醒 Pilot", isOn: Binding(get: { remote.allowed }, set: { enabled in
+                        if enabled && consent.remembered == nil { host.allowPilotVoice(true) }
+                        remote.allow(enabled)
+                    }))
                         .labelsHidden().toggleStyle(.switch)
                 }
                 Divider().padding(.vertical, 3)
@@ -1289,7 +1583,11 @@ private struct PilotSetup: View {
                     if state.model && remote.owner == nil { PilotTrialButton() }
                 }
             }.hostPanel()
-            PhoneAudioConsent(host: host, pending: $pending, completed: state.audio)
+            if let remembered=consent.remembered {
+                Text("仅允许已记住的手机 · "+SkyConsent.label(remembered)).font(.caption)
+            } else if !host.pilotVoiceAllowed {
+                setupRow("允许已配对手机发送 Pilot 指令",false,"允许",enabled:host.online) {host.allowPilotVoice(true)}
+            }
             if consent.remembered != nil && !state.audio {
                 Text("当前连接的手机与已记住的手机不一致。请换回已记住的手机，或撤销后重新授权。")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -1297,10 +1595,9 @@ private struct PilotSetup: View {
             HStack {
                 if remote.owner != nil { Button("停止 Pilot") { remote.close() }.tint(.red) }
                 Spacer()
-                Button("完成") { dismiss() }.keyboardShortcut(.defaultAction).disabled(pending)
+                Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
             }
         }.padding(22).frame(width: 435)
-        .interactiveDismissDisabled(pending)
         .onAppear { model = Self.savedModel() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
         .sheet(isPresented:$realtimeEditor,onDismiss:{model=Self.savedModel()}) {
@@ -1321,6 +1618,8 @@ private struct PilotSetup: View {
 #endif
 
 private struct SkySetup:View {
+    @ObservedObject private var consent=SkyConsent.shared
+    var closeWindow:(()->Void)? = nil
     @ObservedObject var host:Host
     @Environment(\.dismiss) private var dismiss
     @State private var installed=false
@@ -1331,10 +1630,11 @@ private struct SkySetup:View {
     @State private var pending=false
     private func refresh(){
         let space=NSWorkspace.shared
-        chat=["com.openai.chat","com.openai.codex"].contains {space.urlForApplication(withBundleIdentifier:$0) != nil}
+        chat=space.urlForApplication(withBundleIdentifier:"com.openai.chat") != nil
         installed=space.urlForApplication(withBundleIdentifier:SkyLauncher.identifier).map(SkyLauncher.trusted) ?? false
         access=HostAccess.granted
         audio = SkyOutput.status()
+        if audio.check == .ready {UserDefaults.standard.removeObject(forKey:"sky.resumeSetup")}
     }
     private var audioInstaller: URL? {
         Bundle.main.url(forResource: "SharkodeMicrophone", withExtension: "pkg")
@@ -1352,7 +1652,9 @@ private struct SkySetup:View {
         audio = SkyOutput.status()
         switch audio.check {
         case .missing, .otherChannels:
-            NSWorkspace.shared.open(audioInstaller ?? URL(string: "https://existential.audio/blackhole/")!)
+            if NSWorkspace.shared.open(audioInstaller ?? URL(string: "https://existential.audio/blackhole/")!) {
+                UserDefaults.standard.set(Date(),forKey:"sky.resumeSetup")
+            }
         case .speaker:
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension")!)
         case .format, .unavailable:
@@ -1366,11 +1668,23 @@ private struct SkySetup:View {
                 Image(systemName:"sparkles").font(.system(size:26)).foregroundStyle(.blue)
                 VStack(alignment:.leading,spacing:3){
                     Text("Skydive").font(.title2.bold())
-                    Text("让你千里外的声音拥有一双手。").foregroundStyle(.secondary)
+                    Text(consent.routeHint.isEmpty ? "传音期间切换到虚拟输入，其他麦克风临时静音，会议也会受影响。结束后恢复。" : consent.routeHint)
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 }
                 Spacer()
                 Button { refresh() } label:{ Image(systemName:"arrow.clockwise") }.help("重新检测")
             }
+            Button("一键检查并配置") {
+                refresh()
+                note=""
+                if !chat && !installed { NSWorkspace.shared.open(URL(string:"https://chatgpt.com/download/")!) }
+                else if !installed { note="请在 ChatGPT 中打开一次 SkyDive，再回来继续。" }
+                else if audio.check != .ready {
+                    if audio.check == .pendingRestart { note="安装完成后请重启 Mac，再从手机打开 SkyDive。" }
+                    else { handleAudioAction() }
+                } else if !host.microphoneAllowed && consent.remembered == nil { note="请核对下方手机并允许传音。" }
+                else { Task { note = await SkyLauncher.ensureOpen(reopen:true) == nil ? "请从 ChatGPT 打开 SkyDive。" : "已打开 SkyDive，请在手机上继续。" } }
+            }.buttonStyle(.borderedProminent)
             VStack(alignment:.leading,spacing:6){
                 setupRow("ChatGPT for Mac",chat,"下载") {
                     NSWorkspace.shared.open(URL(string:"https://chatgpt.com/download/")!)
@@ -1396,21 +1710,20 @@ private struct SkySetup:View {
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             PhoneAudioConsent(host: host, pending: $pending)
             if !note.isEmpty { Text(note).foregroundStyle(.orange) }
-            Text("按住时临时切换系统输入，其他使用该输入的应用也能听到。松开后恢复。").font(.caption).foregroundStyle(.secondary)
+            Text("传音期间会临时切换系统输入，其他使用该输入的应用也能听到。结束后恢复。").font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button("打开 Skydive"){
                     Task {if await SkyLauncher.ensureOpen(reopen:true)==nil {note="请先从 ChatGPT 启动 Skydive。"}}
                 }.disabled(!installed)
                 Spacer()
-                Button("完成"){dismiss()}.keyboardShortcut(.defaultAction).disabled(pending)
+                Button("完成"){if let closeWindow {closeWindow()} else {dismiss()}}.keyboardShortcut(.defaultAction).disabled(pending)
             }
         }.padding(22).frame(width:435)
         .task {
             refresh()
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                let next = SkyOutput.status()
-                if next != audio { audio = next }
+                refresh()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)){_ in refresh()}
@@ -1444,12 +1757,55 @@ private struct SkySetup:View {
 @MainActor final class SkyReceiver {
     static var sharing = false
     static var allowed = false
+    static weak var setupHost:Host?
+    private static var setupWindow:NSWindow?
+    private static var lastSetup = Date.distantPast
+    private static func showSetup() {
+        guard let host=setupHost, Date().timeIntervalSince(lastSetup)>5 else {return}
+        lastSetup=Date()
+        if setupWindow?.isVisible != true {
+            let window=NSWindow()
+            window.styleMask=[.titled,.closable]
+            window.title="Sharkode · SkyDive"
+            window.isReleasedWhenClosed=false
+            window.contentViewController=NSHostingController(rootView:SkySetup(closeWindow:{[weak window] in window?.close()},host:host))
+            window.center()
+            setupWindow=window
+        }
+        NSApp.activate(ignoringOtherApps:true)
+        setupWindow?.makeKeyAndOrderFront(nil)
+    }
     static weak var current: SkyReceiver?
     private let channel=UUID()
+    private var pilotAuthorized:Bool {
+        guard Self.sharing else {return false}
+        let consent=SkyConsent.shared
+        if consent.remembered != nil {return consent.permits(channel)}
+        return Self.setupHost?.pilotVoiceAllowed == true
+    }
     private var authorized:Bool { Self.sharing && (Self.allowed || SkyConsent.shared.permits(channel)) }
+    private var lease:SkyInputLease?
+    private var checked=ContinuousClock.now
+    private func inspectCapture(){
+        guard checked.duration(to:.now) > .milliseconds(750),let target=SkyOutput.find() else{return}
+        checked = .now
+        guard #available(macOS 14.2,*),let processes=SkyCaptureGuard.ids(1,kAudioHardwarePropertyProcessObjectList) else{return}
+        var verified=false,conflict=false
+        for pid in processes {
+            guard SkyOutput.read(pid,kAudioProcessPropertyIsRunningInput,UInt32(0))==1,
+                  let cf=SkyOutput.read(pid,kAudioProcessPropertyBundleID,nil as Unmanaged<CFString>?) ?? nil,
+                  [SkyLauncher.identifier,"com.openai.chat"].contains(cf.takeRetainedValue() as String),
+                  let ids=SkyCaptureGuard.ids(pid,kAudioProcessPropertyDevices,kAudioDevicePropertyScopeInput) else{continue}
+            if ids.contains(target){verified=true}
+            if ids.contains(where:{$0 != target}){conflict=true}
+        }
+        let hint=conflict ? "检测到 ChatGPT 或 SkyDive 使用其他输入。请选系统默认麦克风，重新开启语音。" :
+            (verified ? "已检测到 ChatGPT 或 SkyDive 使用虚拟输入。其他麦克风已临时静音。" : "虚拟输入已接管，暂未确认 SkyDive 正在拾音。")
+        if SkyConsent.shared.routeHint != hint {SkyConsent.shared.routeHint=hint}
+    }
     let output=SkyOutput()
     var token=Data()
-    var received=Date.distantPast
+    var received=ContinuousClock.now
     var owner:NSRunningApplication?
     private var modeID=Data()
     private var modeApp:NSRunningApplication?
@@ -1461,11 +1817,13 @@ private struct SkySetup:View {
     @objc private func onQuit(_ note:Notification){stop()}
     func stop(){
         output.stop();token.removeAll();owner=nil
-        if Self.current === self { Self.current=nil }
+        lease?.end();lease=nil
+        if Self.current === self { Self.current=nil;SkyConsent.shared.routeHint="" }
     }
     func run(_ peer:PeerLink,display:@escaping ()->String,valid:@escaping ()->Bool,watching:@escaping ()->Bool) async {
         let consent=SkyConsent.shared
         guard valid(), !Task.isCancelled else {return}
+        var setupRequest=Data()
         consent.attach(channel)
         defer {
             #if PILOT_HOST
@@ -1480,7 +1838,11 @@ private struct SkySetup:View {
                 #if PILOT_HOST
                 RemotePilot.shared.poll(channel)
                 #endif
-                if !token.isEmpty && (!watching() || !authorized || owner?.isTerminated != false || Date().timeIntervalSince(received)>0.65 || !SkyOutput.selected) {stop()}
+                if let lease {
+                    if !watching() || !authorized || owner?.isTerminated != false || received.duration(to:.now) > .milliseconds(1500) || !SkyOutput.selected || !lease.alive {
+                        stop()
+                    } else {inspectCapture()}
+                }
                 if d.count==33,d.first==13 {
                     consent.identify(channel,Data(SHA256.hash(data:d.dropFirst())))
                     continue
@@ -1491,7 +1853,7 @@ private struct SkySetup:View {
                     if let reply = pilot.handle(d, channel:channel, display:display(),
                         credential:SpeechGateway.deviceToken(Host.storedAccount()),
                         permission:{ [weak self] in
-                            self?.authorized == true && valid() && watching() && SkyReceiver.current == nil
+                            self?.pilotAuthorized == true && valid() && watching() && SkyReceiver.current == nil
                         }) {
                         if reply.first==42,pilot.owner==channel {
                             pilot.notifyLive={packet in try? peer.sendMic(packet)}
@@ -1507,6 +1869,19 @@ private struct SkySetup:View {
                 #endif
                 guard d.count==17 || d.count==657 else{continue}
                 let id=Data(d[1..<17])
+                // Setup can present local UI, never grant access or start recording.
+                if d.count==17 && (d.first==14 || d.first==15) {
+                    guard Self.sharing, watching() else {continue}
+                    if d.first==14 && setupRequest != id {
+                        setupRequest=id
+                        Self.showSetup()
+                    }
+                    guard setupRequest==id else {continue}
+                    let ready=authorized && SkyOutput.ready &&
+                        NSWorkspace.shared.urlForApplication(withBundleIdentifier:SkyLauncher.identifier).map(SkyLauncher.trusted)==true
+                    try? peer.sendMic(Data([ready ? 16:17])+id)
+                    continue
+                }
                 if d.first==12 && d.count==17 {
                     guard id==modeID, authorized, watching(),
                           Self.current == nil || Self.current === self else {continue}
@@ -1520,32 +1895,37 @@ private struct SkySetup:View {
                 }
                 if (d.first==1 || d.first==10) && d.count==17 {
                     let prepare=d.first==10
-                    if !prepare {stop()}
-                    guard authorized,watching() else {try? peer.sendMic(Data([4])+id);continue}
-                    guard SkyOutput.ready else {try? peer.sendMic(Data([7])+id);continue}
-                    let opened=await SkyLauncher.ensureOpen(reopen:prepare)
-                    guard valid(),!Task.isCancelled else {return}
-                    guard authorized,watching() else {try? peer.sendMic(Data([4])+id);continue}
-                    guard let app=opened else {try? peer.sendMic(Data([6])+id);continue}
-                    modeID=id;modeApp=app
-                    if prepare {try? peer.sendMic(Data([11])+id);continue}
-                    Self.current?.stop()
-                    guard output.start() else {try peer.sendMic(Data([7])+id);continue}
-                    Self.current=self
-                    let routed=await output.routeInput()
-                    guard valid(), !Task.isCancelled else {return}
-                    guard routed, Self.current === self, authorized, watching(), !app.isTerminated else {
-                        stop()
-                        try peer.sendMic(Data([5])+id)
-                        continue
+                    guard authorized,watching(),Self.current == nil || Self.current === self else {try? peer.sendMic(Data([4])+id);continue}
+                    guard SkyOutput.ready else {stop();try? peer.sendMic(Data([7])+id);continue}
+                    if lease==nil {
+                        let guardMic=SkyInputLease()
+                        lease=guardMic
+                        Self.current=self
+                        guard await guardMic.start(),lease === guardMic,SkyOutput.selected else {
+                            stop()
+                            consent.routeHint="无法确认麦克风隔离，传音未启动。请检查虚拟输入及其他录音设备。"
+                            try? peer.sendMic(Data([7])+id);continue
+                        }
                     }
-                    owner=app;token=id;received=Date();frames=0
+                    guard valid(),!Task.isCancelled,authorized,watching(),lease?.alive==true else{stop();return}
+                    let opened=await SkyLauncher.ensureOpen(reopen:prepare)
+                    guard valid(),!Task.isCancelled else{return}
+                    guard authorized,watching(),Self.current === self,lease?.alive==true,SkyOutput.selected else {stop();try? peer.sendMic(Data([4])+id);continue}
+                    guard let app=opened,!app.isTerminated else {stop();try? peer.sendMic(Data([6])+id);continue}
+                    if prepare {
+                        owner=app;modeID=id;modeApp=app;received = .now
+                        try? peer.sendMic(Data([11])+id);continue
+                    }
+                    if modeApp !== app {modeID=id;modeApp=app}
+                    output.stop()
+                    guard output.start() else {stop();try peer.sendMic(Data([7])+id);continue}
+                    owner=app;token=id;received = .now;frames=0
                     app.activate(options:[])
-                    try peer.sendMic(Data([2])+id)
+                    try? peer.sendMic(Data([2])+id)
                 } else if id==token {
                     if d.first==3 {stop();continue}
                     guard d.first==8,d.count==657 else{continue}
-                    received=Date()
+                    received = .now
                     output.push(Data(d.suffix(640)))
                     frames+=1
                     if frames%8==1 {try? peer.sendMic(Data([9])+id)}
@@ -1555,3 +1935,74 @@ private struct SkySetup:View {
     }
 }
 #endif
+
+// Use the official profile manager. Never patch another application's signed bundle.
+private enum HarnessIntegration {
+    static var root: URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return home.appendingPathComponent("Library/Application Support/Sharkode/Plugins/CanvasDSH")
+    }
+    static var profile: URL {
+        let base = ProcessInfo.processInfo.environment["DSH_HOME"].map { URL(fileURLWithPath:$0) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".dsh")
+        return base.appendingPathComponent("profiles/desktop/package.json")
+    }
+    static var registered:Bool {
+        guard let data = try? Data(contentsOf:profile),
+              let json = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+              let dsh = json["dsh"] as? [String:Any], let config = dsh["profile"] as? [String:Any],
+              let bundles = config["bundles"] as? [String] else { return false }
+        return bundles.contains("@sharkode/canvas")
+    }
+    @MainActor static var app:URL? {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.deepseek.dsh")
+    }
+    static func syncFiles() throws {
+        let fm = FileManager.default
+        guard let source = Bundle.main.url(forResource:"CanvasDSH",withExtension:nil) else {
+            throw LinkError("当前安装包缺少 Canvas 插件，请更新 Sharkode。")
+        }
+        for name in ["locale/zh.json","locale/en.json","icon.svg","cordis.patch.yml","index.js","package.json"] {
+            let target = root.appendingPathComponent(name)
+            let data = try Data(contentsOf:source.appendingPathComponent(name))
+            if (try? Data(contentsOf:target)) == data { continue }
+            try fm.createDirectory(at:target.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try data.write(to:target,options:.atomic)
+        }
+    }
+    static func configure(_ cli:URL, enable:Bool) throws {
+        if enable { try syncFiles() }
+        let arguments = ["plugin","--profile","desktop"] + (enable ? ["add","link:"+root.path] : ["remove","@sharkode/canvas"])
+        let environment = ProcessInfo.processInfo.environment.merging(["CI":"true","NO_UPDATE_NOTIFIER":"1","npm_config_offline":"true"]) { _,v in v }
+        let result = ProcessRunner.runSync(.init(binary: cli.path, arguments: arguments,
+            environment: environment, timeoutSeconds: 35, maxOutputBytes: 0))
+        if case .failure(.timedOut) = result { throw LinkError("插件配置超时，请退出 Harness 后重试。") }
+        guard case .success(let output) = result, output.exitCode == 0, registered == enable else {
+            throw LinkError("插件配置未完成，请更新 DeepSeek Harness 并退出后重试。")
+        }
+        if !enable { removeFiles() }
+    }
+    static func removeFiles() {
+        let fm = FileManager.default
+        for name in ["locale/zh.json","locale/en.json","icon.svg","cordis.patch.yml","index.js","package.json"] {
+            try? fm.removeItem(at:root.appendingPathComponent(name))
+        }
+    }
+    @MainActor static func change(enable:Bool) async throws {
+        guard let app else { throw LinkError("未找到 DeepSeek Harness 桌面版。") }
+        let cli = app.appendingPathComponent("Contents/Resources/runtime/cli/bin/dsh")
+        guard FileManager.default.isExecutableFile(atPath:cli.path) else { throw LinkError("请更新 DeepSeek Harness 桌面版。") }
+        if !FileManager.default.fileExists(atPath:profile.path) {
+            NSWorkspace.shared.open(app)
+            throw LinkError("已打开 DeepSeek Harness，完成首次设置后请再次启用。")
+        }
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier:"com.deepseek.dsh")
+        for item in running { _ = item.terminate() }
+        for _ in 0..<60 where running.contains(where:{ !$0.isTerminated }) {
+            try await Task.sleep(for:.milliseconds(150))
+        }
+        guard running.allSatisfy({$0.isTerminated}) else {throw LinkError("请先在 DeepSeek Harness 完成当前任务并退出。")}
+        defer { if !running.isEmpty || enable { NSWorkspace.shared.open(app) } }
+        try await Task.detached(priority:.userInitiated) {try configure(cli,enable:enable)}.value
+    }
+}

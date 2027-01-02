@@ -206,6 +206,11 @@ public class Main extends Activity {
         if(fullscreen.active())out.putBoolean("restoreFullscreen",true);
     }
     public void onCreate(Bundle state){super.onCreate(state);
+        if(!PrivacyEntry.agreed(this)){
+            startActivity(new Intent(this,PrivacyEntry.class));
+            finish();
+            return;
+        }
         restoreFullscreen=state!=null&&state.getBoolean("restoreFullscreen");
         try{
             android.content.pm.PackageInfo info=getPackageManager().getPackageInfo(getPackageName(),0);
@@ -349,12 +354,15 @@ public class Main extends Activity {
         LinearLayout profile=sheet.group();
         settingsIcon(sheet.action(profile,"Pro 会员",0xff161616,()->MembershipCard.open(this)),"card");
         FriendPage.install(this,sheet,profile);
+        LinearLayout bannerTop=SettingsBanner.slot(sheet);
         LinearLayout categories=sheet.group();
         settingsIcon(sheet.action(categories,"用户偏好",0xff171719,this::userPreferences),"gear");
         settingsIcon(sheet.action(categories,"连接与画质",0xff171719,this::connectionPreferences),"network");
         settingsIcon(sheet.action(categories,"通知与语音",0xff171719,this::noticePreferences),"voice_wave");
+        LinearLayout bannerBottom=SettingsBanner.slot(sheet);
         LinearLayout legal=sheet.group();
-        settingsIcon(sheet.action(legal,"隐私政策",0xff171719,()->visit("privacy")),"privacy");
+        settingsIcon(sheet.action(legal,"隐私政策",0xff171719,()->PrivacyEntry.policy(this)),"privacy");
+        settingsIcon(sheet.action(legal,"QQ 即时客服",0xff171719,()->PrivacyEntry.support(this)),"support");
         settingsIcon(sheet.action(legal,"支持与联系",0xff171719,()->visit("support")),"support");
         String versionName="";
         try{versionName=getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(android.content.pm.PackageManager.NameNotFoundException ignored){}
@@ -362,11 +370,13 @@ public class Main extends Activity {
         sheet.action(about,"检查更新",0xff1476d9,releases::manualCheck);
         sheet.action(about,"提交反馈",0xff1476d9,feedback::open);
         LinearLayout accounts=sheet.group();TextView account=text(email,16);account.setPadding(dp(16),0,dp(16),0);account.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);accounts.addView(account,-1,dp(48));settingsIcon(account,"new_account");
+        sheet.action(accounts,"撤回隐私同意",0xff171719,()->PrivacyEntry.withdraw(this));
         sheet.action(accounts,"退出登录",0xffb63c34,()->StationSheet.confirm(this,"退出当前账号？",null,"退出登录",true,()->{
-            sheet.dismiss();stopService(new Intent(this,TaskAlerts.class));getSystemService(NotificationManager.class).cancelAll();
+            sheet.dismiss();VivoRoute.disconnect(this);stopService(new Intent(this,TaskAlerts.class));getSystemService(NotificationManager.class).cancelAll();
             getSharedPreferences("sharkode",0).edit().clear().commit();recreate();
         },null));
         TextView filing=text("Community",11);filing.setTextColor(0xff777772);filing.setPadding(0,dp(18),0,dp(12));sheet.body.addView(filing);
+        SettingsBanner.load(this,sheet,bannerTop,bannerBottom);
         sheet.show();
     }
     void refreshDirectAddress(){
@@ -444,6 +454,23 @@ public class Main extends Activity {
         sensitivity.setOnClickListener(v->showSensitivity(sensitivity));sensitivity.setText("触摸板灵敏度    "+getPreferences(0).getInt("pointerGain",55)+"%");
         settingsIcon(sensitivity,"hand");settingsIcon(sharks,"brand_fin");
         content=sheet.group();
+        String[] effects={"冷白字符","琥珀光点","经典语音球"};
+        TextView effect=sheet.action(content,"语音动效",0xff171719,()->{});
+        settingsIcon(effect,"voice_wave");
+        effect.setText("语音动效    "+effects[getPreferences(0).getInt("voiceEffect",0)]);
+        effect.setOnClickListener(v->{
+            StationSheet picker=new StationSheet(this,"语音动效");
+            LinearLayout group=picker.group();
+            for(int i=0;i<effects.length;i++){
+                final int n=i;
+                picker.action(group,effects[i]+(getPreferences(0).getInt("voiceEffect",0)==i?"    ✓":""),Color.BLACK,()->{
+                    getPreferences(0).edit().putInt("voiceEffect",n).apply();
+                    effect.setText("语音动效    "+effects[n]);
+                    picker.dismiss();dock();fullscreen.updateControls();
+                });
+            }
+            picker.show();
+        });
         Switch glow=sheet.toggle(content,"录音光晕",getPreferences(0).getBoolean("voiceLight",true));glow.setOnCheckedChangeListener((v,on)->getPreferences(0).edit().putBoolean("voiceLight",on).apply());
         Switch ripple=sheet.toggle(content,"全屏光波",getPreferences(0).getBoolean("windowWave",true));
         settingsIcon(glow,"voice_wave");settingsIcon(ripple,"water_lines");
@@ -521,9 +548,9 @@ public class Main extends Activity {
     void dock(){stage.balloon(null);lower.removeAllViews();if(email.isEmpty()){AccountEntry.mount(this,lower);return;}
         if(!paired){
             lower.setPadding(dp(16),0,dp(16),dp(24));
-            TextView title=text("绑定你的电脑",34);title.setGravity(Gravity.START);title.setTypeface(Typeface.create("sans-serif-medium",0));lower.addView(title);
-            TextView hint=text("打开电脑上的 Sharkode，扫描绑定码。",17);hint.setGravity(Gravity.START);hint.setTextColor(0xff686866);hint.setPadding(0,dp(12),0,dp(16));lower.addView(hint);
-            TextView scan=button(lower,"扫描绑定码",this::scanPair);scan.setTextColor(-1);scan.setBackground(StationSheet.chip(this,0xff1b1b1b,25));scan.setLayoutParams(new LinearLayout.LayoutParams(dp(128),dp(50)));return;
+            TextView title=text("连接你的电脑",34);title.setGravity(Gravity.START);title.setTypeface(Typeface.create("sans-serif-medium",0));lower.addView(title);
+            TextView hint=text("选择账号中的电脑，或扫码添加新电脑。",17);hint.setGravity(Gravity.START);hint.setTextColor(0xff686866);hint.setPadding(0,dp(12),0,dp(16));lower.addView(hint);
+            TextView scan=button(lower,"选择电脑",this::pair);scan.setTextColor(-1);scan.setBackground(StationSheet.chip(this,0xff1b1b1b,25));scan.setLayoutParams(new LinearLayout.LayoutParams(dp(128),dp(50)));return;
         }
         lower.setPadding(0,0,0,0);if(!watching())return;voiceDock.restore();
         if(!keyboard){if(sky.enabled)sky.mount(lower);else voiceDock.mount(lower);return;}
@@ -556,6 +583,7 @@ public class Main extends Activity {
     boolean microphone(){if(checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED)return true;requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},8);return false;}
     Bitmap friendPoster;
     protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);
+        if(request==CanvasDialog.EXPORT){if(canvas!=null)canvas.exported(result==RESULT_OK?data:null);return;}
         if(request==CanvasFiles.PICK){if(canvas!=null)canvas.files.picked(result==RESULT_OK?data:null);return;}
         if(request==71){
             Bitmap poster=friendPoster;friendPoster=null;
@@ -601,8 +629,9 @@ public class Main extends Activity {
         });
     }
     void pair(){
-        StationSheet sheet=new StationSheet(this,"添加电脑");
-        TextView hint=text("在 Mac 或 Windows 上打开 Sharkode，\n点击「绑定设备」显示二维码。",15);
+        StationSheet sheet=new StationSheet(this,"选择电脑");
+        devices.directory(this,sheet);
+        TextView hint=text("添加新电脑时，请在电脑端打开「绑定设备」。",15);
         hint.setTextColor(0xff4d4d50);hint.setPadding(dp(8),dp(16),dp(8),dp(16));sheet.group().addView(hint,-1,-2);
         TextView scan=button(sheet.body,"扫描二维码",()->{sheet.dismiss();scanPair();});
         scan.setBackground(StationSheet.chip(this,0xff191919,26));scan.setTextColor(-1);
@@ -637,16 +666,19 @@ public class Main extends Activity {
         if(request==9){if(results.length>0 && results[0]==0)scanPair();else note("可在绑定电脑中粘贴配对链接");}
     }
     private boolean pairing;
-    void connectPair(String value){
+    void connectPair(String value){connectDevice(value,null,null);}
+    void connectAccountDevice(String id,String name){connectDevice(null,id,name);}
+    private void connectDevice(String value,String accountDevice,String name){
         if(pairing)return;
         pairing=true;
         HostClient previous=host,candidate=new HostClient();
         String token=previous.voiceToken();
-        note("正在验证绑定码…");
+        note(accountDevice==null?"正在验证绑定码…":"正在连接电脑…");
         network.execute(()->{
             try{
                 candidate.restore(obj("token",token));
-                candidate.handle("pair",obj("link",value));
+                if(accountDevice!=null)candidate.joinAccount(accountDevice);
+                else candidate.handle("pair",obj("link",value));
             }catch(Exception e){
                 main.post(()->{pairing=false;if(host==previous)note(e.getMessage());});
                 return;
@@ -657,12 +689,12 @@ public class Main extends Activity {
                 invalidatePreview();
                 video.execute(direct::close);
                 host=candidate;
-                instance="";frame="";windowsHost=false;windowsKeys=false;computer="已绑定电脑";
+                instance="";frame="";windowsHost=false;windowsKeys=false;computer=name==null||name.isEmpty()?"已绑定电脑":name;
                 windows=new JSONArray();paired=true;target="desktop";lastWindowName="";
                 // Persist before any preview requests or asynchronous PixelCopy transition.
                 boolean stored=save();
                 wave.connected();
-                if(stored)note("绑定成功，正在连接电脑…");
+                if(stored)note(accountDevice==null?"绑定成功，正在连接电脑…":"正在连接电脑…");
                 else android.widget.Toast.makeText(this,"电脑已绑定，但手机未能保存。请检查可用存储空间。",android.widget.Toast.LENGTH_LONG).show();
             });
         });
@@ -926,7 +958,7 @@ public class Main extends Activity {
             if(!motion&&f==null)throw new java.io.IOException("电脑暂未返回画面，请检查屏幕录制权限");
             if(f!=null){
                 OpeningTrace trace=opening;
-                if(trace!=null&&generation==epoch){
+                if(trace!=null&&generation==epoch&&!s.optBoolean("_openingStill")){
                     trace.source(motion&&direct.lastDirect(),direct.packetAge(),f.optLong("_arrivalUs",System.nanoTime()/1000));
                     if(!f.has("avcPayload"))trace.mark("renderUnknown");
                 }
@@ -937,7 +969,7 @@ public class Main extends Activity {
                 if(!drawn&&!image.isEmpty()){byte[] data=Base64.decode(image,0);bitmap=BitmapFactory.decodeByteArray(data,0,data.length);}
                 if(!motion&&!drawn&&bitmap==null)throw new java.io.IOException("无法解码电脑返回的画面");
                 if(drawn||bitmap!=null)retryCount=0;
-                final boolean fromPeer=motion&&direct.lastDirect();
+                final boolean fromPeer=motion&&(direct.lastDirect()||s.optBoolean("_openingStill"));
                 final Bitmap bmp=bitmap;
                 final boolean moving=drawn,encoded=f.has("avcPayload");
                 final int sourceW=bmp!=null?bmp.getWidth():encoded?avc.width():0;
@@ -1065,7 +1097,62 @@ public class Main extends Activity {
     private final Runnable expireBackground=()->{
         if(paused&&!video.isShutdown())video.execute(direct::close);
     };
+    private AlertDialog suspension;
+    private int accessEpoch;
+    private final Runnable accessPoll=()->checkAccount(false);
+    private String accessKey(){return "access.v1."+email;}
+    private void showSuspension(JSONObject data){
+        String message=data.optString("reason","此账号目前无法使用 Sharkode。如有疑问，请联系支持。");
+        long until=data.optLong("until");
+        if(until>0)message+="\n预计恢复时间 "+java.text.DateFormat.getDateTimeInstance().format(new Date(until*1000L));
+        if(suspension!=null){suspension.setMessage(message);return;}
+        if(canvas!=null)canvas.sleep();
+        pauseRemote();sky.close();stopService(new Intent(this,TaskAlerts.class));
+        suspension=new AlertDialog.Builder(this).setTitle("账号已停用").setMessage(message).setCancelable(false)
+            .setPositiveButton("重新检查",null).setNegativeButton("联系支持",null)
+            .setNeutralButton("退出登录",(dialog,which)->{
+                accessEpoch++;main.removeCallbacks(accessPoll);
+                VivoRoute.disconnect(this);getSystemService(NotificationManager.class).cancelAll();
+                getSharedPreferences("sharkode",0).edit().clear().commit();recreate();
+            }).show();
+        suspension.getButton(-1).setOnClickListener(v->checkAccount(true));
+        suspension.getButton(-2).setOnClickListener(v->{
+            try{startActivity(new Intent(Intent.ACTION_VIEW,android.net.Uri.parse("https://gateway.example.invalid/support/")));}
+            catch(Exception unavailable){Toast.makeText(this,"gateway.example.invalid/support/",Toast.LENGTH_LONG).show();}
+        });
+    }
+    private void checkAccount(boolean manual){
+        main.removeCallbacks(accessPoll);
+        HostClient current=host;
+        String token=current.voiceToken();
+        if(email.isEmpty()||token==null||token.isEmpty())return;
+        int epoch=++accessEpoch;
+        if(suspension!=null)suspension.getButton(-1).setEnabled(false);
+        network.execute(()->{
+            JSONObject result=null;String failure="暂时无法检查，请稍后重试";
+            try{result=current.post("commerce/access",new JSONObject());}
+            catch(Exception e){if(e.getMessage()!=null&&e.getMessage().startsWith("登录已过期"))failure=e.getMessage();}
+            JSONObject data=result;String error=failure;
+            main.post(()->{
+                if(epoch!=accessEpoch||isFinishing()||isDestroyed())return;
+                main.postDelayed(accessPoll,60000);
+                if(suspension!=null)suspension.getButton(-1).setEnabled(true);
+                if(!token.equals(host.voiceToken()))return;
+                String state=data==null?"":data.optString("state");
+                if("account_disabled".equals(state)){
+                    getSharedPreferences("sharkode",0).edit().putString(accessKey(),data.toString()).apply();
+                    showSuspension(data);
+                }else if("active".equals(state)){
+                    if(suspension!=null){
+                        getSharedPreferences("sharkode",0).edit().remove(accessKey()).commit();
+                        suspension.dismiss();suspension=null;recreate();
+                    }
+                }else if(manual)Toast.makeText(this,error,Toast.LENGTH_LONG).show();
+            });
+        });
+    }
     protected void onPause(){
+        accessEpoch++;main.removeCallbacks(accessPoll);
         if(canvas!=null)canvas.sleep();speaker.stop();super.onPause();releases.pause();
         if(!releases.required)pauseRemote(watching()&&!isFinishing()&&!frame.isEmpty()
             ?BackgroundConnection.selected(getPreferences(0)):BackgroundConnection.NOW);
@@ -1086,7 +1173,13 @@ public class Main extends Activity {
         if(option.seconds>0)main.postDelayed(expireBackground,option.seconds*1000L);
         if(ocean!=null)ocean.onPause();
     }
-    protected void onResume(){super.onResume();if(refreshAlertCheck!=null)refreshAlertCheck.run();releases.resume(releaseBuild);if(!releases.required)resumeRemote();}
-    void resumeRemote(){if(canvas!=null){canvas.wake();TaskAlerts.resume(this);return;}main.removeCallbacks(expireBackground);if(checkout!=null)checkout.resume();if(refreshMembership!=null)refreshMembership.run();if(!email.isEmpty()){TaskAlerts.resume(this);if(stage!=null)stage.glyphs();}resuming=paused;if(resuming)route.settle();paused=false;if(ocean!=null&&ocean.getVisibility()==View.VISIBLE)ocean.onResume();if(paired)start();resuming=false;}
-    protected void onDestroy(){if(canvas!=null){canvas.dismiss();canvas=null;}main.removeCallbacks(expireBackground);sky.close();releases.close();if(observingNetwork)getSystemService(android.net.ConnectivityManager.class).unregisterNetworkCallback(routeChange);privacyScreen.close();main.removeCallbacks(resumeRoute);invalidatePreview();network.shutdownNow();inputLane.shutdown();video.execute(()->{avc.close();direct.close();});video.shutdown();super.onDestroy();}
+    protected void onResume(){super.onResume();if(isFinishing()||!PrivacyEntry.agreed(this))return;if(refreshAlertCheck!=null)refreshAlertCheck.run();releases.resume(releaseBuild);
+        if(!email.isEmpty()){
+            String cached=getSharedPreferences("sharkode",0).getString(accessKey(),null);
+            if(cached!=null)try{showSuspension(new JSONObject(cached));}catch(JSONException ignored){}
+            checkAccount(false);
+        }
+        if(!releases.required&&suspension==null)resumeRemote();}
+    void resumeRemote(){if(suspension!=null)return;if(canvas!=null){canvas.wake();TaskAlerts.resume(this);return;}main.removeCallbacks(expireBackground);if(checkout!=null)checkout.resume();if(refreshMembership!=null)refreshMembership.run();if(!email.isEmpty()){TaskAlerts.resume(this);if(stage!=null)stage.glyphs();}resuming=paused;if(resuming)route.settle();paused=false;if(ocean!=null&&ocean.getVisibility()==View.VISIBLE)ocean.onResume();if(paired)start();resuming=false;}
+    protected void onDestroy(){accessEpoch++;main.removeCallbacks(accessPoll);if(suspension!=null)suspension.dismiss();if(canvas!=null){canvas.dismiss();canvas=null;}main.removeCallbacks(expireBackground);sky.close();releases.close();if(observingNetwork)getSystemService(android.net.ConnectivityManager.class).unregisterNetworkCallback(routeChange);privacyScreen.close();main.removeCallbacks(resumeRoute);invalidatePreview();network.shutdownNow();inputLane.shutdown();video.execute(()->{avc.close();direct.close();});video.shutdown();super.onDestroy();}
 }

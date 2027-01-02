@@ -33,7 +33,7 @@ private struct DirectRequest:Codable {
     static var routes=[UUID:(PeerLink,Pairing,Bool)]()
     static func exchange(_ request:Request,pairing:Pairing,device:UUID,companion:Bool=false) async throws -> Snapshot? {
         let call=DirectRequest(rpc:request,companion:companion ? true:nil)
-        guard call.permitted, let (link,bound,supported)=routes[device], !companion || supported, bound.secret==pairing.secret,
+        guard call.permitted, let (link,bound,supported)=routes[device], !WindowVideoRoute.parked(link), !companion || supported, bound.secret==pairing.secret,
               bound.serviceHost==pairing.serviceHost, bound.port==pairing.port else {return nil}
         let payload=try JSONEncoder().encode(call)
         try Task.checkCancellation()
@@ -54,7 +54,7 @@ private struct DirectRequest:Codable {
     }
 }
 
-private struct MediaStart:Codable,Equatable {let mediaWindow:String;var selection:UUID?=nil;var compactVideo:Bool?=nil;var paceVideo:Bool?=nil;var quality:String?=nil;var prioritizeFrames:Bool?=nil;var holdSeconds:Int?=nil;var localPointer:Bool?=nil}
+private struct MediaStart:Codable,Equatable {let mediaWindow:String;var selection:UUID?=nil;var compactVideo:Bool?=nil;var paceVideo:Bool?=nil;var quality:String?=nil;var prioritizeFrames:Bool?=nil;var holdSeconds:Int?=nil;var localPointer:Bool?=nil;var openingStill:Bool?=nil}
 private struct DeltaRequest:Codable {let req:Request;let after:UUID?;var pointer:DesktopAction?=nil}
 
 private struct InputAck:Codable {let id:UUID; var reason:String?}
@@ -271,7 +271,10 @@ private struct OpeningPicture {
                                     do {
                                         let data=try await background {try p.read(60_000)}
                                         guard link === p, !Task.isCancelled else{return}
-                                        guard Date()<deadline, parked == nil else {return}
+                                        // Queued RPCs can arrive behind the pause packet. Never run them
+                                        // under a revoked grant or tear down the parked session for them.
+                                        if parked != nil {continue}
+                                        guard Date()<deadline else {return}
                                         if let call=try? JSONDecoder().decode(DirectRequest.self,from:data) {
                                             guard call.permitted else {return}
                                             let answer=await PeerCapture.$companion.withValue(call.companion == true) {await handle(call.rpc)}
@@ -579,12 +582,32 @@ private struct OpeningPicture {
         canReuse(pairing) && current?.paused == true
     }
 
+    fileprivate static func parked(_ link:PeerLink)->Bool {
+        current?.peer === link && current?.paused == true
+    }
+    fileprivate var interruptionUntil:ContinuousClock.Instant?
+    fileprivate var returnedAt:ContinuousClock.Instant?
+
+    static func systemOverlay(_ visible:Bool, pairing:Pairing?) {
+        guard let pairing, canReuse(pairing), let route=current, !route.paused else {return}
+        if visible {
+            route.interruptionUntil = .now.advanced(by:.seconds(15))
+        } else if route.interruptionUntil != nil {
+            route.interruptionUntil=nil
+            route.returnedAt = .now
+            if route.receivedAt.duration(to:.now) > .milliseconds(500) {
+                _ = route.peer?.requestRefresh()
+            }
+        }
+    }
+
     static func pause(_ pairing:Pairing, target:String, for option:BackgroundConnection) {
         guard let route=current, canReuse(pairing), route.request.mediaWindow==target,
-              option != .disconnect, route.renewForResume != nil, route.migration==nil,
+              option != .disconnect, route.renewForResume != nil,
               route.firstFrameDeadline==nil, let peer=route.peer else { discard(); return }
         guard !route.paused else {return}
-        route.pathCheck?.cancel()
+        invalidatePendingPath()
+        route.interruptionUntil=nil
         route.idle?.cancel()
         let ticket=UUID()
         let until=ContinuousClock.now.advanced(by:.seconds(option.rawValue))
@@ -728,6 +751,7 @@ private struct OpeningPicture {
                     }
                 }) { frame in
                     guard !Task.isCancelled,!self.paused,frame.videoSelection==self.request.selection else{return}
+                    if frame.frame?.avcPayload == nil {self.subscriber?.yield(frame);return}
                     self.receivedAt = .now
                     self.firstFrameDeadline?.cancel()
                     self.firstFrameDeadline=nil
@@ -847,6 +871,12 @@ struct DirectVideoReader {
     static func unpack(_ packet: Data) -> Snapshot? {
         guard packet.count > 4 else { return nil }
         let n = packet.prefix(4).reduce(0) { ($0 << 8) | Int($1) }
+        if n == 0x00535031 {
+            guard packet.count <= 49152, var preview = try? JSONDecoder().decode(Snapshot.self, from: packet.dropFirst(4)),
+                  preview.videoSelection != nil, let image = preview.frame, !image.jpeg.isEmpty, image.avcPayload == nil else {return nil}
+            preview.motionFrames = nil
+            return preview
+        }
         guard n > 0, n < packet.count - 4,
               var snapshot = try? JSONDecoder().decode(Snapshot.self, from: packet.dropFirst(4).prefix(n)),
               var frame = snapshot.frame else { return nil }
@@ -863,6 +893,7 @@ struct DirectVideoReader {
         for i in 0..<Self.chainLimit {
             guard !Task.isCancelled else { return nil }
             guard let state = try read(i == 0 ? 600 : 1), let frame = state.frame else { break }
+            if frame.avcPayload == nil && !frame.jpeg.isEmpty {return chain.isEmpty ? state : latest}
             let arrival = now()
             if i == 0 { started = arrival }
             if selection != state.videoSelection || instance != state.instance ||
@@ -894,7 +925,9 @@ struct DirectVideoReader {
                             onFirstFrame:()->Void,yield:@MainActor (Snapshot) async ->Void) async throws {
         var reported=false
         var selected=route?.request ?? MediaStart(mediaWindow:target,compactVideo:RemoteQuality.selected.compact(metered:RoutedPreview.metered),quality:RemoteQuality.selected.wire,localPointer:true)
-        try p.send(JSONEncoder().encode(selected))
+        var opening = selected
+        if selected.selection != nil && target == "$main-display" && !p.usingPrivateRelay() {opening.openingStill=true}
+        try p.send(JSONEncoder().encode(opening))
         route?.peer=p
         if let route {route.selectedAt = .now;route.armDeadline(.seconds(5))}
         let began=Date()
@@ -929,7 +962,9 @@ struct DirectVideoReader {
             let currentFrame = received?.frame != nil && (route == nil || received?.videoSelection == selected.selection)
             if !currentFrame && p.captureFailed() {throw RoutedPreview.CaptureFailure()}
             if ready && !currentFrame {
-                let silence=lastValidFrame.duration(to:.now)
+                // Notification Center can briefly suspend delivery without a path change.
+                if let until=route?.interruptionUntil, ContinuousClock.now < until {continue}
+                let silence=max(lastValidFrame,route?.returnedAt ?? lastValidFrame).duration(to:.now)
                 if silence >= .seconds(4) {throw URLError(.timedOut)}
                 // Static hosts can go two seconds between refreshes. Request
                 // up to two clean frames if the first feedback or keyframe was lost.
@@ -947,6 +982,10 @@ struct DirectVideoReader {
                 continue
             }
             guard !Task.isCancelled else{return}
+            if snap.frame?.avcPayload == nil {
+                if !ready && opening.openingStill == true && snap.videoSelection == opening.selection {await yield(snap)}
+                continue
+            }
             lastValidFrame = .now
             repairs=0
             await yield(snap)
@@ -1521,6 +1560,7 @@ enum RoutedPreview {
                 } else {
                     for try await frame in WindowVideoRoute.frames(p,host:host.instance,target:window ?? "$main-display",backup:backup,retry:failures) {
                         try Task.checkCancellation()
+                        if frame.frame?.avcPayload == nil {if backup.task == nil {output.yield(frame)};continue}
                         // Only a matching selection reaches this stream. ICE alone is not a picture.
                         if backup.task != nil {backup.stop()}
                         resuming=false

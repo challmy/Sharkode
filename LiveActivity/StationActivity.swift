@@ -1,6 +1,21 @@
 import ActivityKit
 import Foundation
 
+// Widget URLs only navigate. They never contain credentials, device IDs or commands.
+enum StationShortcut: String, CaseIterable {
+    case canvas, windows, devices, history, membership, scanner, search
+    static let deck: [Self] = [.canvas, .windows, .devices, .history]
+
+    var url: URL { URL(string: "sharkode://" + rawValue)! }
+
+    init?(url: URL) {
+        guard let scheme = url.scheme?.lowercased(), ["sharkode", "pulselink"].contains(scheme),
+              let host = url.host?.lowercased(), url.port == nil, url.user == nil, url.password == nil,
+              url.query == nil, url.fragment == nil, url.path.isEmpty || url.path == "/" else { return nil }
+        self.init(rawValue: host)
+    }
+}
+
 struct StationActivity: ActivityAttributes {
     struct ContentState: Codable, Hashable {
         let delivered: Date

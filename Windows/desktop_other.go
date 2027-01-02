@@ -39,3 +39,13 @@ func lidAC() bool                            { return false }
 func (s *peerSession) systemAudio(_ *host, _ *peer.Link) {}
 
 func openSky(bool) (skyOutput, byte) { return nil, 7 }
+
+func skyCheck() string { return "" }
+
+func skyDiagnostics() (string, string) { return skyCheck(), "" }
+
+var platformSkyProtection func() (skyProtection, byte)
+
+const skyGuardArg = "--sky-capture-guard"
+
+func runSkyGuard() {}

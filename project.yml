@@ -24,12 +24,15 @@ targets:
   PulseLink:
     type: application
     platform: iOS
-    sources: [Shared, Phone, LiveActivity, Assets.xcassets, Windows/Localization/Localizable.xcstrings]
+    sources: [Shared, Phone, Wrist/Wire, LiveActivity, Assets.xcassets, Windows/Localization/Localizable.xcstrings, ThirdParty/Peer-NOTICES.txt]
     dependencies:
       - package: DistortionWavesKit
       - framework: ThirdParty/SharkPeer.xcframework
         embed: false
       - target: PulseLinkWidgets
+      - target: SharkodeWatch
+        embed: true
+        link: false
     info:
       path: Phone/Info.plist
       properties:
@@ -52,10 +55,46 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        INFOPLIST_KEY_NSCameraUsageDescription: 扫描电脑上的 Sharkode 配对二维码。
+        INFOPLIST_KEY_NSCameraUsageDescription: 扫描电脑上的 Sharkode 配对二维码，或拍照添加到 AI 对话。
         INFOPLIST_KEY_NSMicrophoneUsageDescription: 按住说话录制指令。Skydive 将声音传到 Mac，Pilot 经 Mac 使用阿里云听写。普通输入启用千问校对后，松手交给阿里云北京转写，上滑取消会丢弃录音。
         INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: 使用系统普通话识别转写指令，语音可能由 Apple 在线处理。
         CODE_SIGN_ENTITLEMENTS: Phone/Store.entitlements
+  SharkodeWatch:
+    type: application
+    platform: watchOS
+    deploymentTarget: "10.0"
+    sources: [Wrist/App, Wrist/Wire, Wrist/Common]
+    dependencies:
+      - target: SharkodeGlance
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.community.mobile.watchkitapp
+        OTHER_LDFLAGS: ""
+        INFOPLIST_KEY_CFBundleDisplayName: Sharkode
+        INFOPLIST_KEY_WKApplication: YES
+        INFOPLIST_KEY_WKCompanionAppBundleIdentifier: org.example.community.mobile
+        CODE_SIGN_ENTITLEMENTS: Wrist/Glance.entitlements
+        SKIP_INSTALL: YES
+  SharkodeGlance:
+    type: app-extension
+    platform: watchOS
+    deploymentTarget: "10.0"
+    sources: [Wrist/Complication, Wrist/Common]
+    info:
+      path: Wrist/Complication/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDisplayName: Sharkode
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.community.mobile.watchkitapp.glance
+        OTHER_LDFLAGS: ""
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        CODE_SIGN_ENTITLEMENTS: Wrist/Glance.entitlements
+        SKIP_INSTALL: YES
   PulseLink Host:
     type: application
     platform: macOS
@@ -75,6 +114,13 @@ targets:
     sources:
       - Shared
       - Mac
+      - Windows/cherry-topics.html
+      - path: Windows/CanvasGravity
+        type: folder
+        buildPhase: resources
+      - path: Windows/CanvasDSH
+        type: folder
+        buildPhase: resources
       - Assets.xcassets
       - Windows/Localization/Localizable.xcstrings
       - Experiments/Pilot/Model.swift
@@ -94,10 +140,10 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: Mac/HostBridge.h
         CODE_SIGN_ENTITLEMENTS: Mac/Host.entitlements
         INFOPLIST_KEY_NSMicrophoneUsageDescription: Pilot 使用麦克风接收指令。选择阿里云时由 Sharkode 转交识别，启用 Live 时语音直接发送到你配置的实时模型。
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: 使用本机听写时，在 Mac 上识别 Pilot 语音指令。
         INFOPLIST_KEY_NSDesktopFolderUsageDescription: 允许在配对手机上通过 Sharkode Canvas 浏览和选择“桌面”中的文件。
         INFOPLIST_KEY_NSDocumentsFolderUsageDescription: 允许在配对手机上通过 Sharkode Canvas 浏览和选择“文稿”中的文件。
         INFOPLIST_KEY_NSDownloadsFolderUsageDescription: 允许在配对手机上通过 Sharkode Canvas 浏览和选择“下载”中的文件。
-        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: 使用本机听写时，在 Mac 上识别 Pilot 语音指令。
         INFOPLIST_KEY_NSAppleEventsUsageDescription: 确认写作内容后，在备忘录中新建草稿并核对结果。
       configs:
         Release:
@@ -120,3 +166,16 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SKIP_INSTALL: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: ""
+schemes:
+  SharkodeWatch:
+    build:
+      targets:
+        SharkodeWatch: all
+  PulseLink:
+    build:
+      targets:
+        PulseLink: all
+  PulseLink Host:
+    build:
+      targets:
+        PulseLink Host: all

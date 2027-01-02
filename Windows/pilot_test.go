@@ -371,3 +371,21 @@ func TestPilotSystemRouting(t *testing.T) {
 		t.Fatal("label")
 	}
 }
+
+func TestPilotLiveRetryKeepsMode(t *testing.T) {
+	s := newPilotTest(t)
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.live = &livePilot{ctx: ctx, cancel: cancel}
+	s.recording = true
+	s.lost()
+	if ctx.Err() == nil || !s.active || s.live != nil || s.recording {
+		t.Fatal("failed turn must release audio only")
+	}
+	if reply := s.receive(skyMsg(31, 1), time.Now()); len(reply) == 0 || reply[0] != 32 {
+		t.Fatal("mode no longer responsive")
+	}
+	s.receive(skyMsg(24, 1), time.Now())
+	if s.active {
+		t.Fatal("manual exit ignored")
+	}
+}

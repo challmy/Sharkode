@@ -22,10 +22,12 @@ final class Feedback {
     private LinearLayout history;
     private boolean sending;
     Feedback(Main app){this.app=app;}
-    void open(){
+    void open(){open("");}
+    void open(String prefill){
         StationSheet panel=new StationSheet(app,"提交反馈");sheet=panel;
         LinearLayout form=panel.body;message=app.field(form,"反馈内容",1);message.setSingleLine(false);message.setMinLines(3);
         message.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(2000)});
+        message.setText(prefill);message.setSelection(message.length());
         String report=ExitReport.read(app);
         if(!report.isEmpty()){
             TextView add=app.button(form,"附上最近一次异常记录",()->{

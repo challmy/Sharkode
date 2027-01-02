@@ -185,7 +185,7 @@ func TestSwitchVideoWithoutSecondOffer(t *testing.T) {
 				id := session.id
 				session.Unlock()
 				ticket := uuid()
-				pause, _ := json.Marshal(mediaRequest{MediaWindow: target, Selection: ticket, HoldSeconds: 30})
+				pause, _ := json.Marshal(mediaRequest{MediaWindow: target, Selection: ticket, HoldSeconds: 300})
 				if err := viewer.Send(pause); err != nil {
 					t.Fatal(err)
 				}
@@ -201,6 +201,9 @@ func TestSwitchVideoWithoutSecondOffer(t *testing.T) {
 				}
 				if !held {
 					t.Fatal("not held")
+				}
+				if err := viewer.Send([]byte(`{"rpc":{"windows":{}}}`)); err != nil {
+					t.Fatal(err)
 				}
 				renew := func(id string) bool {
 					a, _ := json.Marshal(object{"_0": id})

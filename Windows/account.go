@@ -6,7 +6,9 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -65,6 +67,9 @@ func (p profile) postContext(ctx context.Context, path string, v any) ([]byte, e
 	return p.postTimed(ctx, path, v, nil)
 }
 func (p profile) postTimed(ctx context.Context, path string, v any, received *time.Time) ([]byte, error) {
+	return p.postUsing(ctx, path, v, received, accountHTTP)
+}
+func (p profile) postUsing(ctx context.Context, path string, v any, received *time.Time, client *http.Client) ([]byte, error) {
 	body, e := json.Marshal(v)
 	if e != nil {
 		return nil, e
@@ -80,6 +85,7 @@ func (p profile) postTimed(ctx context.Context, path string, v any, received *ti
 	}
 	if strings.HasSuffix(path, "/pull") {
 		req.Header.Set("X-Sharkode-Upload-Meter", "1")
+		req.Header.Set("X-Sharkode-Join", "1")
 		req.Header.Set("X-Sharkode-Client", "Windows/"+releaseVersion+"/"+releaseBuild)
 		req.Header.Set("X-Sharkode-Peer", "yes")
 		if status := localEncoder.status(); status != "" {
@@ -89,7 +95,7 @@ func (p profile) postTimed(ctx context.Context, path string, v any, received *ti
 	if p.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+p.Token)
 	}
-	resp, e := accountHTTP.Do(req)
+	resp, e := client.Do(req)
 	if e != nil {
 		return nil, e
 	}
@@ -106,7 +112,33 @@ func (p profile) postTimed(ctx context.Context, path string, v any, received *ti
 	return io.ReadAll(io.LimitReader(resp.Body, 3500000))
 }
 func (p profile) bindingState(ctx context.Context) (string, error) {
-	raw, err := p.postContext(ctx, "commerce/binding-state", map[string]string{"device": p.Device})
+	// Only this read-only lookup is safe to replay. Never replay invite or unlink.
+	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	defer cancel()
+	payload := map[string]string{"device": p.Device}
+	raw, err := p.postContext(ctx, "commerce/binding-state", payload)
+	interrupted := func(e error) bool { return errors.Is(e, io.EOF) || errors.Is(e, io.ErrUnexpectedEOF) }
+	if interrupted(err) {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+		transport := accountHTTP.Transport
+		if transport == nil {
+			transport = http.DefaultTransport
+		}
+		if tr, ok := transport.(*http.Transport); ok {
+			fresh := tr.Clone()
+			defer fresh.CloseIdleConnections()
+			transport = fresh
+		}
+		retry := &http.Client{Transport: transport, CheckRedirect: accountHTTP.CheckRedirect, Timeout: accountHTTP.Timeout}
+		raw, err = p.postUsing(ctx, "commerce/binding-state", payload, nil, retry)
+		if interrupted(err) {
+			return "", errors.New("核对绑定时连接中断，请重新生成绑定码。若多次出现，请检查代理或切换网络。")
+		}
+	}
 	if err != nil {
 		return "", err
 	}
@@ -133,9 +165,21 @@ func (p profile) process(ctx context.Context, h *host, peer *peerSession, raw []
 	var req struct {
 		packet
 		RelayDenied string `json:"relayDenied"`
+		AccountJoin bool   `json:"accountJoin"`
 	}
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return err
+	}
+	if req.AccountJoin {
+		wrapped, e := p.joinReply(req.ID, req.Data)
+		if e != nil {
+			return nil
+		}
+		_, e = p.postContext(ctx, "devices/"+p.Device+"/reply", packet{req.ID, wrapped})
+		if e == accountStatusError(http.StatusGone) {
+			return nil
+		}
+		return e
 	}
 	block, err := aes.NewCipher(p.Key)
 	if err != nil {
@@ -405,4 +449,16 @@ func compactRelayStill(reply object, digest []byte) {
 	if bytes.Equal(sum[:], digest) {
 		frame["jpeg"] = []byte{}
 	}
+}
+
+func (p profile) joinReply(id string, der []byte) ([]byte, error) {
+	if len(der) != 270 || len(p.Key) != 32 || len(id) != 36 {
+		return nil, errors.New("invalid join")
+	}
+	pub, err := x509.ParsePKCS1PublicKey(der)
+	if err != nil || pub.N.BitLen() != 2048 || pub.E != 65537 {
+		return nil, errors.New("invalid public key")
+	}
+	prefix := strings.ToLower(p.Device + "/" + id + "/")
+	return rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, append([]byte(prefix), p.Key...), nil)
 }

@@ -23,7 +23,7 @@ func TestFirstCaptureBudget(t *testing.T) {
 			t.Fatal("named monitor escaped")
 		}
 	}
-	if captureStartup("$display-2", false) != 6*time.Second {
+	if captureStartup("$display-2", false) >= 4*time.Second {
 		t.Fatal("no compatible backup")
 	}
 	for _, compat := range []bool{false, true} {
@@ -60,7 +60,7 @@ func TestCaptureHintBudget(t *testing.T) {
 
 func TestSilentWindowCompatibility(t *testing.T) {
 	target := "123/ff"
-	if captureStartup(target, false)+captureStartup(target, true) > 3500*time.Millisecond {
+	if captureStartup(target, false)+captureStartup(target, true)+1800*time.Millisecond >= 5*time.Second {
 		t.Fatal("no time for a final same-window frame")
 	}
 	for _, id := range []string{mainDisplay, "$display-2", "", target} {

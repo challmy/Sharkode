@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"sharkode/peer"
 	"strconv"
@@ -55,6 +56,7 @@ var panelScript string
 func localPanel(cloud *profile, h *host) (string, error) {
 	type card struct{ QR, Link string }
 	var mu sync.Mutex
+	var dshBusy bool
 	var worker, binder context.CancelFunc
 	var workers sync.WaitGroup
 	var invitation *url.URL
@@ -293,10 +295,17 @@ func localPanel(cloud *profile, h *host) (string, error) {
 		json.NewEncoder(w).Encode(n)
 	})
 	mux.HandleFunc("GET "+path+"/revision", func(w http.ResponseWriter, r *http.Request) {
+		var check, detail, audio string
+		if r.URL.Query().Get("sky") == "1" {
+			check, detail = skyDiagnostics()
+			if h.sky.enabled() {
+				audio = h.sky.audioStatus(time.Now())
+			}
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		label, tone := presence()
-		json.NewEncoder(w).Encode(map[string]any{"revision": revision, "status": panelText(language, label), "tone": tone, "bound": cloud != nil, "privacy": h.privacySettings(), "pilotLast": h.sky.pilot.lastStatus()})
+		json.NewEncoder(w).Encode(map[string]any{"revision": revision, "status": panelText(language, label), "tone": tone, "bound": cloud != nil, "privacy": h.privacySettings(), "pilotLast": h.sky.pilot.lastStatus(), "skyCheck": check, "skyDetail": detail, "skyAudio": audio})
 	})
 	mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -319,6 +328,64 @@ func localPanel(cloud *profile, h *host) (string, error) {
 				return
 			}
 			switch r.PostFormValue("action") {
+			case "topics-import", "topics-stop":
+				enable := r.PostFormValue("action") == "topics-import"
+				if enable && (cloud == nil || !cloud.Allowed || !sharingPreference("canvas-allowed")) {
+					http.Error(w, "请先授权 Canvas。", 409)
+					return
+				}
+				mu.Unlock()
+				err := h.setTopics(r.Context(), enable)
+				mu.Lock()
+				if err != nil {
+					http.Error(w, err.Error(), 409)
+					return
+				}
+				revision++
+				http.Redirect(w, r, path+"?page=settings#canvas", http.StatusSeeOther)
+				return
+			case "gravity-refresh":
+				http.Redirect(w, r, path+"?page=settings#canvas", http.StatusSeeOther)
+				return
+			case "gravity-install":
+				if cloud == nil || !cloud.Allowed || !sharingPreference("canvas-allowed") || !sharingPreference(canvasExtra) || !sharingPreference(canvasHistory) || !sharingPreference(canvasACP) || !sharingPreference(canvasACPWrite) {
+					http.Error(w, "请先允许 Canvas 正文共享和 ACP 发送。", 409)
+					return
+				}
+				if err := installGravity(); err != nil {
+					http.Error(w, err.Error(), 409)
+					return
+				}
+				enabled := true
+				if _, err := panelSwitch(gravityContinue, &enabled); err != nil {
+					http.Error(w, "无法保存设置", 500)
+					return
+				}
+				revision++
+				http.Redirect(w, r, path+"?page=settings#canvas", http.StatusSeeOther)
+				return
+			case "dsh-enable", "dsh-remove":
+				enable := r.PostFormValue("action") == "dsh-enable"
+				if enable && (cloud == nil || !cloud.Allowed || !sharingPreference("canvas-allowed") || !sharingPreference(canvasACP) || !sharingPreference(canvasACPWrite)) {
+					http.Error(w, "请先授权 Canvas 和 ACP 文字续聊。", 409)
+					return
+				}
+				if dshBusy {
+					http.Error(w, "正在配置插件，请稍候。", 409)
+					return
+				}
+				dshBusy = true
+				mu.Unlock()
+				reason := configureHarness(r.Context(), enable)
+				mu.Lock()
+				dshBusy = false
+				if reason != "" {
+					http.Error(w, reason, 409)
+					return
+				}
+				revision++
+				http.Redirect(w, r, path+"?page=settings#canvas", http.StatusSeeOther)
+				return
 			case "open-update", "vb-download":
 				target := productionServer + "/#downloads"
 				if r.PostFormValue("action") == "vb-download" {
@@ -335,10 +402,16 @@ func localPanel(cloud *profile, h *host) (string, error) {
 					w.WriteHeader(500)
 					return
 				}
+				if r.PostFormValue("action") == "vb-download" {
+					if base, err := languageFile(); err == nil {
+						_ = os.MkdirAll(filepath.Dir(base), 0700)
+						_ = os.WriteFile(base+".sky-setup", nil, 0600)
+					}
+				}
 				go cmd.Wait()
 				w.WriteHeader(204)
 				return
-			case "canvas-allowed", canvasExtra, canvasClaude, canvasHistory, canvasACP, canvasACPWrite, "canvas-consent":
+			case "canvas-allowed", gravityContinue, canvasExtra, canvasChatWrite, canvasClaude, canvasCherry, canvasEditors, canvasHistory, canvasACP, canvasACPWrite:
 				if cloud == nil || !cloud.Allowed {
 					w.WriteHeader(409)
 					return
@@ -355,25 +428,25 @@ func localPanel(cloud *profile, h *host) (string, error) {
 						return
 					}
 				}
-				prompt := key == "canvas-consent"
-				if prompt {
-					if !canvasConsentPending() || !sharingPreference("canvas-allowed") {
-						http.Redirect(w, r, path, http.StatusSeeOther)
+				if key == "canvas-allowed" && !next {
+					_ = h.setTopics(r.Context(), false)
+				}
+				if key == canvasChatWrite && next && (!sharingPreference(canvasExtra) || !sharingPreference("canvas-allowed")) {
+					w.WriteHeader(409)
+					return
+				}
+				if (key == canvasExtra || key == "canvas-allowed") && !next {
+					if _, err := panelSwitch(canvasChatWrite, &next); err != nil {
+						w.WriteHeader(500)
 						return
 					}
-					key = canvasExtra
-					next = next && r.PostFormValue("choice") == "allow"
 				}
 				if _, err := panelSwitch(key, &next); err != nil {
 					http.Error(w, panelText(language, "无法保存设置"), 500)
 					return
 				}
 				revision++
-				if prompt {
-					http.Redirect(w, r, path, http.StatusSeeOther)
-					return
-				}
-				http.Redirect(w, r, path+"?page=settings#connection", http.StatusSeeOther)
+				http.Redirect(w, r, path+"?page=settings#canvas", http.StatusSeeOther)
 				return
 			case "temporary-mapping", "initial-mapping":
 				name := r.PostFormValue("action")
@@ -435,7 +508,7 @@ func localPanel(cloud *profile, h *host) (string, error) {
 				}
 				h.sky.set(r.PostFormValue("enabled") == "true")
 				revision++
-				http.Redirect(w, r, path+"?page=settings#voice", http.StatusSeeOther)
+				http.Redirect(w, r, path+"?page=settings#sky", http.StatusSeeOther)
 				return
 			case "privacy":
 				if cloud == nil {
@@ -448,6 +521,20 @@ func localPanel(cloud *profile, h *host) (string, error) {
 				}
 				revision++
 				http.Redirect(w, r, path+"?page=settings#connection", http.StatusSeeOther)
+				return
+			case smartWindowFilter:
+				value := r.PostFormValue("enabled")
+				if value != "true" && value != "false" {
+					http.Error(w, "invalid enabled", http.StatusBadRequest)
+					return
+				}
+				next := value == "true"
+				if _, err := panelSwitch(smartWindowFilter, &next); err != nil {
+					http.Error(w, panelText(language, "无法保存设置"), http.StatusInternalServerError)
+					return
+				}
+				revision++
+				http.Redirect(w, r, path+"?page=settings", http.StatusSeeOther)
 				return
 			case "keep-running":
 				next := r.PostFormValue("enabled") == "true"
@@ -665,21 +752,25 @@ func localPanel(cloud *profile, h *host) (string, error) {
 		label, tone := presence()
 		var out bytes.Buffer
 		err := tmpl.Execute(&out, struct {
-			Status, Tone                                                                                                                                                                            string
-			Language                                                                                                                                                                                string
-			Languages                                                                                                                                                                               []struct{ Code, Name string }
-			View                                                                                                                                                                                    string
-			Card                                                                                                                                                                                    *card
-			Mark, Wordmark, User, Ocean, Script, Error, Computer, CodeID, Wake                                                                                                                      string
-			Revision                                                                                                                                                                                int
-			Privacy                                                                                                                                                                                 privacySettings
-			ExitKeys                                                                                                                                                                                []string
-			CanvasAllowed, CanvasExtra, CanvasClaude, CanvasHistory, CanvasACP, CanvasACPWrite, AskCanvas, SkyAllowed, TemporaryMapping, InitialMapping, Allowed, Animation, KeepRunning, AutoStart bool
-			Version                                                                                                                                                                                 string
-			Lid                                                                                                                                                                                     string
-			Pilot                                                                                                                                                                                   pilotView
+			TopicCount                                                                                                                                                                                                                 int
+			DSHEnabled, DSHFound                                                                                                                                                                                                       bool
+			Status, Tone                                                                                                                                                                                                               string
+			Language                                                                                                                                                                                                                   string
+			Languages                                                                                                                                                                                                                  []struct{ Code, Name string }
+			View                                                                                                                                                                                                                       string
+			Card                                                                                                                                                                                                                       *card
+			Mark, Wordmark, User, Ocean, Script, Error, Computer, CodeID, Wake                                                                                                                                                         string
+			Revision                                                                                                                                                                                                                   int
+			Privacy                                                                                                                                                                                                                    privacySettings
+			ExitKeys                                                                                                                                                                                                                   []string
+			CanvasAllowed, CanvasExtra, CanvasChatWrite, CanvasClaude, CanvasCherry, CanvasEditors, CanvasHistory, CanvasACP, CanvasACPWrite, SkyAllowed, TemporaryMapping, InitialMapping, Allowed, Animation, KeepRunning, AutoStart bool
+			Version                                                                                                                                                                                                                    string
+			Lid                                                                                                                                                                                                                        string
+			Pilot                                                                                                                                                                                                                      pilotView
+			SmartWindowFilter                                                                                                                                                                                                          bool
+			Gravity                                                                                                                                                                                                                    gravityPanel
 		}{
-			panelText(language, label), tone, language, panelLanguages, view, selected, base64.StdEncoding.EncodeToString(brandMark), base64.StdEncoding.EncodeToString(wordmark), user, path + "/ocean", path + "/watch.js", problem, h.name, codeID, wakeMode, revision, h.privacySettings(), privacyExitKeys, sharingPreference("canvas-allowed"), sharingPreference(canvasExtra), sharingPreference(canvasClaude), sharingPreference(canvasHistory), sharingPreference(canvasACP), sharingPreference(canvasACPWrite), allowed && view == "" && canvasConsentPending(), h.sky.enabled(), temporaryMapping, initialMapping, allowed, animation, keepRunning, view == "settings" && autoStartEnabled(), localReleaseLabel(), activeLidLabel(view), h.sky.pilot.view(cloud),
+			h.topicCount(), view == "settings" && pluginEnabled(), view == "settings" && harnessExe() != "", panelText(language, label), tone, language, panelLanguages, view, selected, base64.StdEncoding.EncodeToString(brandMark), base64.StdEncoding.EncodeToString(wordmark), user, path + "/ocean", path + "/watch.js", problem, h.name, codeID, wakeMode, revision, h.privacySettings(), privacyExitKeys, sharingPreference("canvas-allowed"), sharingPreference(canvasExtra), sharingPreference(canvasChatWrite), sharingPreference(canvasClaude), sharingPreference(canvasCherry), sharingPreference(canvasEditors), sharingPreference(canvasHistory), sharingPreference(canvasACP), sharingPreference(canvasACPWrite), h.sky.enabled(), temporaryMapping, initialMapping, allowed, animation, keepRunning, view == "settings" && autoStartEnabled(), localReleaseLabel(), activeLidLabel(view), h.sky.pilot.view(cloud), view == "settings" && pickerMode() == smartWindows, gravityPanelState(),
 		})
 		if err != nil {
 			http.Error(w, "无法显示 Sharkode 界面，请关闭并重新打开应用。", 500)
@@ -696,11 +787,22 @@ func localPanel(cloud *profile, h *host) (string, error) {
 var updated bool
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == skyGuardArg {
+		runSkyGuard()
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "--canvas-cherry-acp" {
+		runCherryBridge(os.Stdin, os.Stdout)
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--apply-update" {
 		if err := applyStagedUpdate(); err != nil {
 			showStartupError(err)
 		}
 		return
+	}
+	if pluginEnabled() {
+		_ = syncCanvasBundle(bundleRoot(), false)
 	}
 	flag.BoolVar(&updated, "updated", false, "Clean up the completed desktop update")
 	forget := flag.Bool("forget-account", false, "Revoke the stored account pairing on this PC")
@@ -735,6 +837,10 @@ func main() {
 	defer release()
 
 	defer restoreLid(true)
+	// Verify the bundled encoder concurrently with profile loading. No screen access.
+	if d, ok := device.(videoDesktop); ok {
+		go d.videoReady()
+	}
 	h := newHost(device)
 	cloud, err := readProfile()
 	if err != nil {
@@ -745,6 +851,15 @@ func main() {
 	if err != nil {
 		showStartupError(err)
 		return
+	}
+	if base, e := languageFile(); e == nil {
+		marker := base + ".sky-setup"
+		if info, e := os.Lstat(marker); e == nil && info.Mode().IsRegular() {
+			_ = os.Remove(marker)
+			if cloud != nil && cloud.Allowed && time.Since(info.ModTime()) < 24*time.Hour {
+				panel += "?page=settings#sky"
+			}
+		}
 	}
 	if err := runDesktopWindow(panel); err != nil {
 		showStartupError(err)

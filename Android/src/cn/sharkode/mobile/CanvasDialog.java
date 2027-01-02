@@ -164,7 +164,14 @@ final class CanvasDialog extends Dialog {
         if(!q.has("text"))q.put("text","");
         if(!q.has("id"))q.put("id",UUID.randomUUID().toString().toUpperCase(Locale.ROOT));
         if(!op.equals("list"))q.put("session",session);
-        if(op.equals("send"))files.upload(q);
+        if(op.equals("send")){
+            // Upload errors happen before the message is submitted to the host.
+            try{files.upload(q);}
+            catch(Exception e){
+                String reason=files.cancelled?"已停止上传，附件已保留":e instanceof HostClient.Rejected?e.getMessage():"附件上传失败，未发送";
+                return Main.obj("receipt","rejected","reason",reason);
+            }
+        }
         JSONObject r=host.handle("remote",Main.obj("chat",Main.obj("_0",q)));
         if(!r.has("agentPage"))throw new HostClient.Rejected("请更新电脑端并开启 Canvas。");
         if(op.equals("list")){
@@ -180,7 +187,56 @@ final class CanvasDialog extends Dialog {
         if(page.has("thread")){JSONObject room=page.getJSONObject("thread");room.put("key",handle(room.getString("id")));}
         return page;
     }
+    static final int EXPORT=1497;
+    String exportText;
+    void exported(android.content.Intent result){
+        String text=exportText;exportText=null;
+        if(!active()||text==null||result==null||result.getData()==null||!"content".equals(result.getData().getScheme()))return;
+        draftIO.execute(()->{
+            try(OutputStream writer=app.getContentResolver().openOutputStream(result.getData(),"wt")){
+                writer.write(text.getBytes(StandardCharsets.UTF_8));
+            }catch(Exception e){js("warn('导出失败')");return;}
+            js("warn('已导出成果')");
+        });
+    }
     final class Bridge {
+        @JavascriptInterface public void artifacts(String op,String raw){
+            if(closed||raw==null||raw.length()>2100000)return;
+            draftIO.execute(()->{try{
+                String key="canvas.artifacts."+handle(owner+"/"+host.deviceId());
+                JSONObject prior=Session.read(app,key);
+                JSONArray list=prior==null?new JSONArray():prior.getJSONArray("items");
+                String notice="";
+                if("save".equals(op)||"remove".equals(op)){
+                    JSONObject item=new JSONObject(raw);
+                    boolean add="save".equals(op);
+                    JSONArray next=new JSONArray();
+                    if(add)next.put(item);
+                    for(int i=0;i<list.length();i++){
+                        JSONObject row=list.getJSONObject(i);
+                        if(!row.getString("thread").equals(item.getString("thread"))||!row.getString("id").equals(item.getString("id")))next.put(row);
+                    }
+                    if(next.length()>100||next.toString().getBytes(StandardCharsets.UTF_8).length>2000000){
+                        js("warn('本机收藏空间不足，请先导出并移除部分成果')");return;
+                    }
+                    Session.save(app,key,Main.obj("items",next));
+                    list=next;notice=add?"已存为成果":"已移除收藏";
+                }
+                js("shelfLoaded("+list+","+JSONObject.quote(notice)+")");
+            }catch(Exception e){js("warn('无法读写本机收藏，请重试')");}});
+        }
+        @JavascriptInterface public void exportArtifact(String text,String ext){
+            app.main.post(()->{
+                if(!active()||asleep||text==null||text.isEmpty()||exportText!=null)return;
+                android.content.Intent intent=new android.content.Intent(android.content.Intent.ACTION_CREATE_DOCUMENT);
+                intent.addCategory(android.content.Intent.CATEGORY_OPENABLE);
+                intent.setType("text/plain");
+                intent.putExtra(android.content.Intent.EXTRA_TITLE,"Canvas-"+System.currentTimeMillis()+("md".equals(ext)?".md":".txt"));
+                exportText=text;
+                try{app.startActivityForResult(intent,EXPORT);}catch(Exception e){exportText=null;js("warn('无法打开文件选择器')");}
+            });
+        }
+
         @JavascriptInterface public String linePosition(String text){
             try{
                 byte[] bytes=text.getBytes(StandardCharsets.UTF_8);
@@ -196,19 +252,24 @@ final class CanvasDialog extends Dialog {
             });
         });}
         @JavascriptInterface public boolean arrival(){return arrival&&android.animation.ValueAnimator.areAnimatorsEnabled();}
-        @JavascriptInterface public void saveDraft(String thread,String text){
-            if(thread.isEmpty()||text.length()>64000)return;
+        @JavascriptInterface public void saveDraft(String thread,String text,String request,int ticket){
             draftIO.execute(()->{try{
+                if(thread.isEmpty()||text.length()>64000||request.length()>64)throw new IOException();
                 String key=draftKey(thread);
-                if(text.isEmpty())TaskAlerts.prefs(app).edit().remove(key).apply();
-                else Session.save(app,key,Main.obj("text",text));
-            }catch(Exception e){js("warn('草稿暂时无法保存')");}});
+                if(text.isEmpty()&&request.isEmpty())TaskAlerts.prefs(app).edit().remove(key).apply();
+                else Session.save(app,key,Main.obj("text",text,"request",request),ticket!=0);
+                if(ticket!=0)js("reply("+ticket+",true,null)");
+            }catch(Exception e){
+                if(ticket!=0)js("reply("+ticket+",null,'草稿暂时无法保存，未发送')");
+                else js("warn('草稿暂时无法保存')");
+            }});
         }
         @JavascriptInterface public void readDraft(String thread,int stamp){
             draftIO.execute(()->{try{
                 JSONObject state=Session.read(app,draftKey(thread));
-                if(state!=null)js("restoreDraft("+stamp+","+JSONObject.quote(state.optString("text"))+")");
-            }catch(Exception ignored){}});
+                if(state==null)state=new JSONObject();
+                js("restoreDraft("+stamp+","+JSONObject.quote(state.optString("text"))+","+JSONObject.quote(state.optString("request"))+")");
+            }catch(Exception e){js("restoreDraft("+stamp+",null)");}});
         }
         @JavascriptInterface public void remoteWindow(){app.main.post(()->{
             if(!active())return;

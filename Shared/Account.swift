@@ -144,8 +144,8 @@ struct CloudAccount: Codable {
         guard let url = parts.url else { throw LinkError("服务器地址无效。") }
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "POST"; request.httpBody = data
-        if path.hasSuffix("/pull") { request.setValue("1", forHTTPHeaderField:"X-Sharkode-Upload-Meter") }
-        if path.hasPrefix("private-relay/") || path.hasSuffix("/pull") || path.hasSuffix("/call") || videoRoute != nil {
+        if path.hasSuffix("/pull") { request.setValue("1", forHTTPHeaderField:"X-Sharkode-Upload-Meter"); request.setValue("1", forHTTPHeaderField:"X-Sharkode-Join") }
+        if path.hasPrefix("private-relay/") || path.hasSuffix("/pull") || path.hasSuffix("/call") || path.hasSuffix("/join") || videoRoute != nil {
             request.setValue(Self.routeClient, forHTTPHeaderField:"X-Sharkode-Client")
             #if os(macOS) && canImport(SharkPeer)
             request.setValue("yes", forHTTPHeaderField:"X-Sharkode-Peer")
@@ -170,6 +170,8 @@ struct CloudAccount: Codable {
         }
         switch (response as? HTTPURLResponse)?.statusCode {
         case 200, 202, 204: return body
+        case 403 where (try? JSONDecoder().decode([String:String].self, from:body))?["state"] == "account_disabled":
+            throw LinkError("账号已停用。如有疑问，请访问 gateway.example.invalid/support/ 联系支持。")
         case 503 where String(decoding: body, as: UTF8.self).contains("email_login_disabled"): throw LinkError("邮箱注册与登录当前不可用，请使用 Apple 继续。")
         case 503 where String(decoding: body, as: UTF8.self).contains("mail_unavailable"): throw LinkError("邮箱验证码暂时无法发送，请稍后再试或使用 Apple 继续。")
         case 422: throw LinkError("验证码无效或已过期，请重新获取。")
@@ -181,6 +183,7 @@ struct CloudAccount: Codable {
             if let reason=RelayRestriction(rawValue:String(decoding:body,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)){throw reason}
             throw LinkError("暂时无法使用画面中转。")
         case 412: throw LinkError("请更新 Sharkode 后再连接。")
+        case 426 where path.hasSuffix("/join"): throw LinkError("请先更新电脑端 Sharkode，即可直接连接。")
         case 426 where attachment: throw LinkError("请更新电脑端后再上传文件。")
         case 402 where path=="commerce/meter": throw RemoteRejection(reason:"Core 和 Canvas 共用的发送次数已用完，请在设置中查看会员与次数。")
         case 402 where path=="commerce/upload-meter": throw RemoteRejection(reason:"今日免费文件上传次数已用完，明天再试或开通 Pro。")
@@ -226,7 +229,49 @@ enum RelayRestriction: String, LocalizedError, Identifiable {
     var errorDescription:String? { "暂时无法直连电脑，请切换网络后重试。" }
 }
 
+// The authenticated server marks account joins only on the host pull lane.
+// RSA keys are per attempt, in memory. The directory never contains key material.
+enum AccountJoin {
+    static let invalid = LinkError("无法同步电脑连接信息，请重新选择电脑。")
+    static func prefix(_ device:UUID,_ id:UUID)->Data {
+        Data((device.uuidString+"/"+id.uuidString+"/").lowercased().utf8)
+    }
+    static func makeKey() throws -> SecKey {
+        let attrs:[CFString:Any] = [kSecAttrKeyType:kSecAttrKeyTypeRSA,kSecAttrKeySizeInBits:2048]
+        guard let key=SecKeyCreateRandomKey(attrs as CFDictionary,nil) else {throw invalid}
+        return key
+    }
+    static func request(_ key:SecKey,id:UUID)throws->CloudPacket {
+        guard let pub=SecKeyCopyPublicKey(key),let data=SecKeyCopyExternalRepresentation(pub,nil) as Data?,data.count==270 else {throw invalid}
+        return CloudPacket(id:id,data:data)
+    }
+    static func answer(_ request:CloudPacket,device:UUID,secret:Data)throws->CloudPacket {
+        let attrs:[CFString:Any] = [kSecAttrKeyType:kSecAttrKeyTypeRSA,kSecAttrKeyClass:kSecAttrKeyClassPublic,kSecAttrKeySizeInBits:2048]
+        guard request.accountJoin==true,request.data.count==270,secret.count==32,
+              let pub=SecKeyCreateWithData(request.data as CFData,attrs as CFDictionary,nil),SecKeyGetBlockSize(pub)==256,
+              let data=SecKeyCreateEncryptedData(pub,.rsaEncryptionOAEPSHA256,(prefix(device,request.id)+secret) as CFData,nil) as Data? else {throw invalid}
+        return CloudPacket(id:request.id,data:data)
+    }
+    static func recover(_ reply:CloudPacket,key:SecKey,device:UUID,id:UUID)throws->Data {
+        let start=prefix(device,id)
+        guard reply.id==id,reply.data.count==256,
+              let plain=SecKeyCreateDecryptedData(key,.rsaEncryptionOAEPSHA256,reply.data as CFData,nil) as Data?,
+              plain.count==start.count+32,plain.starts(with:start) else {throw invalid}
+        return Data(plain.suffix(32))
+    }
+    static func connect(_ account:CloudAccount,device:UUID) async throws -> Pairing {
+        let id=UUID(),key=try makeKey()
+        let req=try request(key,id:id)
+        let raw=try await account.post("devices/"+device.uuidString.lowercased()+"/join",data:JSONEncoder().encode(req))
+        let secret=try recover(JSONDecoder().decode(CloudPacket.self,from:raw),key:key,device:device,id:id)
+        var pair=Pairing(host:account.serviceHost,port:account.port,secret:secret)
+        pair.device=device
+        return pair
+    }
+}
+
 struct CloudPacket: Codable {
+    var accountJoin:Bool? = nil
     var relayDenied: String?
     let id: UUID
     let data: Data
@@ -613,6 +658,12 @@ enum CloudDevice {
                 status("手机可连接")
                 guard !raw.isEmpty else { continue }
                 let packet = try JSONDecoder().decode(CloudPacket.self, from: raw)
+                if packet.accountJoin == true {
+                    let wrapped=try AccountJoin.answer(packet,device:device,secret:pairing.secret)
+                    try Task.checkCancellation()
+                    _ = try await account.post(path+"/reply",data:JSONEncoder().encode(wrapped))
+                    continue
+                }
                 let call = try packet.open(CloudCall.self, pairing: pairing, direction: "call")
                 let now = await account.signalNow()
                 let reply: Reply

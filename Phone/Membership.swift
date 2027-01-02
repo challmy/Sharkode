@@ -62,21 +62,32 @@ enum StoreDelivery {
         return Bundle.main.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt" ? "commerce/sandbox-status" : "commerce/status"
         #endif
     }
-    static func receive(_ result: VerificationResult<StoreKit.Transaction>, account: CloudAccount) async throws {
+    static func receive(_ result: VerificationResult<StoreKit.Transaction>, account: CloudAccount, restoring: Bool = false) async throws {
         guard case .verified(let transaction) = result else { throw LinkError("Apple 交易校验未通过。") }
         guard ProCatalog.supported.contains(transaction.productID) else { return }; guard transaction.environment != .xcode else { throw LinkError("Local StoreKit transaction") }
-        _ = try await account.post(transaction.environment == .sandbox ? "commerce/sandbox-verify" : "commerce/verify",data:JSONEncoder().encode(["JWS":result.jwsRepresentation]))
+        let prefix = transaction.environment == .sandbox ? "commerce/sandbox-" : "commerce/"
+        _ = try await account.post(prefix + (restoring ? "restore" : "verify"), data: JSONEncoder().encode(["JWS": result.jwsRepresentation]))
         await transaction.finish()
     }
-    static func restoreCurrent(account:CloudAccount, token:UUID, product:String? = nil) async throws -> Bool {
+    // Only a user-initiated restore may ask the server to check a detached order.
+    // A token mismatch by itself is never proof that the current account owns it.
+    static func restorePurchases(account: CloudAccount, afterCheckout: (token: UUID, product: String)? = nil) async throws -> Bool {
         var restored = false
+        var failed = false
         for await result in StoreKit.Transaction.currentEntitlements {
-            guard case .verified(let tx) = result, ProCatalog.supported.contains(tx.productID),
-                  product == nil || tx.productID == product,
-                  tx.appAccountToken == nil || tx.appAccountToken == token else { continue }
-            try await receive(result, account:account)
-            restored = true
+            guard case .verified(let tx) = result else { failed = true; continue }
+            guard ProCatalog.supported.contains(tx.productID), tx.environment != .xcode else { continue }
+            if let afterCheckout {
+                guard tx.productID == afterCheckout.product,
+                      tx.appAccountToken == nil || tx.appAccountToken == afterCheckout.token else { continue }
+            }
+            try Task.checkCancellation()
+            do {
+                try await receive(result, account: account, restoring: afterCheckout == nil)
+                restored = true
+            } catch { failed = true }
         }
+        if failed { throw LinkError("未能核验全部购买，请用原 Apple 登录方式重试，或在「提交反馈」附上订单。请勿重复付款。") }
         return restored
     }
     static func observe(account:CloudAccount) async {
@@ -392,17 +403,17 @@ struct MembershipView: View {
                         guard checkout.begin(.restore,owner:status.AppAccountToken) else { return }
                         Task {
                             do {
-                                if try await StoreDelivery.restoreCurrent(account:account, token:status.AppAccountToken) {
+                                if try await StoreDelivery.restorePurchases(account:account) {
                                     checkout.finish("购买记录已同步",refresh:true)
                                     return
                                 }
                                 try await AppStore.sync()
-                                let found = try await StoreDelivery.restoreCurrent(account:account, token:status.AppAccountToken)
+                                let found = try await StoreDelivery.restorePurchases(account:account)
                                 checkout.finish(found ? "购买记录已同步" : "没有找到可恢复的购买记录。",refresh:true)
                             } catch StoreKitError.userCancelled { checkout.finish("操作已取消。") }
-                            catch { checkout.finish("未能同步购买记录。请确认 App Store 账户并稍后重试，无需重复购买。") }
+                            catch { checkout.finish("未能核验全部购买，请用原 Apple 登录方式重试，或在「提交反馈」附上订单。请勿重复付款。", refresh:true) }
                         }
-                    }.disabled(busy || loading || !status.StoreReady)
+                    }.disabled(busy || loading)
                 }
             } else if loading {
                 StationLoading(label:"正在读取权益",inline:true)
@@ -518,7 +529,7 @@ struct MembershipView: View {
                     if owned.appAccountToken == token {
                         try await StoreDelivery.receive(entitlement,account:account)
                         checkout.finish("购买记录已同步",refresh:true)
-                    } else { checkout.finish("此 Apple 账户已买断，请切换到原 Sharkode 账号恢复购买。") }
+                    } else { checkout.finish("此 Apple 账户已买断，请使用原登录方式并点「恢复购买」。") }
                     return
                 }
                 try await reserve(cancel:false)
@@ -544,7 +555,7 @@ struct MembershipView: View {
             }
         } catch StoreKitError.userCancelled { try? await reserve(cancel:true);checkout.finish("操作已取消。") }
         catch {
-            if (try? await StoreDelivery.restoreCurrent(account:account, token:token, product:product.id)) == true {
+            if (try? await StoreDelivery.restorePurchases(account: account, afterCheckout: (token, product.id))) == true {
                 purchaseTurn += 1
                     checkout.finish(lifetime ? "永久 Pro 已开通。如有自动续订，请前往「管理 Apple 订阅」关闭续费。" : "权益已到账",refresh:true)
             } else { checkout.finish("未能确认购买结果。请稍后恢复购买，无需重复付款。") }

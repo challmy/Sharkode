@@ -1,20 +1,41 @@
 const panel = document.querySelector("main");
-const canvasConsent=document.getElementById("canvas-consent");
-if(canvasConsent){
- canvasConsent.addEventListener("cancel",event=>{
-  event.preventDefault();
-  canvasConsent.querySelector('button[value="deny"]').click();
- });
- canvasConsent.showModal();
-}
 // Preserve the selected group after settings forms redirect or the host refreshes.
 const tabs = document.querySelectorAll('.segments input[name="tab"]');
-for (const tab of tabs) {
-  if (tab.value === location.hash.slice(1)) tab.checked = true;
-  tab.addEventListener("change", () => {
-    if (tab.checked) { history.replaceState(null, "", "#" + tab.value); window.scrollTo(0,0); }
-  });
+function showSettings(route) {
+  const settings=document.querySelector(".preferences");
+  if(!settings)return;
+  const canvas=route==="canvas" && !!settings.querySelector(".canvas form");
+  settings.toggleAttribute("data-canvas",canvas);
+  const group=["voice","sky","canvas"].includes(route)?"connection":route;
+  for(const tab of tabs)if(tab.value===group)tab.checked=true;
+  if(route==="voice" && document.getElementById("pilot-setup"))document.getElementById("pilot-setup").open=true;
 }
+function routeSettings(route){
+  history.replaceState(null,"","#"+route);
+  showSettings(route);
+  window.scrollTo(0,0);
+}
+showSettings(location.hash.slice(1));
+for(const tab of tabs)tab.addEventListener("click",()=>routeSettings(tab.value));
+document.addEventListener("click",e=>{
+  const link=e.target.closest("button[data-route]");
+  if(link)routeSettings(link.dataset.route);
+});
+window.openSkySetup=()=>{
+ const setup=document.getElementById('sky-setup');
+ if(!setup){
+   if(new URLSearchParams(location.search).get('page')!=='settings')location.assign(location.pathname+'?page=settings#sky');
+   return
+ }
+ showSettings("sky");
+ history.replaceState(null,'','#sky');
+ setup.open=true;
+ setup.scrollIntoView({block:'center'})
+};
+if(location.hash==='#sky')window.openSkySetup();
+document.addEventListener('toggle',e=>{
+ if(e.target.id==='sky-setup'&&!e.target.open&&location.hash==='#sky')history.replaceState(null,'','#connection')
+},true);
 // Update only the active settings group. Keep drafts (especially API keys) in
 // the current DOM, never in history, session storage or a query string.
 let saving=false, generation=0;
@@ -46,6 +67,9 @@ preferences?.addEventListener("submit",async e=>{
   saving=true;generation++;
   form.querySelector(".setting-error")?.remove();
   if(button)button.disabled=true;
+  const pluginLabel=action==="dsh-enable"||action==="dsh-remove"?button?.querySelector("strong"):null;
+  const previousLabel=pluginLabel?.textContent;
+  if(pluginLabel)pluginLabel.textContent="正在配置…";
   try{
     const response=await fetch(location.pathname,{method:"POST",body:data,cache:"no-store"});
     if(!response.ok){
@@ -75,6 +99,12 @@ preferences?.addEventListener("submit",async e=>{
       const sea=template.content.querySelector(".sea");
       if(sea)document.body.prepend(sea);
     }
+    const pilot=fresh.querySelector("#pilot-setup");
+    if(pilot)pilot.open=!!section.querySelector("#pilot-setup")?.open;
+    const sky=fresh.querySelector("#sky-setup");
+    if(sky)sky.open=!!section.querySelector("#sky-setup")?.open;
+    const gravity=fresh.querySelector("#gravity-setup");
+    if(gravity && section.querySelector("#gravity-setup")?.open)gravity.open=true;
     section.replaceChildren(...fresh.childNodes);
     panel.dataset.revision=root.dataset.revision;
     const target=button && Array.from(section.querySelectorAll("button")).find(b=>b.name===button.name && b.value===button.value);
@@ -89,20 +119,48 @@ preferences?.addEventListener("submit",async e=>{
     message.textContent=error.message||"设置未保存，请重试。";
     form.append(message);message.scrollIntoView({block:"nearest"});
   }finally{
+    if(pluginLabel)pluginLabel.textContent=previousLabel;
     if(button)button.disabled=false;
     generation++;saving=false;
   }
+});
+
+// Recheck the integration after the owner returns from Automations. Do not
+// rebuild the whole panel or disturb drafts and scroll positions.
+window.addEventListener('focus',async ()=>{
+  const setup=document.getElementById('gravity-setup');
+  const hint=document.querySelector('.gravity-request');
+  if(saving || (!hint && !setup?.closest('[data-canvas]')))return;
+  const start=generation;
+  try {
+    const response=await fetch(location.pathname+location.search,{cache:'no-store'});
+    if(!response.ok)return;
+    const template=document.createElement('template');
+    template.innerHTML=await response.text();
+    if(saving || generation!==start || template.content.querySelector('main')?.dataset.bound!==panel.dataset.bound)return;
+    if(hint && !template.content.querySelector('.gravity-request'))hint.remove();
+    const fresh=template.content.querySelector('#gravity-setup');
+    if(setup && fresh && setup.querySelector('summary').textContent!==fresh.querySelector('summary').textContent){
+      fresh.open=setup.open;
+      setup.replaceWith(fresh);
+    }
+  } catch {}
 });
 
 let nextCheck=0;
 async function syncPanel() {
   try {
     const start=generation;
-    const res = await fetch(location.pathname + "/revision", {cache:"no-store"});
+    const res = await fetch(location.pathname + "/revision"+(document.getElementById("sky-setup")?.open?"?sky=1":""), {cache:"no-store"});
     if (!res.ok) return;
     const state = await res.json();
     if(saving || generation!==start)return;
     if(document.querySelector("#release-notice button:disabled"))return;
+    if(state.skyCheck&&document.getElementById("sky-progress")){
+      document.getElementById("sky-install").hidden=state.skyCheck!=="audio";
+      const guide={audio:"未检测到唯一可用的 CABLE Input。已安装时请检查重复设备或重启。",input:"未检测到唯一的 CABLE Output 麦克风。请在 Windows 声音设置中检查录音设备是否已启用。",chat:"音频组件已就绪，请打开 ChatGPT。",ready:"请确认已授权传音，且 SkyDive 已选择 CABLE Output 并开启麦克风。"};
+      document.getElementById("sky-progress").textContent=[state.skyAudio,state.skyDetail||guide[state.skyCheck]].filter(Boolean).join(" ");
+    }
     const outcome=document.getElementById("pilot-last");
     if(outcome && outcome.textContent!==state.pilotLast)outcome.textContent=state.pilotLast||"";
     const privacy = document.querySelector("#privacy-keys");
@@ -184,7 +242,7 @@ function offerUpdate(n,notes="",required=false){
 }
 async function releaseCheck(){
  try{
-  if(document.hidden||canvasConsent?.open)return;
+  if(document.hidden)return;
   const r=await fetch(location.pathname+"/update-notice",{cache:"no-store"});
   if(r.status!==200&&r.status!==204)return;
   const notice=r.status===200?await r.json():null;

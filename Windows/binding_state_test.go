@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -73,5 +74,45 @@ func TestBrokenPullReconnectsBeforeOldBackoff(t *testing.T) {
 	start := <-hits
 	if elapsed := (<-hits).Sub(start); elapsed < 200*time.Millisecond || elapsed >= 2*time.Second {
 		t.Fatal(elapsed)
+	}
+}
+
+func TestBindingStateInterrupted(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		failures, status, requests int
+		want                       string
+	}{
+		{"recover", 1, 200, 2, "active"},
+		{"persistent", 2, 200, 2, ""},
+		{"expired", 0, 401, 1, ""},
+		{"expired after retry", 1, 401, 2, ""},
+		{"rate limited", 0, 429, 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var count atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct{ Device string }
+				if json.NewDecoder(r.Body).Decode(&body) != nil || body.Device != "d" || r.Header.Get("Authorization") != "Bearer t" {
+					t.Error("missing binding credentials")
+				}
+				if int(count.Add(1)) <= tc.failures {
+					panic(http.ErrAbortHandler)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"state":"active"}`))
+			}))
+			defer s.Close()
+			got, err := (profile{Server: s.URL, Device: "d", Token: "t"}).bindingState(context.Background())
+			if got != tc.want || int(count.Load()) != tc.requests || (err != nil) != (tc.want == "") {
+				t.Fatalf("state=%q err=%v attempts=%d", got, err, count.Load())
+			}
+			if tc.status != 200 && err != accountStatusError(tc.status) {
+				t.Fatalf("lost status: %v", err)
+			}
+			if tc.failures == 2 && err.Error() != "核对绑定时连接中断，请重新生成绑定码。若多次出现，请检查代理或切换网络。" {
+				t.Fatal(err)
+			}
+		})
 	}
 }

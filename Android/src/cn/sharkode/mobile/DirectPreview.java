@@ -445,6 +445,7 @@ final class DirectPreview {
             if(responsive||automatic&&adapted)pick.put("prioritizeFrames",true);
             chosenQuality=quality;
             if(selection!=null)pick.put("selection",selection);
+            if(windows&&inbox==null&&selection!=null&&"$main-display".equals(target)&&!channel.usingPrivateRelay())pick.put("openingStill",true);
             if(inbox!=null)inbox.select(selection);
             else inbox=new LiveFrames(channel,selection,meter);
             channel.send(pick.toString().getBytes(UTF_8));
@@ -453,6 +454,7 @@ final class DirectPreview {
         }
         JSONObject state=inbox.next();
         if(state!=null){
+            if(state.optBoolean("_openingStill"))return state;
             repairsLeft=2;
             frameDeadline=SystemClock.elapsedRealtime()+4000;
             return state;
@@ -612,6 +614,7 @@ final class DirectPreview {
                 if(reply.has("rejected"))throw new HostClient.Rejected(reply.getJSONObject("rejected").getString("_0"));
                 state=reply.getJSONObject("state").getJSONObject("_0");
             }
+            if(state.optBoolean("_openingStill"))return state;
             if(state.has("frame")){
                 mode.receivedFrame();
                 boolean viaNode=channel.usingPrivateRelay();

@@ -11,16 +11,16 @@ button,select,a{font:inherit;color:inherit}button,a{cursor:pointer}a{text-decora
 main>h2,main>p,main>form{padding:14px 18px;margin:0}main>h2{font-size:18px}.foot details[open]{text-align:left}button:hover,a:hover{filter:brightness(.94)}:focus-visible{outline:2px solid #447dad;outline-offset:3px}
 @media(prefers-reduced-motion:no-preference){button,a,.switch:after{transition:transform .16s,filter .16s}button:active,a:active{transform:scale(.98)}.card{animation:rise .25s ease-out}@keyframes rise{from{transform:translateY(8px);opacity:.5}}}
 
-:is(#release-notice,#canvas-consent){width:min(400px,91vw);border:1px solid #fff9;background:#faf9f5f5;color:inherit;padding:24px;border-radius:24px;box-shadow:0 18px 55px #1a18152e}
-:is(#release-notice,#canvas-consent)::backdrop{background:#28261f38;backdrop-filter:blur(6px)}
-:is(#release-notice,#canvas-consent) h3{font-size:20px;margin:0}:is(#release-notice,#canvas-consent) p{white-space:pre-wrap;overflow-wrap:anywhere}
-:is(#release-notice,#canvas-consent) progress{width:100%;accent-color:#191919}
-:is(#release-notice,#canvas-consent) footer{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
-:is(#release-notice,#canvas-consent) button:first-child{color:#242424;background:#e9e8e4}
-:is(#release-notice,#canvas-consent) button:last-child{background:#191919;color:white}
+#release-notice{width:min(400px,91vw);border:1px solid #fff9;background:#faf9f5f5;color:inherit;padding:24px;border-radius:24px;box-shadow:0 18px 55px #1a18152e}
+#release-notice::backdrop{background:#28261f38;backdrop-filter:blur(6px)}
+#release-notice h3{font-size:20px;margin:0}#release-notice p{white-space:pre-wrap;overflow-wrap:anywhere}
+#release-notice progress{width:100%;accent-color:#191919}
+#release-notice footer{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
+#release-notice button:first-child{color:#242424;background:#e9e8e4}
+#release-notice button:last-child{background:#191919;color:white}
 body:has(.preferences) .sea{opacity:.13}
 .preferences{min-width:0}
-.segments{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding:3px;gap:3px;border-radius:12px;background:#e5e4dfee}
+.segments{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:3px;gap:3px;border-radius:12px;background:#e5e4dfee}
 .segments label{position:relative;display:flex;cursor:pointer}
 .segments input{position:absolute;opacity:0;width:1px;height:1px}
 .segments span{flex:1;display:grid;place-items:center;padding:7px 4px;border-radius:9px;text-align:center;color:#595955;font-size:13px;overflow-wrap:anywhere}
@@ -28,7 +28,7 @@ body:has(.preferences) .sea{opacity:.13}
 .segments :checked+span{background:#fff;color:#191919;box-shadow:0 1px 4px #332e221c;font-weight:600}
 .segments :focus-visible+span{outline:2px solid #447dad}
 .preferences>section{display:none}
-.preferences:has([value=general]:checked) .general,.preferences:has([value=connection]:checked) .connection,.preferences:has([value=voice]:checked) .voice,.preferences:has([value=account]:checked) .account{display:block}
+.preferences:has([value=general]:checked) .general,.preferences:has([value=connection]:checked):not([data-canvas])>:is(.connection,.voice),.preferences:has([value=connection]:checked)[data-canvas]>.canvas,.preferences:has([value=account]:checked) .account{display:block}
 .preferences h2{margin:17px 7px 7px;font-size:13px;font-weight:600;color:#464640}
 .setting-label{display:flex;align-items:center;gap:9px;min-width:0;overflow-wrap:anywhere}
 .setting-label svg,.setting-label img{width:18px;height:18px;flex:none;opacity:.82}
@@ -101,6 +101,19 @@ main:has(.preferences) header .wordmark{width:106px}
 .voice button[value=enable]{background:#191919;color:white}
 .voice button[value=stop],.voice button[value=forget]{color:#99362c}
 .voice .setting-error,.preferences .setting-error{color:#a32620;font-size:13px;background:#ffeee8;border-radius:10px;padding:9px;flex-basis:100%}
+.voice article{padding:0 14px;margin-top:0;border:0}
+.voice article:first-child{border-radius:15px 15px 0 0;margin-top:12px}
+.voice article+article{border-top:1px solid #25252514;border-radius:0 0 15px 15px}
+.voice article>details>summary{padding:13px 0;margin:0;border:0;font-size:14px}
+.voice article>details[open]{padding-bottom:12px}
+.voice small,.canvas-status{float:right;color:#686863;background:none;font-size:12px;font-weight:400}
+.canvas-back{color:#2460a1;background:none;padding:12px 4px 0;font-size:13px}
+#gravity-setup{border-top:1px solid #24221f1c}
+#gravity-setup>summary{cursor:pointer;padding:13px 0;font-size:14px;font-weight:500}
+#gravity-setup[open]{padding-bottom:8px}
+#gravity-setup form{margin-left:14px}
+#gravity-setup .preference p{flex:1;margin:4px 8px 4px 0}
+.gravity-request{font-size:12px;text-align:center;color:#2460a1}
 </style><body>{{if .Animation}}<iframe class="sea" src="{{.Ocean}}" title="" aria-hidden="true" tabindex="-1" sandbox="allow-scripts"></iframe>{{end}}<main data-revision="{{.Revision}}" data-bound="{{if .User}}yes{{else}}no{{end}}">
 <header><img class="mark" src="data:image/png;base64,{{.Mark}}" alt=""><img class="wordmark" src="data:image/png;base64,{{.Wordmark}}" alt="Sharkode"><div class="status"><strong>{{.Computer}}</strong><span class="presence" data-tone="{{.Tone}}">{{.Status}}</span></div>
 {{if eq .View "settings"}}<a class="back" href="?page=home" aria-label="{{tr $.Language "返回"}}"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M11 3 5 9l6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></a>{{else}}<a href="?page=settings" aria-label="{{tr $.Language "设置"}}">⚙</a>{{end}}</header>
@@ -109,6 +122,7 @@ main:has(.preferences) header .wordmark{width:106px}
 {{if .Card}}<section class="card bubble"><a class="back" href="?page=home" aria-label="{{tr $.Language "返回"}}">×</a><div class="ticket-head"><img class="mark" src="data:image/png;base64,{{.Mark}}" alt="">{{tr $.Language "设备绑定码"}} <small>{{.CodeID}}</small></div><img class="qr" src="data:image/png;base64,{{.Card.QR}}" alt="{{tr $.Language "电脑绑定二维码"}}"><div class="foot"><span>{{if .User}}{{tr $.Language "用 Sharkode 扫描"}}{{else}}{{tr $.Language "扫码绑定后自动允许远程连接"}}{{end}}</span><details><summary>{{tr $.Language "配对链接"}}</summary><code>{{.Card.Link}}</code></details></div></section>{{end}}
 {{if .Error}}<p role="alert">{{tr $.Language .Error}}</p><form method="post"><button name="action" value="invite">{{tr $.Language "重新生成绑定码"}}</button></form>{{end}}
 {{if and (not .Card) (not .Error)}}<p role="status">{{tr $.Language "正在准备绑定码…"}}</p>{{end}}{{end}}{{if or (eq .View "unbound") (eq .View "home") (eq .View "") (eq .View "code")}}
+{{if and .User .Allowed .CanvasAllowed .CanvasExtra .CanvasHistory .CanvasACP .CanvasACPWrite .Gravity.Found .Gravity.Enabled (not .Gravity.Ready) (ne .View "code")}}<a class="gravity-request" href="?page=settings#canvas">Antigravity 后台续聊 · {{if .Gravity.Installed}}待启用{{else}}待授权{{end}} ›</a>{{end}}
 <section class="host-actions">{{if .User}}<form method="post"><input type="hidden" name="allow" value="{{if .Allowed}}false{{else}}true{{end}}"><button role="switch" aria-checked="{{.Allowed}}" class="access" name="action" value="toggle">{{tr $.Language "允许远程连接"}}<span class="switch" aria-hidden="true"></span></button></form>{{end}}
 {{if eq .View "code"}}<a class="power" href="?page=home">{{tr $.Language "返回"}}</a>{{else}}<form method="post"><button class="power" name="action" value="invite">{{tr $.Language "绑定设备"}}</button></form>{{end}}</section>{{end}}
 {{if eq .View "settings"}}
@@ -116,7 +130,6 @@ main:has(.preferences) header .wordmark{width:106px}
 <div class="segments" role="radiogroup" aria-label="{{tr $.Language "设置"}}">
 <label><input type="radio" name="tab" value="general" checked><span>{{tr $.Language "通用"}}</span></label>
 <label><input type="radio" name="tab" value="connection"><span>{{tr $.Language "连接与隐私"}}</span></label>
-<label><input type="radio" name="tab" value="voice"><span>{{if eq .Language "zh-Hans"}}语音控制{{else if eq .Language "zh-Hant"}}語音控制{{else}}Voice{{end}}</span></label>
 <label><input type="radio" name="tab" value="account"><span>{{tr $.Language "账号与更新"}}</span></label>
 </div>
 <section class="general">
@@ -141,12 +154,14 @@ main:has(.preferences) header .wordmark{width:106px}
 <div class="preference-group">
 <form method="post" class="preference"><label><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M3 12h18M12 2.5C6.5 6 6.5 18 12 21.5 17.5 18 17.5 6 12 2.5"/></svg><span>{{tr $.Language "语言"}}</span></span> <select name="language">{{range .Languages}}<option lang="{{.Code}}" value="{{.Code}}" {{if eq $.Language .Code}}selected{{end}}>{{.Name}}</option>{{end}}</select></label> <button name="action" value="language">{{tr $.Language "应用"}}</button></form>
 <form method="post" class="preference"><button class="access" role="switch" aria-checked="{{.Animation}}" name="action" value="animation"><span class="setting-label"><img src="data:image/png;base64,{{$.Mark}}" alt=""><span>{{tr $.Language "鲨鱼动画"}}</span></span><span class="switch" aria-hidden="true"></span></button></form>
+<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .SmartWindowFilter}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.SmartWindowFilter}}" name="action" value="smart-window-filter"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18l-7 9v6l-4 2v-8Z"/></svg><span>{{tr $.Language "智能过滤辅助窗口"}}</span></span><span class="switch" aria-hidden="true"></span></button></form>
 </div>
+<p>{{tr $.Language "窗口列表默认隐藏桌面和任务栏。开启后还会隐藏部分辅助窗口。请在手机上刷新列表。"}}</p>
 </section>
 <section class="voice">
 {{if and .User .Allowed}}
-<article><h2>Sharkode Pilot <small>{{if .Pilot.Enabled}}已开启{{else}}未开启{{end}}</small></h2>
-<p>R11 · 系统指令在本机执行，复杂任务交给模型。无需音频驱动。</p>
+<article><details id="pilot-setup"><summary>Sharkode Pilot <small>{{if .Pilot.Enabled}}已开启{{else}}未开启{{end}}</small></summary>
+<p>普通模式和实时模式都可直接使用手机语音。只需配置下方模型并允许手机操作。</p>
 <p>允许已配对手机在直连整屏时操作电脑。按住时语音实时发送到阿里云听写，松手后执行。取消不会执行，已传音频无法撤回。指令、窗口标题和控件文字发送到下方模型。按 Esc 结束当前任务，暂停共享或退出后需重新开启。</p>
 {{if .Pilot.Enabled}}<p id="pilot-last" aria-live="polite">{{.Pilot.Last}}</p><form method="post"><input type="hidden" name="action" value="pilot"><button name="pilotAction" value="stop">停止并关闭 Pilot</button></form>{{end}}
 <details class="pilot-config"><summary>{{if .Pilot.Saved}}管理模型与授权{{else}}配置模型与授权{{end}}</summary>
@@ -163,17 +178,20 @@ main:has(.preferences) header .wordmark{width:106px}
 <button name="pilotAction" value="enable">保存并允许手机操作</button> <button name="pilotAction" value="testLive">测试实时连接</button><output aria-live="polite"></output></form>
 {{if .Pilot.Saved}}<form method="post"><input type="hidden" name="action" value="pilot"><button name="pilotAction" value="forget">关闭并移除模型配置</button></form>{{end}}
 </details>
-</article>
-<article><h2>Skydive <small>{{if .SkyAllowed}}已允许传音{{else}}未开启{{end}}</small></h2>
-<p>把声音送到电脑上的 ChatGPT。仅此模式需要 VB-CABLE。</p>
+</details></article>
+<article><details id="sky-setup"><summary>SkyDive · 传音到 ChatGPT　{{if .SkyAllowed}}已授权{{else}}开始配置{{end}}</summary>
+<p>仅使用 Pilot 可跳过此项。</p>
+<p>远程传音时自动切换到 CABLE Output，其他麦克风临时静音，会议和录音也会受影响。结束后恢复原输入。</p>
+<p id="sky-progress" role="status">正在检查音频设备…</p>
 <div>
 <form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .SkyAllowed}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.SkyAllowed}}" name="action" value="sky-audio"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4M7 6v12M12 3v18M17 6v12M21 10v4"/></svg>{{tr $.Language "允许已配对手机实时传音"}}</span><span class="switch" aria-hidden="true"></span></button></form>
 </div>
-<p>{{tr $.Language "仅限直连整屏。暂停共享或退出 Sharkode 后授权失效。请先安装 VB-CABLE 并重启，在 ChatGPT 中打开 Skydive，麦克风选择 CABLE Output。使用此输入的其他应用也能听到手机语音。"}}</p>
-<form method="post"><button name="action" value="vb-download">从官网下载 VB-CABLE ↗</button></form>
-<p>解压后以管理员身份运行安装程序，再重启电脑。</p></article>{{else}}<p>请先登录并开启远程连接，再配置语音控制。</p>{{end}}
+<p>{{tr $.Language "仅限直连整屏。暂停共享或退出后需重新允许。打开 ChatGPT 中的 SkyDive，麦克风选择 CABLE Output。使用该输入的其他应用也能听到手机语音。"}}</p>
+<div id="sky-install"><form method="post"><button name="action" value="vb-download">下载音频组件 ↗</button></form>
+<p>解压后以管理员身份运行安装程序，再重启电脑。</p></div></details></article>{{else}}<p>请先登录并开启远程连接，再配置语音控制。</p>{{end}}
 </section>
-<section class="connection">
+<section class="canvas">
+<button type="button" class="canvas-back" data-route="connection">‹　{{tr $.Language "连接与隐私"}}</button>
 {{if and .User .Allowed}}
 <h2>{{tr $.Language "Sharkode Canvas"}}</h2>
 <div class="preference-group">
@@ -182,21 +200,57 @@ main:has(.preferences) header .wordmark{width:106px}
 {{if .CanvasAllowed}}
 <form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasExtra}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasExtra}}" name="action" value="canvas-extra"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h13v11H3zM8 18v2h13V9h-2"/></svg>{{tr $.Language "共享其他 AI 窗口与摘要"}}</span><span class="switch" aria-hidden="true"></span></button></form>
 <p>{{tr $.Language "已配对手机可只读查看本机 Antigravity 最近会话的摘要，以及 ChatGPT、Claude、Cursor、DeepSeek Harness 等窗口的可见文字，可能包含代码和私人信息。"}} </p>
-{{if .CanvasExtra}}<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasHistory}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasHistory}}" name="action" value="canvas-antigravity-history"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4zM8 8h8M8 12h8M8 16h5"/></svg>{{tr $.Language "共享 Antigravity 与 CLI 对话正文（只读）"}}</span><span class="switch" aria-hidden="true"></span></button></form>{{end}}
+{{if .CanvasExtra}}<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasChatWrite}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasChatWrite}}" name="action" value="canvas-chat-write"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 4 18 8-18 8 3-8zM6 12h15"/></svg>{{tr $.Language "允许手机向豆包、千问当前窗口发送文字"}}</span><span class="switch" aria-hidden="true"></span></button></form>
+<p>{{tr $.Language "仅支持有正文且输入框为空的对话。手机可直接发送，可能消耗模型额度。"}} </p>{{end}}
+{{if .CanvasExtra}}
+<details id="gravity-setup" {{if and .Gravity.Found .Gravity.Enabled .CanvasHistory (not .Gravity.Ready)}}open{{end}}>
+<summary>Antigravity <span class="canvas-status">{{if not .CanvasHistory}}未共享{{else if not .Gravity.Enabled}}仅查看{{else if not (and .CanvasACP .CanvasACPWrite)}}已限制{{else if .Gravity.Ready}}可续聊{{else if .Gravity.Installed}}待启用{{else}}待授权{{end}}</span></summary>
+<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasHistory}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasHistory}}" name="action" value="canvas-antigravity-history"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4zM8 8h8M8 12h8M8 16h5"/></svg>{{tr $.Language "共享对话正文"}}</span><span class="switch" aria-hidden="true"></span></button></form>
+{{if .CanvasHistory}}
+<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .Gravity.Enabled}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.Gravity.Enabled}}" name="action" value="canvas-gravity-continue"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4zM8 8h8M8 12h8M8 16h5"/></svg>{{tr $.Language "后台续聊"}}</span><span class="switch" aria-hidden="true"></span></button></form>
+{{if .Gravity.Enabled}}
+{{if not (and .CanvasACP .CanvasACPWrite)}}<p>请先在本页开启 ACP 共享和发送权限。</p>
+{{else if not .Gravity.Found}}<p>请先启动一次 Antigravity 桌面版，再重新打开设置。</p>
+{{else if not .Gravity.Ready}}
+<form method="post" class="preference">
+{{if .Gravity.Installed}}<p>在 Antigravity → Automations 启用 Sharkode Canvas。列表未出现时请重启 Antigravity。</p>
+<button name="action" value="gravity-refresh">重新检查</button>
+{{else}}<p>安装本地组件，允许已配对手机向已有桌面会话发送文字，可能消耗模型额度。</p>
+<button name="action" value="gravity-install">允许并接入</button>{{end}}</form>
+{{end}}{{end}}{{end}}
+</details>{{end}}
+<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasEditors}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasEditors}}" name="action" value="canvas-editor-history"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4zM8 8h8M8 12h8M8 16h5"/></svg>{{tr $.Language "共享编辑器聊天记录（只读）"}}</span><span class="switch" aria-hidden="true"></span></button></form>
+<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasCherry}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasCherry}}" name="action" value="canvas-cherry-history"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4zM8 8h8M8 12h8M8 16h5"/></svg>{{tr $.Language "共享 Cherry Studio 智能体记录（只读）"}}</span><span class="switch" aria-hidden="true"></span></button></form>
+<form method="post" class="preference"><button name="action" value="topics-import">{{if .TopicCount}}刷新{{else}}导入并共享{{end}} Cherry Studio 普通助手话题</button>{{if .TopicCount}}<button name="action" value="topics-stop">停止共享（{{.TopicCount}}）</button>{{end}}</form>
+<p>使用本机 Edge 或 Chrome 读取临时副本，最多 32 个话题，每个最多 200 条。仅内存只读共享，暂停电脑端共享时清除。</p>
 <form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasClaude}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasClaude}}" name="action" value="canvas-claude"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v11H9l-4 4zM10 8l-2 3 2 2m4-5 2 3-2 2"/></svg>{{tr $.Language "允许 Claude Code 续聊"}}</span><span class="switch" aria-hidden="true"></span></button></form>
 <p>{{tr $.Language "已配对手机可读取最近的本地 Claude Code 会话并在原项目目录运行文字请求。"}}</p>
 <form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasACP}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasACP}}" name="action" value="canvas-acp-read"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v16H3zM7 9l3 3-3 3m6 0h4"/></svg>{{tr $.Language "启动本机 ACP 工具并共享会话"}}</span><span class="switch" aria-hidden="true"></span></button></form>
 {{if .CanvasACP}}<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .CanvasACPWrite}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.CanvasACPWrite}}" name="action" value="canvas-acp-write"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11L21 3l-7 18-3-7zM11 14L21 3"/></svg>{{tr $.Language "允许手机向 ACP 会话发送消息并批准单次工具操作"}}</span><span class="switch" aria-hidden="true"></span></button></form>{{end}}
 {{end}}
+{{if or .DSHEnabled .DSHFound}}
+<form method="post" class="preference">
+<button class="access" name="action" value="{{if .DSHEnabled}}dsh-remove{{else}}dsh-enable{{end}}" {{if and (not .DSHEnabled) (not .CanvasACPWrite)}}disabled{{end}}>
+<span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v13H9l-5 4v-4H3zM7 9h10M7 13h6"/></svg>DeepSeek Harness</span>
+<strong>{{if .DSHEnabled}}卸载插件{{else}}启用后台续聊{{end}}</strong></button></form>
+<p>{{if .DSHEnabled}}已安装本地插件，可后台切换会话。卸载会重启正在运行的 Harness。{{else if .CanvasACPWrite}}点击即同意安装本地插件并重启 Harness。允许本机当前用户向已有会话发送文字，请先完成正在运行的任务。{{else}}请先开启 ACP 会话共享和文字续聊。{{end}}</p>
+{{end}}
 </div>
 {{end}}
+</section>
+<section class="connection">
+<h2>{{tr $.Language "AI 对话"}}</h2>
+<div class="preference-group"><div class="preference">
+<button type="button" class="access" data-route="canvas" {{if not (and .User .Allowed)}}disabled{{end}}>
+<span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v12H9l-5 4zM8 9h8m-8 3h5"/></svg>Sharkode Canvas</span>
+<span class="canvas-status">{{if not (and .User .Allowed)}}请先开启远程连接{{else if .CanvasAllowed}}已开启{{else}}已关闭{{end}}　›</span></button></div></div>
 <h2>{{tr $.Language "隐私屏"}}</h2>
 <div class="preference-group">
 {{if .User}}<form method="post" class="preference"><input type="hidden" name="enabled" value="{{if .Privacy.Allowed}}false{{else}}true{{end}}"><button class="access" role="switch" aria-checked="{{.Privacy.Allowed}}" name="action" value="privacy"><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18M9 5.5a10 10 0 0 1 3-.5c6 0 10 7 10 7a21 21 0 0 1-3 3.8M6 7C3.5 9 2 12 2 12s4 7 10 7a10 10 0 0 0 5-1.5M10 10a3 3 0 0 0 4 4"/></svg><span>{{tr $.Language "允许手机开启隐私屏"}}</span></span><span class="switch" aria-hidden="true"></span></button></form>
 <form method="post" class="preference" id="privacy-keys" data-active="{{.Privacy.Active}}">
 <label><span class="setting-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2ZM6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8"/></svg><span>{{tr $.Language "隐私屏退出键"}}</span></span> <select name="shortcut" {{if .Privacy.Active}}disabled{{end}}>{{range .ExitKeys}}<option value="{{.}}" {{if eq $.Privacy.ExitKey .}}selected{{end}}>{{.}}</option>{{end}}</select></label>
 <button name="action" value="privacy-exit-key" {{if .Privacy.Active}}disabled{{end}}>{{tr $.Language "应用"}}</button>
-<p>{{tr $.Language "按退出键关闭隐私屏，本次共享不再允许手机开启。键鼠仍可使用。"}}{{if ne .Privacy.ExitKey "Esc"}} {{tr $.Language "长按 Esc 2 秒也可退出。"}}{{end}}</p>
+<p>{{tr $.Language "退出键只关闭当前隐私屏，手机仍可再次开启。"}}{{if ne .Privacy.ExitKey "Esc"}} {{tr $.Language "长按 Esc 2 秒也可退出。"}}{{end}}</p>
 </form>{{else}}<div class="preference">{{tr $.Language "请先绑定电脑。"}}</div>{{end}}
 </div>
 <h2>{{tr $.Language "连接设置"}}</h2>
@@ -228,14 +282,4 @@ main:has(.preferences) header .wordmark{width:106px}
 </div>
 {{end}}
 </main>
-{{if and .AskCanvas .CanvasAllowed}}
-<dialog id="canvas-consent" aria-labelledby="canvas-title">
-<form method="post">
-<input type="hidden" name="action" value="canvas-consent">
-<h3 id="canvas-title">{{tr $.Language "允许 Canvas 读取其他 AI 会话？"}}</h3>
-<p>{{tr $.Language "已配对手机可只读查看本机 Antigravity 最近会话的摘要，以及 ChatGPT、Claude、Cursor、DeepSeek Harness 等窗口的可见文字，可能包含代码和私人信息。"}} </p>
-<label><input type="checkbox" name="enabled" value="true" checked> {{tr $.Language "共享其他 AI 窗口与摘要"}}</label>
-<footer><button name="choice" value="deny" autofocus>{{tr $.Language "不允许"}}</button><button name="choice" value="allow">{{tr $.Language "确认选择"}}</button></footer>
-</form></dialog>
-{{end}}
 <script src="{{.Script}}" defer></script></html>

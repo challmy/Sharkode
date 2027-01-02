@@ -39,7 +39,10 @@ final class LocalPointer {
                     awaiting=motion.id;return motion;
                 case "rightDown":return new PointerQueue.Entry("padRelative",new Object[]{"rightDownTo",x,y});
                 case "dragDown":return new PointerQueue.Entry("padRelative",new Object[]{"dragDownTo",x,y});
-                case "click":return new PointerQueue.Entry("click",new Object[]{x,y});
+                case "click":
+                    PointerQueue.Entry click=new PointerQueue.Entry("click",new Object[]{x,y});
+                    if(awaiting!=null)awaiting=click.id;
+                    return click;
                 case "secondary":return new PointerQueue.Entry("secondaryClick",new Object[]{x,y});
                 case "double":return new PointerQueue.Entry("padDouble",new Object[]{x,y});
                 case "wheel":return new PointerQueue.Entry("padWheel",new Object[]{x,y,(int)Math.round(dx),(int)Math.round(dy)});

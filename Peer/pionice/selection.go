@@ -233,6 +233,7 @@ func (s *controllingSelector) HandleSuccessResponse(
 
 	pair.UpdateRoundTripTime(rtt)
 	if s.agent.getSelectedPair() == pair {
+		s.agent.publishSelectedTiming(pair)
 		s.clearRecovery()
 	}
 	if _, ok := s.agent.net.(PathPolicy); ok && s.agent.getSelectedPair() == nil && s.nominatedPair == nil {
@@ -477,6 +478,9 @@ func (s *controlledSelector) HandleSuccessResponse( //nolint:cyclop
 	}
 
 	pair.UpdateRoundTripTime(rtt)
+	if s.agent.getSelectedPair() == pair {
+		s.agent.publishSelectedTiming(pair)
+	}
 }
 
 func (s *controlledSelector) HandleBindingRequest(message *stun.Message, local, remote Candidate) { //nolint:cyclop

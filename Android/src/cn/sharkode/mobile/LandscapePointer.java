@@ -46,6 +46,11 @@ final class LandscapePointer {
         }
         return (int)Math.max(1,KEEP-(now-lastPacket));
     }
+    void up(float px,float py,boolean allowTap){
+        boolean tap=allowTap&&pressed&&!moved&&!drag&&Math.hypot(px-lastX,py-lastY)<=slop;
+        cancel();
+        if(tap)output.send("click",0,0);
+    }
     void cancel(){
         boolean release=drag;
         x=y=0;drag=pressed=moved=false;
@@ -63,6 +68,10 @@ final class LandscapePointer {
         if(goal<=above||goal>=below)return goal;
         if(above>=inset&&(below>bottom||goal-above<=below-goal))return above;
         return below<=bottom?below:-1;
+    }
+    static int wheelStep(float distance){
+        float travel=Math.min(1f,Math.max(0f,(Math.abs(distance)-5f)/40f));
+        return travel==0?0:(distance<0?1:-1)*Math.round(2+38*travel*travel);
     }
     static int width(float gutter,int limit,float density){
         int size=Math.min(Math.round(limit*density),(int)gutter-2*Math.round(5*density));

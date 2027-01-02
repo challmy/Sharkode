@@ -10,6 +10,7 @@ import (
 // One planner per connection. Only the controlling ICE loop writes path state.
 // Counters come from the RTP reader, before decoder or UI backpressure.
 type pathPlanner struct {
+	timing              repairClock
 	enabled             atomic.Bool
 	wake                atomic.Pointer[func()]
 	change              atomic.Pointer[time.Time]
@@ -123,7 +124,22 @@ func (p *Link) NetworkChanged() {
 		return
 	}
 	if m.change.CompareAndSwap(old, &now) {
+		last := p.wire.lastPacket.Load()
 		(*wake)()
+		// A stationary desktop may naturally stay silent past the handoff
+		// deadline. Probe once on the settled path before replacing ICE.
+		if last > 0 && p.pc != nil && p.wire.ssrc.Load() != 0 && !p.UsingPrivateRelay() {
+			time.AfterFunc(450*time.Millisecond, func() {
+				select {
+				case <-p.done:
+					return
+				default:
+				}
+				if m.change.Load() == &now && p.wire.lastPacket.Load() == last && !p.CaptureFailed() && !p.UsingPrivateRelay() {
+					p.RequestRefresh()
+				}
+			})
+		}
 	}
 }
 

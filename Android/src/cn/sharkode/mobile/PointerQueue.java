@@ -19,6 +19,9 @@ final class PointerQueue {
         String kind=e.kind;
         Object[] args=e.args;
         Entry last=pending.peekLast();
+        // A click already positions the cursor. Skip only an unsent move to that exact point.
+        if(last!=null && "pointerMove".equals(last.kind) && "click".equals(kind)
+                && java.util.Arrays.equals(last.args,args))pending.removeLast();
         // Absolute samples replace, rather than accumulate, pending movement.
         if(last!=null && kind.equals(last.kind) && ("pointerMove".equals(kind) ||
             "padRelative".equals(kind) && "dragMoveTo".equals(args[0]) && args[0].equals(last.args[0]))) {

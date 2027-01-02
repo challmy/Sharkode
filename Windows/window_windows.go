@@ -100,6 +100,23 @@ func runDesktopWindow(panel string) error {
 		<-updateExit
 		w.Dispatch(w.Terminate)
 	}()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-skySetupRequests:
+				w.Dispatch(func() {
+					hwnd := uintptr(w.Window())
+					user.NewProc("ShowWindow").Call(hwnd, 9)
+					user.NewProc("SetForegroundWindow").Call(hwnd)
+					w.Eval("window.openSkySetup && window.openSkySetup()")
+				})
+			}
+		}
+	}()
 	w.Navigate(panel)
 	if updated {
 		cleanupUpdate()

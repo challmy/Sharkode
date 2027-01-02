@@ -83,6 +83,7 @@ final class MembershipCard extends FrameLayout {
         TextView refresh=app.button(dialog.body,"刷新会员状态",()->{if(app.checkout!=null)app.checkout.resume();load(app,dialog,card);});
         refresh.setLayoutParams(new LinearLayout.LayoutParams(-1,app.dp(50)));
         refresh.setBackground(StationSheet.chip(app,Color.TRANSPARENT,18));refresh.setTextColor(0xff2263ac);refresh.setTextSize(14);
+        dialog.action(dialog.group(),"QQ 即时客服    "+PrivacyEntry.QQ,0xff171719,()->PrivacyEntry.support(app));
         Runnable reload=()->{if(dialog.isShowing())load(app,dialog,card);};
         app.refreshMembership=reload;
         if(app.checkout==null||!app.checkout.current())app.checkout=new AlipayCheckout(app);

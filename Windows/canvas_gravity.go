@@ -27,27 +27,6 @@ type gravityFile struct {
 }
 
 var (
-	canvasRedactAuth   = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	canvasRedactKeys   = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,})\b`)
-	canvasRedactAssign = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|private[_-]?key|client[_-]?secret)(\s*[:=]\s*)["']?[^\s"',;]{6,}["']?`)
-	canvasRedactURL    = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@`)
-	canvasRedactLong   = regexp.MustCompile(`\b[A-Za-z0-9+/]{40,}={0,2}\b`)
-)
-
-// canvasRedact strips credential-shaped substrings from text shown on the phone.
-func canvasRedact(s string) string {
-	if s == "" {
-		return s
-	}
-	s = canvasRedactAuth.ReplaceAllString(s, "$1 [REDACTED]")
-	s = canvasRedactKeys.ReplaceAllString(s, "[REDACTED]")
-	s = canvasRedactAssign.ReplaceAllString(s, "$1$2[REDACTED]")
-	s = canvasRedactURL.ReplaceAllString(s, "${1}[REDACTED]@")
-	s = canvasRedactLong.ReplaceAllString(s, "[REDACTED]")
-	return s
-}
-
-var (
 	canvasLocalReminderRe = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>`)
 	canvasLocalPastedRe   = regexp.MustCompile(`(?i)</?pasted_content\b[^>]*>`)
 	canvasLocalImageRe    = regexp.MustCompile(`(?i)\[Image\s*#\d+\][ \t]*`)
@@ -204,11 +183,16 @@ func gravityLines(root *os.Root, file gravityFile, limit int64) []canvasLocalLin
 		return nil
 	}
 	if start > 0 {
-		_, data, _ = bytes.Cut(data, []byte{'\n'})
+		var prior [1]byte
+		if _, err := f.ReadAt(prior[:], start-1); err != nil || prior[0] != '\n' {
+			_, data, _ = bytes.Cut(data, []byte{'\n'})
+		}
 	}
 	seen := map[string]int{}
 	rows := []canvasLocalLine{}
 	for len(data) > 0 {
+		// Keep the existing one-based offset even before the writer appends LF.
+		offset := st.Size() - int64(len(data)) + 1
 		var line []byte
 		line, data, _ = bytes.Cut(data, []byte{'\n'})
 		var entry struct {
@@ -229,6 +213,8 @@ func gravityLines(root *os.Root, file gravityFile, limit int64) []canvasLocalLin
 				continue
 			}
 			text = canvasCleanUserText(text)
+		case "ERROR_MESSAGE":
+			role, text = "tool", "Antigravity 未能完成此步，请在电脑查看详情。"
 		case "PLANNER_RESPONSE":
 		default:
 			continue
@@ -236,7 +222,7 @@ func gravityLines(root *os.Root, file gravityFile, limit int64) []canvasLocalLin
 		if text == "" {
 			continue
 		}
-		id := "byte-" + strconv.FormatInt(st.Size()-int64(len(data)+len(line)), 10)
+		id := "byte-" + strconv.FormatInt(offset, 10)
 		if entry.Step != nil {
 			id = strconv.FormatInt(*entry.Step, 10)
 		}
@@ -251,25 +237,47 @@ func gravityLines(root *os.Root, file gravityFile, limit int64) []canvasLocalLin
 	}
 	return rows
 }
-func (c *canvasClient) gravityHistory(summaries []object) []object {
+func (c *canvasClient) gravityHistory(summaries []object, indexed []string) []object {
 	root := historyRoot()
 	if root == nil {
 		return summaries
 	}
 	defer root.Close()
 	var files []gravityFile
+	const previewSize = 128 << 10
+	large := map[string]bool{}
+	desktopIDs := map[string]bool{}
 	for _, src := range []string{"antigravity", "antigravity-cli"} {
 		brain := filepath.Join(".gemini", src, "brain")
-		dir, e := root.Open(brain)
-		if e != nil {
-			continue
-		}
-		entries, _ := dir.ReadDir(400)
-		dir.Close()
-		for _, entry := range entries {
-			name := entry.Name()
-			if !entry.IsDir() || len(name) < 32 || len(name) > 128 || strings.HasPrefix(name, ".") {
+		// An empty but present index must not resurrect deleted or nested
+		// desktop chats. CLI transcripts have a separate namespace.
+		names := indexed
+		if src != "antigravity" || indexed == nil {
+			dir, e := root.Open(brain)
+			if e != nil {
 				continue
+			}
+			entries, _ := dir.ReadDir(400)
+			dir.Close()
+			names = nil
+			for _, entry := range entries {
+				if entry.IsDir() {
+					names = append(names, entry.Name())
+				}
+			}
+		}
+		for _, name := range names {
+			if len(name) < 32 || len(name) > 128 || strings.HasPrefix(name, ".") || strings.ContainsAny(name, "/\\:") || !filepath.IsLocal(name) || strings.TrimRight(name, " .") != name {
+				continue
+			}
+			// Never let a newer CLI file replace an indexed desktop summary or
+			// supply a different conversation to the desktop replay path.
+			key := strings.ToLower(name)
+			if desktopIDs[key] {
+				continue
+			}
+			if src == "antigravity" {
+				desktopIDs[key] = true
 			}
 			path := filepath.Join(brain, name, ".system_generated", "logs", "transcript.jsonl")
 			f := historyOpen(root, path)
@@ -279,6 +287,7 @@ func (c *canvasClient) gravityHistory(summaries []object) []object {
 			st, e := f.Stat()
 			f.Close()
 			if e == nil && st.Size() > 0 {
+				large[path] = st.Size() > previewSize
 				files = append(files, gravityFile{path, name, st.ModTime().Unix()})
 			}
 		}
@@ -295,7 +304,12 @@ func (c *canvasClient) gravityHistory(summaries []object) []object {
 		if found[id] {
 			continue
 		}
-		lines := gravityLines(root, file, 128<<10)
+		lines := gravityLines(root, file, previewSize)
+		// A long response may start before the preview boundary. Retry only
+		// missing previews, within the same catalog deadline and line limit.
+		if len(lines) == 0 && large[file.path] && time.Now().Before(deadline) {
+			lines = gravityLines(root, file, (1<<20)+2)
+		}
 		if len(lines) == 0 {
 			continue
 		}
@@ -307,6 +321,7 @@ func (c *canvasClient) gravityHistory(summaries []object) []object {
 			}
 		}
 		row := object{"id": id, "title": title, "preview": short(lines[len(lines)-1].Text, 100), "updated": file.updated, "phase": "idle", "owned": false, "provider": "Antigravity", "access": "只读"}
+		gravityAccess(row, gravityWritable(root, file))
 		c.sources[id] = canvasSource{summary: row, history: file}
 		result = append(result, row)
 		found[id] = true
@@ -344,6 +359,12 @@ func (s canvasSource) readHistory(q canvasRequest, page object) string {
 			return "历史记录已变化，请刷新。"
 		}
 	}
+	gravityAccess(s.summary, gravityWritable(root, s.history))
+	if s.summary["desktopTextOnly"] == true && lines[len(lines)-1].Role == "user" {
+		if st, err := root.Stat(s.history.path); err == nil && time.Since(st.ModTime()) > 30*time.Second {
+			page["note"] = "会话已有你的消息，暂未读到回复。请在 Antigravity 查看模型权限或任务状态。"
+		}
+	}
 	page["thread"] = s.summary
 	s.summary["canSearch"] = true
 	if q.Timeline {
@@ -351,4 +372,62 @@ func (s canvasSource) readHistory(q canvasRequest, page object) string {
 	}
 	fillLocalPage(lines, q, page)
 	return ""
+}
+
+// A local card can be folded into one, and only one, loadable ACP room.
+// Match the opaque native UUID, never an application title or project name.
+func (c *canvasClient) gravityMatch(id string) (string, gravityFile) {
+	r, ok := c.acpRooms[id]
+	if !ok || r.program.name != "Antigravity ACP" || !r.load || !canvasThreadID.MatchString(r.native) || !localClaudePath(r.cwd) {
+		return "", gravityFile{}
+	}
+	key := "history/" + canvasKey("Antigravity/"+r.native)
+	file := c.sources[key].history
+	if file.session != r.native || file.path == "" || !sharingPreference(canvasExtra) || !sharingPreference(canvasHistory) {
+		return "", gravityFile{}
+	}
+	for other, room := range c.acpRooms {
+		if other != id && room.program.name == r.program.name && strings.EqualFold(room.native, r.native) {
+			return "", gravityFile{}
+		}
+	}
+	return key, file
+}
+
+// The ACP tool may restore a session without replaying any text. Keep only
+// the identity and digest of the independently authorized display prefix.
+// It is never part of the agent's prompt or its cached replay.
+type gravityPrefix struct {
+	file   gravityFile
+	count  int
+	digest string
+}
+
+func (g gravityPrefix) display(thread string, live []canvasLocalLine) ([]canvasLocalLine, bool) {
+	if g.file.path == "" || !sharingPreference(canvasExtra) || !sharingPreference(canvasHistory) {
+		return nil, false
+	}
+	root := historyRoot()
+	if root == nil {
+		return nil, false
+	}
+	defer root.Close()
+	disk := gravityLines(root, g.file, 8<<20)
+	if len(disk) == 0 {
+		return nil, false
+	}
+	if g.count == 0 {
+		return disk, true
+	}
+	if len(disk) < g.count || localStamp(thread, disk[:g.count]) != g.digest {
+		return nil, false
+	}
+	// The desktop can persist part or all of a turn before the next RPC.
+	// Keep the live IDs stable, and never silently merge a different turn.
+	for i, line := range disk[g.count:] {
+		if i >= len(live) || line.Role != live[i].Role || line.Text != live[i].Text {
+			return nil, false
+		}
+	}
+	return append(disk[:g.count:g.count], live...), true
 }

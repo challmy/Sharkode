@@ -480,7 +480,7 @@ func (d *winPilot) controlWindow(ctx context.Context, screen, op, name, expected
 		}
 		h = uintptr(v)
 	}
-	if h == 0 || windowID(h) != id || !describeWindow(h).selectable() || ctx.Err() != nil || pilotEscape() {
+	if h == 0 || windowID(h) != id || !describeWindow(h, allWindows).selectable(allWindows) || ctx.Err() != nil || pilotEscape() {
 		return "", pilotChanged
 	}
 	self, _ := os.Executable()

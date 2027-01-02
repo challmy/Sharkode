@@ -26,6 +26,7 @@ final class SkyTalk {
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private volatile int ticket,released=-1;
     boolean pilot,continuous;
+    private int retries;
     private boolean ready,arming;
     String title(){return enabled?(pilot?"退出 Pilot":"退出实时传音"):"语音控制";}
     private peer.Link modeLink;
@@ -118,9 +119,9 @@ final class SkyTalk {
         access.whenComplete((policy,error)->app.main.post(()->{
             checking=false;
             if(!current(star,epoch,client))return;
-            if(error!=null){app.temporaryNote("无法检查 Skydive 权限，请稍后重试");return;}
+            if(error!=null){app.temporaryNote("无法检查语音权限，请稍后重试");return;}
             if(ProBenefits.restricted(policy,"SkydiveProOnly")){ProBenefits.show(app,policy);return;}
-            if(pilot && windows && !windowsPilot){app.temporaryNote("电脑未报告 Pilot 支持，请更新 Windows 端并重新连接。无需 VB-CABLE。");return;}
+            if(pilot && windows && !windowsPilot){app.temporaryNote("电脑未报告 Pilot 支持，请更新 Windows 端并重新连接。");return;}
             consent(star,epoch,pilot,badge);
         }));
     }
@@ -144,7 +145,9 @@ final class SkyTalk {
     }
     void mount(LinearLayout parent){
         dock=new SkyPad(app,this,false);
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,app.dp(app.getResources().getConfiguration().orientation==2?50:64));
+        boolean compact=app.getResources().getConfiguration().orientation==2;
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(Math.min(app.dp(compact?202:250),Math.max(app.dp(140),app.getResources().getDisplayMetrics().widthPixels-app.dp(40))),app.dp(compact?50:64));
+        lp.gravity=android.view.Gravity.CENTER_HORIZONTAL;
         lp.setMargins(app.dp(20),app.dp(7),app.dp(20),app.dp(8));parent.addView(dock,lp);
     }
     View floating(){orb=new SkyPad(app,this,true);return orb;}
@@ -182,7 +185,7 @@ final class SkyTalk {
     void reset(){
         probe=null;probeHost=null;probeEpoch=-1;
         if(pilot)sendExit(CLOSE);
-        ++ticket;
+        ++ticket;retries=0;
         pendingID=null;continuous=arming=ready=pilot=enabled=mac=windows=false;held=null;
         update("",false,0);
         dock=orb=null;modeID=null;modeLink=null;
@@ -234,13 +237,64 @@ final class SkyTalk {
             app.main.post(()->{if(ticket==t){pause();app.temporaryNote("Pilot 已退出");}});
         });
     }
+    private void skyAudioIssue(int t,int code){
+        app.main.post(()->{
+            if(ticket!=t||pilot)return;
+            pause();
+            String[] why={"电脑无法启动麦克风保护，请检查是否被系统拦截。","请在 Windows 声音设置中启用 CABLE Output。","请取消 CABLE Output 静音并调高录音音量。","无法隔离麦克风，请关闭占用录音设备的程序后重试。","请将 Windows 默认输入和默认通信输入设为 CABLE Output。","启动麦克风保护超时，请稍后重试。"};
+            app.temporaryNote(code==7?"请检查 Windows 上的 VB-CABLE 和 SkyDive 麦克风状态。":why[code-50]);
+        });
+    }
     private void guide(int t,int code,String label){
+        if(!pilot&&(code>=50&&code<=55||windows&&code==7)){skyAudioIssue(t,code);return;}
         app.main.post(()->{
             if(t!=ticket||app.paused||app.isDestroyed())return;
-            arming=false;stop();update("请检查电脑配置",false,0);
-            String message=windows&&!pilot?(code==7?"未找到唯一可用的 CABLE Input。":SkyWire.guide(code))+"\n\n在 Windows 的「设置 → 语音控制」中允许 Skydive 实时传音，安装 VB-CABLE 并重启。打开 ChatGPT → Skydive，选择 CABLE Output 作为麦克风。":pilot?(code==0?"没有收到 Pilot 回应，请检查电脑版本和直连。":SkyWire.guide(code))+(windows?"\n\n请在 Windows 的「设置 → 语音控制 → Sharkode Pilot」中配置模型并授权。无需安装 VB-CABLE。":"\n\n在电脑打开「设置 → 连接与隐私 → Sharkode Pilot」，确认模型和手机操作权限。"):SkyWire.guide(code)+"\n\n在 Mac 打开 Sharkode → 设置 → Skydive 实时传音，按提示完成配置。\n本机识别码 · "+label;
-            StationSheet.confirm(app,pilot?"配置 Sharkode Pilot":"配置 Skydive",message,
-                "重新检测",false,()->{if(enabled)prepare();},null);
+            boolean usePilot=pilot;
+            arming=false;stop();
+            if(!enabled||pilot!=usePilot)return;
+            update("请检查电脑配置",false,0);
+            int stamp=ticket;
+            if(usePilot){
+                String reason=code==4?"请允许这台手机向 Pilot 发送语音指令。":
+                    code>=25&&code<=27?SkyWire.guide(code):"Pilot 语音通道未就绪，请检查电脑版本和直连。";
+                String path=windows?"设置 → 语音控制 → Sharkode Pilot":"设置 → 连接与隐私 → Sharkode Pilot";
+                StationSheet.confirm(app,"配置 Pilot",reason+"\n\n在电脑打开「"+path+"」，确认模型和手机操作权限。",
+                    "重新检测",false,()->{if(stamp==ticket&&enabled&&pilot)prepare();},null);
+                return;
+            }
+            StationSheet.confirm(app,"配置 SkyDive","首次使用需要在电脑上准备语音环境。完成后保持本页打开即可继续。"+(windows?"":"\n手机识别码 · "+label),
+                "在电脑上开始配置",false,()->{if(stamp==ticket&&valid()&&!pilot)requestSetup();},null);
+        });
+    }
+    private void requestSetup(){
+        int t=++ticket;
+        HostClient host=app.host;
+        update("正在打开电脑配置…",false,0);
+        worker.execute(()->{
+            try{
+                peer.Link link=app.direct.microphone(host);
+                byte[] id=random(16);
+                boolean received=false;
+                for(int i=0;i<120&&ticket==t&&link!=null&&link==app.direct.microphone(host);i++){
+                    if(!received&&i>=4)break;
+                    link.sendMic(packet(received?15:14,id));
+                    long until=SystemClock.elapsedRealtime()+1000;
+                    while(ticket==t&&SystemClock.elapsedRealtime()<until){
+                        int code=reply(link.readMic(100),id);
+                        if(code>=50&&code<=55){skyAudioIssue(t,code);return;}
+                        if(code==16){
+                            app.main.post(()->{if(ticket==t&&valid()&&!pilot&&host==app.host&&link==app.direct.microphone(host))prepare();});
+                            return;
+                        }
+                        if(code==17&&!received){received=true;post(t,"请在电脑完成配置",false,0);}
+                    }
+                }
+            }catch(Exception ignored){}
+            app.main.post(()->{
+                if(t!=ticket||!valid()||pilot)return;
+                StationSheet.confirm(app,"配置 SkyDive","未确认配置完成。请在电脑的 Sharkode 设置中打开 SkyDive，配置后重新检测。",
+                    "重新检测",false,()->{if(t==ticket&&valid()&&!pilot)prepare();},null);
+            });
         });
     }
     private void post(int t,String message,boolean live,float level){
@@ -255,7 +309,7 @@ final class SkyTalk {
         if(ticket!=t||!valid()){if(ticket==t)pause();return;}
         arming=false;ready=true;update("等待确认",false,0);
         watch(t,link,id,host);
-        StationSheet.confirm(app,"开启 Pilot 实时交互？","将持续把麦克风声音传到电脑，电脑会把语音和授权的画面（可包含整块主屏幕、其他应用和通知）发送给电脑上配置的模型，可能产生费用。点按语音球退出，切到后台或断开连接时停止。","同意并开始",false,()->{
+        StationSheet.confirm(app,"开启 Pilot 实时交互？","将持续把麦克风声音传到电脑，电脑会把语音和授权的画面（可包含整块主屏幕、其他应用和通知）发送给电脑上配置的模型，可能产生费用。短暂断线恢复后自动继续，点按语音球或切到后台退出。","同意并开始",false,()->{
             if(ticket!=t||!valid()||!app.microphone()){if(ticket==t)pause();return;}
             app.speaker.stop();continuous=true;update("连接模型中…",false,0);start(true);
         },()->{if(ticket==t)pause();});
@@ -269,9 +323,21 @@ final class SkyTalk {
         update("正在连接麦克风",false,0);
         start(true);
     }
+    private void recover(int t,HostClient host,long started){
+        if(ticket!=t||!continuous)return;
+        if(!valid()||app.host!=host){pause();return;}
+        if(SystemClock.elapsedRealtime()-started>=15000)retries=0;
+        int delay=Math.min(3200,350<<Math.min(retries++,4));
+        update("正在恢复传音",false,0);
+        app.main.postDelayed(()->{
+            if(ticket!=t||!continuous)return;
+            if(!valid()||app.host!=host){pause();return;}
+            start(true);
+        },delay);
+    }
     private void start(boolean talk){
         int t=++ticket;
-        boolean usePilot=pilot,liveMode=continuous;
+        boolean usePilot=pilot,liveMode=continuous,reconnecting=liveMode&&retries>0;
         byte[] mode=modeID;
         peer.Link original=modeLink;
         HostClient host=app.host;
@@ -298,6 +364,25 @@ final class SkyTalk {
                 if(link!=app.direct.microphone(host))throw new IOException("传音直连已切换，请重试");
                 link.sendMic(packet(IDENTIFY,key));
                 if(!talk||!usePilot)app.main.post(()->{if(t==ticket){modeLink=link;modeID=id;}});
+                if(reconnecting&&link!=original){
+                    link.sendMic(packet(ARM,mode));
+                    long until=SystemClock.elapsedRealtime()+2000;
+                    while(ticket==t&&SystemClock.elapsedRealtime()<until){
+                        int code=reply(link.readMic(60),mode);
+                        if(code==LIVE_READY){
+                            app.main.post(()->{
+                                if(ticket!=t)return;
+                                if(!valid()||app.host!=host){pause();return;}
+                                modeID=mode;modeLink=link;start(true);
+                            });
+                            return;
+                        }
+                        if(code==ARMED||code==4||code==25||code==26||code==ENDED){
+                            app.main.post(()->{if(ticket==t)pause();});return;
+                        }
+                    }
+                    throw new IOException("等待实时语音连接");
+                }
                 if(talk&&usePilot&&(mode==null||link!=original))throw new IOException("直连已切换，请重新开启 Pilot");
                 if(!talk){
                     link.sendMic(packet(usePilot?ARM:PREPARE,id));
@@ -320,7 +405,7 @@ final class SkyTalk {
                         }
                         if(usePilot&&code>=25&&code<=27){guide(t,code,label);return;}
                         if(!usePilot&&code==READY){usage(host,false,"ready",eventID,0);post(t,"按住 · Skydive",false,0);return;}
-                        if(code>=4&&code<=7){guide(t,code,label);return;}
+                        if(code>=4&&code<=7||!usePilot&&code>=50&&code<=55){guide(t,code,label);return;}
                     }
                     if(usePilot){guide(t,0,label);return;}
                     post(t,"未确认 Skydive 状态，按住再试",false,0);
@@ -330,7 +415,7 @@ final class SkyTalk {
                     stream(link,id,new Listener(){
                         public boolean continuous(){return liveMode;}
                         public void message(int code,String text){
-                            if(code==LIVE_REPLY)app.main.post(()->{if(ticket==t)app.temporaryNote(text);});
+                            if(code==LIVE_REPLY||code==LIVE_FAILURE)app.main.post(()->{if(ticket==t)app.temporaryNote(text);});
                         }
                         public boolean commit(){return released==t&&ticket==t+1&&link==app.direct.microphone(host);}
                         public boolean current(){return ticket==t&&link==app.direct.microphone(host);}
@@ -339,14 +424,18 @@ final class SkyTalk {
                             if(live&&!reported){reported=true;usage(host,usePilot,"heard",eventID,SystemClock.elapsedRealtime()-started);}
                             post(t,text,live,level);
                         }
-                        public void denied(int code){guide(t,code,label);}
+                        public void denied(int code){
+                            if(code==ENDED){app.main.post(()->{if(ticket==t)pause();});return;}
+                            guide(t,code,label);
+                        }
                     },mic,usePilot?mode:null);
                 }
-                if(usePilot)app.main.post(()->{if(ticket==t)pause();});
+                if(liveMode)app.main.post(()->recover(t,host,started));
+                else if(usePilot)app.main.post(()->{if(ticket==t)pause();});
                 else post(t,"传音已停止",false,0);
             }catch(Exception e){
                 String text=e instanceof IOException?e.getMessage():"无法连接传音，请检查麦克风权限与电脑配置";
-                app.main.post(()->{if(ticket==t){if(liveMode){pause();app.temporaryNote(text);}else{arming=false;stop();update(text,false,0);}}});
+                app.main.post(()->{if(ticket==t){if(liveMode&&e instanceof IOException){recover(t,host,started);}else if(liveMode){pause();app.temporaryNote(text);}else{arming=false;stop();update(text,false,0);}}});
             }
         });
     }

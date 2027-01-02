@@ -20,6 +20,7 @@ final class AccountEntry {
         LinearLayout links=app.row(parent);
         links.setGravity(Gravity.CENTER);
         link(app,links,"隐私政策","privacy");
+        link(app,links,"QQ 客服","qq");
         link(app,links,"支持与联系","support");
         if(ValueAnimator.areAnimatorsEnabled()){
             for(int i=1;i<=2;i++){View method=parent.getChildAt(i);method.setTranslationY(app.dp(135));
@@ -42,7 +43,9 @@ final class AccountEntry {
         link.setPadding(app.dp(9),app.dp(8),app.dp(9),app.dp(8));
         link.setTextColor(0xff656560);
         row.addView(link);
-        link.setOnClickListener(v->app.startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse("https://gateway.example.invalid/"+path+"/"))));
+        if("privacy".equals(path))link.setOnClickListener(v->PrivacyEntry.policy(app));
+        else if("qq".equals(path))link.setOnClickListener(v->PrivacyEntry.support(app));
+        else link.setOnClickListener(v->app.startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse("https://gateway.example.invalid/"+path+"/"))));
     }
 
     static void open(Main app){new EmailCredentials(app).show();}

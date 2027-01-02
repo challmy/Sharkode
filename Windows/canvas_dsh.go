@@ -19,18 +19,59 @@ var dshReaders = make(chan struct{}, 2)
 func (r acpRoom) dshHistory() []canvasLocalLine {
 	return r.readDSH(&acpCache{})
 }
-func (r acpRoom) readDSH(cache *acpCache) []canvasLocalLine {
-	if r.program.name != "DeepSeek Harness" || !canvasThreadID.MatchString(r.native) {
-		return nil
-	}
+func dshHome() string {
 	home := os.Getenv("DSH_HOME")
 	if home == "" {
 		dir, e := os.UserHomeDir()
 		if e != nil {
-			return nil
+			return ""
 		}
 		home = filepath.Join(dir, ".dsh")
 	}
+	return home
+}
+
+func validDSHID(id string) bool {
+	return canvasThreadID.MatchString(strings.TrimPrefix(id, "session-"))
+}
+func dshMetadata(id, cwd string) (int64, string) {
+	home := dshHome()
+	if !validDSHID(id) || !localClaudePath(home) {
+		return 0, ""
+	}
+	root, e := os.OpenRoot(home)
+	if e != nil {
+		return 0, ""
+	}
+	defer root.Close()
+	path := filepath.Join("storages", "session_projcache", "sessions", id+".json")
+	stat, e := root.Lstat(path)
+	if e != nil || !stat.Mode().IsRegular() || stat.Size() > 1<<20 {
+		return 0, ""
+	}
+	f, e := root.Open(path)
+	if e != nil {
+		return 0, ""
+	}
+	defer f.Close()
+	b, e := io.ReadAll(io.LimitReader(f, (1<<20)+1))
+	var projection object
+	if e != nil || len(b) > 1<<20 || json.Unmarshal(b, &projection) != nil {
+		return 0, ""
+	}
+	record := co(projection["record"])
+	identity, rows := co(record["identity"]), co(record["rows"])
+	if identity["cwd"] != cwd || identity["formatVersion"] != float64(4) {
+		return 0, ""
+	}
+	return acpTimestamp(object{"updatedAt": co(co(rows["sessionListMetadata"])["val"])["lastPromptAt"], "createdAt": identity["createdAt"]}), short(canvasRedact(cs(co(rows["title"])["val"])), 80)
+}
+
+func (r acpRoom) readDSH(cache *acpCache) []canvasLocalLine {
+	if r.program.name != "DeepSeek Harness" || !validDSHID(r.native) {
+		return nil
+	}
+	home := dshHome()
 	if !localClaudePath(home) {
 		return nil
 	}

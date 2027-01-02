@@ -145,9 +145,22 @@ func (s *pilotSession) tick(now time.Time) {
 	default:
 	}
 }
+
+// Drop the failed audio turn while preserving the authorized mode and its
+// normal inactivity, permission, display and Escape checks in tick.
+func (s *pilotSession) endLive() {
+	if s.live == nil {
+		return
+	}
+	s.live.cancel()
+	s.live = nil
+	s.recording = false
+	s.pcm = nil
+	s.result = pilotReply{code: 32}
+}
 func (s *pilotSession) lost() {
 	if s.live != nil {
-		s.close()
+		s.endLive()
 		return
 	}
 	s.stream.stop()
@@ -277,7 +290,7 @@ func (s *pilotSession) receive(b []byte, now time.Time) []byte {
 			return nil
 		}
 		if s.live != nil && b[0] != 28 {
-			s.close()
+			s.endLive()
 			return nil
 		}
 		if b[0] == 3 {

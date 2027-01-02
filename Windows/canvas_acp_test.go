@@ -31,7 +31,24 @@ func TestACPFixture(t *testing.T) {
 			r = object{"protocolVersion": 1, "agentCapabilities": object{"loadSession": true}}
 		case "session/list":
 			r = object{"sessions": []object{{"sessionId": "one", "cwd": os.TempDir(), "title": "foo"}, {"sessionId": "two", "cwd": "relative"}}}
+			if os.Getenv("CANVAS_PARTIAL") == "1" {
+				if co(q["params"])["cursor"] == "second" {
+					return
+				}
+				r["nextCursor"] = "second"
+			}
 		case "session/load":
+			if gate := os.Getenv("CANVAS_LOAD_GATE"); gate != "" {
+				if os.WriteFile(gate+".started", []byte("1"), 0600) != nil {
+					return
+				}
+				for {
+					if _, e := os.Stat(gate); e == nil {
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
 			for _, x := range [][3]string{{"two", "agent_message_chunk", "other"}, {"one", "agent_thought_chunk", "thought"}, {"one", "user_message_chunk", "question"}, {"one", "agent_message_chunk", "re"}, {"one", "agent_message_chunk", "ply"}} {
 				out.Encode(object{"jsonrpc": "2.0", "method": "session/update", "params": object{"sessionId": x[0], "update": object{"sessionUpdate": x[1], "content": object{"type": "text", "text": x[2]}}}})
 			}
@@ -71,6 +88,12 @@ func TestACPBridge(t *testing.T) {
 	}
 	h := newHost(&extraDesktop{})
 	h.canvas.ensureEpoch(h.instance)
+	for _, key := range []string{canvasACP, canvasACPWrite} {
+		disabled := false
+		if _, err := panelSwitch(key, &disabled); err != nil {
+			t.Fatal(err)
+		}
+	}
 	h.canvas.acpRooms = rooms
 	for k := range rooms {
 		run := func(op string) object {
@@ -123,6 +146,12 @@ func TestACPWithoutCodex(t *testing.T) {
 	if _, err := panelSwitch(canvasACP, &yes); err != nil {
 		t.Fatal(err)
 	}
+	for _, key := range []string{canvasExtra} {
+		disabled := false
+		if _, err := panelSwitch(key, &disabled); err != nil {
+			t.Fatal(err)
+		}
+	}
 	h := newHost(&extraDesktop{})
 	raw := []byte(`{"_0":{"op":"list","chatOptions":"includeWindows"}}`)
 	r := h.canvasRPC(context.Background(), raw, nil)
@@ -148,6 +177,9 @@ func TestCanvasOfficialDSH(t *testing.T) {
 		t.Fatal("list", e, len(rooms))
 	}
 	for id, r := range rooms {
+		if r.summary["updated"] == int64(0) || r.summary["title"] == "DeepSeek Harness" {
+			t.Fatal("missing dsh metadata")
+		}
 		if !r.resume {
 			t.Fatal("no resume")
 		}
@@ -365,11 +397,19 @@ func TestDSHAcrossRooms(t *testing.T) {
 		return page["lines"].([]object)
 	}
 	for _, id := range []string{"acp/a", "acp/b", "acp/c", "acp/d", "acp/e"} {
-		c.acpRooms[id] = acpRoom{native: uuid(), cwd: home, program: acpProgram{name: "DeepSeek Harness"}, resume: true, summary: object{"id": id}}
+		c.acpRooms[id] = acpRoom{native: "session-" + uuid(), cwd: home, program: acpProgram{name: "DeepSeek Harness"}, resume: true, summary: object{"id": id}}
 		write(id, home, id, "initial")
 		if lines := read(id); len(lines) != 2 || lines[0]["text"] != id {
 			t.Fatal("bad room", id)
 		}
+	}
+	// A bridge advertising load can still reject a session already open on desktop.
+	r := c.acpRooms["acp/e"]
+	r.load = true
+	r.resume = false
+	c.acpRooms["acp/e"] = r
+	if lines := read("acp/e"); len(lines) != 2 || lines[0]["text"] != "acp/e" {
+		t.Fatal("history unavailable with load capability")
 	}
 	if len(c.acpHistory) > 4 || read("acp/a")[0]["text"] != "acp/a" {
 		t.Fatal("evicted thread")
@@ -408,7 +448,7 @@ func TestDSHRevokeDuringRead(t *testing.T) {
 	c := &h.canvas
 	c.ensureEpoch(h.instance)
 	id := "acp/revoke"
-	c.acpRooms = map[string]acpRoom{id: {native: uuid(), cwd: home, program: acpProgram{name: "DeepSeek Harness"}, resume: true, summary: object{"id": id}}}
+	c.acpRooms = map[string]acpRoom{id: {native: "session-" + uuid(), cwd: home, program: acpProgram{name: "DeepSeek Harness"}, resume: true, summary: object{"id": id}}}
 	raw, _ := json.Marshal(object{"_0": object{"op": "read", "thread": id, "session": h.instance}})
 	for i := 0; i < cap(dshReaders); i++ {
 		dshReaders <- struct{}{}
@@ -492,5 +532,157 @@ func TestACPNpmAdapters(t *testing.T) {
 	programs = acpPrograms()
 	if len(programs) != 3 || programs[2].path != filepath.Join(dir, "qwen.exe") || len(programs[2].args) != 1 {
 		t.Fatal("native precedence", programs)
+	}
+}
+
+func TestCanvasACPTime(t *testing.T) {
+	for _, v := range []any{float64(1700000000), float64(1700000000123), "1700000000123", "2023-11-14T22:13:20.123Z"} {
+		if acpTimestamp(object{"updatedAt": v}) != 1700000000 {
+			t.Fatal(v)
+		}
+	}
+	if acpTimestamp(object{"updatedAt": "bad", "createdAt": "1700000000"}) != 1700000000 || acpTimestamp(object{"updatedAt": 0}) != 0 {
+		t.Fatal("timestamp fallback")
+	}
+}
+
+func TestACPExtraPrograms(t *testing.T) {
+	dir := t.TempDir()
+	for _, k := range []string{"PATH", "APPDATA", "LOCALAPPDATA", "ProgramFiles"} {
+		t.Setenv(k, dir)
+	}
+	install := func(rel string) {
+		path := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("fixture"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	install("node.exe")
+	for _, rel := range []string{"@github/copilot/npm-loader.js", "opencode-ai/bin/opencode.exe", "@augmentcode/auggie/auggie-v2.mjs", "@qoder-ai/qodercli/bundle/qodercli.js"} {
+		install("npm/node_modules/" + rel)
+	}
+	writeACPCatalogPE(t, filepath.Join(dir, "npm", "node_modules", "opencode-ai", "bin", "opencode.exe"))
+	install("cursor-agent.cmd")
+	if got := acpPrograms(); len(got) != 4 || got[0].name != "OpenCode" || got[1].name != "GitHub Copilot" || strings.Join(got[1].args[1:], " ") != "--acp --stdio" {
+		t.Fatal(got)
+	}
+	for _, n := range strings.Fields("dsh agy opencode gemini qwen cursor-agent copilot codebuddy kimi kiro-cli cline auggie kilo goose vibe-acp junie qodercli devin muse droid") {
+		install(n + ".exe")
+	}
+	seen := map[string]bool{}
+	for _, a := range acpPrograms() {
+		if seen[a.name] || filepath.Dir(a.path) != dir || filepath.Base(a.path) == "node.exe" {
+			t.Fatal(a)
+		}
+		seen[a.name] = true
+	}
+	if len(seen) != 20 {
+		t.Fatal(seen)
+	}
+}
+func TestACPPartialPage(t *testing.T) {
+	t.Setenv("CANVAS_FIXTURE", "1")
+	t.Setenv("CANVAS_PARTIAL", "1")
+	exe, _ := os.Executable()
+	p := acpProgram{"Demo", exe, []string{"-test.run=^TestACPFixture$"}}
+	home := t.TempDir()
+	for _, key := range []string{"HOME", "APPDATA", "XDG_CONFIG_HOME"} {
+		t.Setenv(key, home)
+	}
+	var c canvasClient
+	page := object{}
+	rows := c.scanACP(context.Background(), page, []acpProgram{p})
+	hints := page["detected"].([]string)
+	if len(rows) != 1 || len(c.acpRooms) != 1 || len(hints) != 1 || !strings.Contains(hints[0], "部分会话") {
+		t.Fatal(rows, hints)
+	}
+}
+func TestExtraEditorNames(t *testing.T) {
+	for _, name := range []string{"Code - Insiders", "VSCodium", "Trae-CN"} {
+		if !canvasApp(name) {
+			t.Fatal(name)
+		}
+	}
+	if canvasApp("VSCodium Backup") {
+		t.Fatal("unrelated tool")
+	}
+}
+
+func TestACPReplayRevokeWhileLoading(t *testing.T) {
+	home := isolateACPCatalogEnv(t)
+	gate := filepath.Join(home, "gate")
+	t.Setenv("CANVAS_LOAD_GATE", gate)
+	t.Setenv("CANVAS_FIXTURE", "1")
+	exe, _ := os.Executable()
+	on := true
+	for _, key := range []string{"canvas-allowed", canvasACP} {
+		if _, e := panelSwitch(key, &on); e != nil {
+			t.Fatal(e)
+		}
+	}
+	h := newHost(&extraDesktop{})
+	c := &h.canvas
+	c.ensureEpoch(h.instance)
+	id := "acp/slow"
+	c.acpRooms = map[string]acpRoom{id: {program: acpProgram{"Demo", exe, []string{"-test.run=^TestACPFixture$"}}, native: "one", load: true, cwd: home, summary: object{"id": id}}}
+	raw, _ := json.Marshal(object{"_0": canvasRequest{Op: "read", Thread: id, Session: h.instance}})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	result := make(chan object, 2)
+	read := func() { result <- h.canvasRPC(ctx, raw, nil) }
+	go read()
+	for {
+		if _, e := os.Stat(gate + ".started"); e == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("fixture not started")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !c.mu.TryLock() {
+		t.Fatal("slow replay held shared RPC lock")
+	}
+	entry := c.acpHistory[id]
+	before := entry.used
+	c.mu.Unlock()
+	go read()
+	for {
+		c.mu.Lock()
+		waiting := entry.used.After(before)
+		c.mu.Unlock()
+		if waiting {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("second read blocked")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if len(acpReplaySlots) != 1 {
+		t.Error("duplicate process")
+	}
+	on = false
+	if _, e := panelSwitch(canvasACP, &on); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(gate, nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case res := <-result:
+			if co(co(res["state"])["_0"])["agentPage"] != nil {
+				t.Error("revoked read leaked")
+			}
+		case <-ctx.Done():
+			t.Fatal("timeout")
+		}
+	}
+	if len(entry.rows) != 0 {
+		t.Error("revoked data cached")
 	}
 }

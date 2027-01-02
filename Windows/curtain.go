@@ -123,6 +123,16 @@ func (h *host) endPrivacy(revoke bool) {
 		p.allowed = false
 	}
 }
+
+// A delayed callback from a previous curtain must not close a new one.
+func (h *host) closeLocalCurtain(stop chan struct{}) {
+	h.Lock()
+	defer h.Unlock()
+	if stop != nil && h.privacy.stop == stop {
+		h.endPrivacy(false)
+	}
+}
+
 func (h *host) grantPrivacy(enable bool) bool {
 	h.Lock()
 	defer h.Unlock()
@@ -153,13 +163,7 @@ func (h *host) privacyRequest(raw json.RawMessage) object {
 			return reject("隐私屏已开启，请刷新列表。")
 		}
 		stop := make(chan struct{})
-		err := openCurtain(p.exitKey, stop, func() {
-			h.Lock()
-			defer h.Unlock()
-			if p.stop == stop {
-				h.endPrivacy(true)
-			}
-		})
+		err := openCurtain(p.exitKey, stop, func() { h.closeLocalCurtain(stop) })
 		if err != nil {
 			return reject(err.Error())
 		}

@@ -16,8 +16,9 @@ import (
 )
 
 type probeStats struct {
-	requests    [2]atomic.Int32
-	dropSuccess atomic.Bool
+	requests      [2]atomic.Int32
+	dropSuccess   atomic.Bool
+	dropVideoOnce atomic.Bool
 }
 type pathLab struct {
 	stats *probeStats
@@ -40,6 +41,9 @@ type labSocket struct {
 func (s *labSocket) WriteTo(b []byte, dst net.Addr) (int, error) {
 	delay := s.delay.Load()
 	if delay < 0 || int(dst.(*net.UDPAddr).IP.To4()[3])/100 != s.lane {
+		return len(b), nil
+	}
+	if s.stats != nil && len(b) > 500 && b[0]>>6 == 2 && b[1]&127 >= 96 && s.stats.dropVideoOnce.CompareAndSwap(true, false) {
 		return len(b), nil
 	}
 	if s.stats != nil && stun.IsMessage(b) {

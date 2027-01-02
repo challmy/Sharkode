@@ -179,6 +179,7 @@ final class Host: ObservableObject {
     }
 
     private func forgetLocalBinding(expired:Bool=false) {
+        allowPilotVoice(false)
         SkyConsent.shared.revoke()
         credentialExpired=expired
         cancelInvite()
@@ -275,12 +276,15 @@ final class Host: ObservableObject {
     private var windowReceipts = [UUID:String]()
     private func canvasWindowList() async -> [ChatThread] {
         guard agentAuto,agentPaths("excluded").isEmpty, let rows = try? await desktop.windows() else {return []}
-        let names:Set<String> = ["cursor","claude","chatgpt","codex","豆包","豆包工作","豆包工作浏览器","doubao","doubaowork","doubao work","千问","千问办公","qwen","qwen work","qwenwork","workbuddy","workbody","扣子","扣子编程","扣子空间","coze","coze space","trae","trae cn","kiro","windsurf","antigravity","opencode","kimi","deepseek","cherry studio","chatbox","perplexity","grok","gemini","codebuddy","qoder","visual studio code","openclaw","openwork","通义千问","腾讯元宝","元宝","文心一言","智谱清言","腾讯 codebuddy","飞书妙记"]
+        let names:Set<String> = ["cursor","claude","chatgpt","codex","豆包","豆包工作","doubao","doubaowork","doubao work","千问","千问办公","qwen","qwen desktop","qwen-desktop","qwen work","qwenwork","qwenworkcn","workbuddy","workbody","扣子","扣子编程","扣子空间","coze","coze space","trae","trae cn","kiro","windsurf","antigravity","opencode","kimi","deepseek","cherry studio","chatbox","perplexity","grok","gemini","codebuddy","qoder","visual studio code","openclaw","openwork","通义千问","腾讯元宝","元宝","文心一言","智谱清言","腾讯 codebuddy","飞书妙记"]
         var current = [String:WindowTarget]()
         var result = [ChatThread]()
         for var window in rows where !window.isDisplay && !window.title.isEmpty &&
             (window.watchHandle != nil || AgentControls.agentName(window.app) != nil || names.contains(window.app.lowercased())) {
-            let key = "live/" + ChatCall.watch(window.id+"|"+window.app+"|"+window.title)
+            // Harness exposes sidebar and tools in the same accessibility tree.
+            // Its ACP catalog is the only reliable per-conversation source.
+            if AgentControls.agentName(window.app) == "DeepSeek Harness" { continue }
+            let key = "live/" + ChatCall.watch(window.id + "|" + window.app + "|" + window.title)
             window.icon = nil
             current[key] = window
             result.append(ChatThread(id:key,title:String(window.title.prefix(80)),preview:"当前窗口 · 可访问文字",updated:0,
@@ -290,12 +294,36 @@ final class Host: ObservableObject {
         canvasWindows = current
         return result
     }
-    private func canvasWindow(_ q:ChatCall) throws -> ChatPage {
+    private func canvasWindow(_ q:ChatCall) async throws -> ChatPage {
         guard agentAuto,agentPaths("excluded").isEmpty,let mac = desktop as? MacDesktop,
               let target = canvasWindows[q.thread] else {throw LinkError("窗口已变化，请返回列表刷新。")}
         if q.op == .receipt {return ChatPage(receipt:windowReceipts[q.id] ?? "unknown")}
         guard q.op == .read || q.op == .send, q.chatOptions == nil, q.timeline != true,
               q.macIDs == nil, q.fileIDs == nil else {throw LinkError("当前窗口仅支持文字。")}
+        if let client=CanvasChatSurface.Client(target.app) {
+            let surface=try mac.chatSurface(target,client)
+            if q.op == .read {
+                let current=surface.scan(controls:false)
+                let preview=current.preview
+                return ChatPage(lines:preview.text.isEmpty ? []:[ChatLine(id:"visible",role:"window",text:preview.text)],revision:current.revision,note:preview.note)
+            }
+            if let receipt=windowReceipts[q.id]{return ChatPage(receipt:receipt)}
+            guard let revision=q.revision,!revision.isEmpty else {throw LinkError("请刷新当前对话。")}
+            if windowReceipts.count>=500 {windowReceipts.removeAll()}
+            windowReceipts[q.id]="unknown"
+            let epoch=generation
+            let valid = { [self] in
+                guard online,generation==epoch,agentAuto,agentPaths("excluded").isEmpty,
+                      canvasWindows[q.thread]?.id==target.id,let now=try? mac.chatSurface(target,client) else {return false}
+                return CFEqual(now.root,surface.root)
+            }
+            let button=try await surface.prepare(q.text,revision:revision,valid:valid)
+            guard valid(),AXUIElementPerformAction(button,kAXPressAction as CFString) == .success else {
+                throw LinkError("未确认发送结果，请在 Core 核对草稿。")
+            }
+            windowReceipts[q.id]="accepted"
+            return ChatPage(receipt:"accepted")
+        }
         if q.op == .send {
             if let receipt = windowReceipts[q.id] {return ChatPage(receipt:receipt)}
             guard let revision = q.revision, !revision.isEmpty,
@@ -315,9 +343,31 @@ final class Host: ObservableObject {
     }
     private var savingFiles = Set<UUID>()
     private let agentHost=AgentHost()
+    @Published private(set) var cherryTopics:CherrySnapshot?
+    private var cherryOwner:String?
+    private var cherryImportID=UUID()
+    func clearCherryTopics(){
+        cherryImportID=UUID()
+        cherryTopics=nil
+        cherryOwner=nil
+        agentHost.setCherrySnapshot(nil)
+    }
+    func importCherryTopics() async throws {
+        guard let key=agentKey,agentAuto,agentPaths("excluded").isEmpty,
+              let reader=Bundle.main.url(forResource:"cherry-topics",withExtension:"html") else {throw LinkError("请先配对并开启自动发现，存在排除项目时不可导入。")}
+        let ticket=UUID()
+        cherryImportID=ticket
+        let source=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/CherryStudio/IndexedDB/file__0.indexeddb.leveldb")
+        let result=try await Task.detached(priority:.utility){try CherrySnapshot.collect(source:source,reader:reader)}.value
+        guard ticket==cherryImportID,key==agentKey,agentAuto,agentPaths("excluded").isEmpty else {throw CancellationError()}
+        agentHost.setCherrySnapshot(result)
+        cherryOwner=key
+        cherryTopics=result
+    }
     private var agentKey:String? { savedPairing?.device.map{"agent.chat."+($0.uuidString)} }
     var agentFolder:String {agentKey.flatMap{UserDefaults.standard.string(forKey:$0)} ?? ""}
-    var agentGravity:Bool {agentKey.map{UserDefaults.standard.bool(forKey:$0+".gravity")} ?? false}
+    var agentCherry:Bool {agentKey.map{(UserDefaults.standard.object(forKey:$0+".cherry") as? Bool) ?? true} ?? false}
+    var agentGravity:Bool {agentKey.map{(UserDefaults.standard.object(forKey:$0+".gravity") as? Bool) ?? true} ?? false}
     var agentAuto:Bool {agentKey.map{(UserDefaults.standard.object(forKey:$0+".discover") as? Bool) ?? true} ?? false}
     func agentPaths(_ kind:String)->[String]{
         guard let key=agentKey else{return []}
@@ -367,15 +417,18 @@ final class Host: ObservableObject {
     }
     func updateAgentAccess(_ kind:String,paths:[String]=[],enabled:Bool=false) {
         guard let key=agentKey else{return}
+        if ["excluded","clear","discover"].contains(kind){clearCherryTopics()}
         agentHost.reset()
         objectWillChange.send()
         let prefs=UserDefaults.standard
+        if kind=="cherry"{prefs.set(enabled,forKey:key+".cherry");return}
         if kind=="gravity"{prefs.set(enabled,forKey:key+".gravity");return}
         if kind=="discover"{prefs.set(enabled,forKey:key+".discover");if enabled{prepareCanvasAccess()};return}
         if kind=="folders" || kind=="clear"{prefs.removeObject(forKey:key)}
         if kind=="clear"{
             prefs.set(false,forKey:key+".discover")
-            for k in ["folders","excluded","imports","adapters","gravity"]{prefs.removeObject(forKey:key+"."+k)}
+            for k in ["gravity","cherry"] { prefs.set(false,forKey:key+"."+k) }
+            for k in ["folders","excluded","imports","adapters"]{prefs.removeObject(forKey:key+"."+k)}
         }else{prefs.set(Array(Set(paths)).sorted(),forKey:key+"."+kind)}
         if kind=="folders" || kind=="excluded" {prepareCanvasAccess()}
     }
@@ -452,9 +505,22 @@ final class Host: ObservableObject {
         // Default to first-attempt mapping unless a local preference overrides it.
         applyTemporaryMapping(sharingPreference("temporaryMapping", defaultValue: true))
         // A previously remembered phone must never expand to all paired phones on upgrade.
+        // Migrate only the prior voice grant. Changing SkyDive later must not grant Pilot.
+        pilotVoiceAllowed = sharingPreference("pilotVoiceAllowed",defaultValue:sharingPreference("microphoneAllowed") && SkyConsent.shared.remembered == nil)
+        UserDefaults.standard.set(pilotVoiceAllowed,forKey:deviceKey+".pilotVoiceAllowed")
+        SkyReceiver.setupHost = self
         SkyReceiver.sharing = true
         applyMicrophone(sharingPreference("microphoneAllowed") && SkyConsent.shared.remembered == nil)
         startCloud()
+    }
+    @Published private(set) var pilotVoiceAllowed = false
+    func allowPilotVoice(_ enabled:Bool) {
+        guard !enabled || (account != nil && online && SkyConsent.shared.remembered == nil) else {return}
+        pilotVoiceAllowed=enabled
+        UserDefaults.standard.set(enabled,forKey:deviceKey+".pilotVoiceAllowed")
+        #if PILOT_HOST
+        if !enabled {RemotePilot.shared.close()}
+        #endif
     }
     @Published private(set) var microphoneAllowed = false
     func allowMicrophone(_ enabled: Bool) {
@@ -467,9 +533,6 @@ final class Host: ObservableObject {
         SkyReceiver.allowed = enabled
         if !enabled {
             SkyReceiver.current?.stop()
-            #if PILOT_HOST
-            RemotePilot.shared.close()
-            #endif
         }
     }
     @Published private(set) var privacyAllowed = false
@@ -581,10 +644,10 @@ final class Host: ObservableObject {
             let check: (NSEvent) -> Void = { [weak self] event in
                 guard let self, self.curtainLease == lease, !event.isARepeat,
                       PrivacyExitKey.matches(self.privacyExitKey, code: event.keyCode, modifiers: event.modifierFlags) else { return }
-                self.revokePrivacyForSession()
+                self.closeCurtain()
             }
             guard let global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: check) else {
-                revokePrivacyForSession()
+                closeCurtain()
                 return .rejected("无法监听退出键，请检查电脑的辅助功能权限。")
             }
             exitMonitors.append(global)
@@ -597,7 +660,7 @@ final class Host: ObservableObject {
                         let now = ProcessInfo.processInfo.systemUptime
                         if downAt == nil { downAt = now }
                         if self?.privacyExitKey == "Esc" || now - (downAt ?? now) >= 2 {
-                            self?.revokePrivacyForSession()
+                            self?.closeCurtain()
                             return
                         }
                     } else { downAt = nil }
@@ -635,9 +698,14 @@ final class Host: ObservableObject {
         #endif
         applyTemporaryMapping(false)
         SkyReceiver.sharing = false
+        SkyReceiver.setupHost = nil
+        pilotVoiceAllowed=false
+        #if PILOT_HOST
+        RemotePilot.shared.close()
+        #endif
         applyMicrophone(false)
         revokePrivacyForSession()
-        agentHost.reset();agentHost.follow([])
+        clearCherryTopics();agentHost.reset();agentHost.follow([])
         watchWorker?.cancel();watchWorker=nil
         cloudWorker?.cancel(); cloudWorker = nil; cloudNote = ""
         (desktop as? MacDesktop)?.cancelChatFocus()
@@ -677,11 +745,12 @@ final class Host: ObservableObject {
             if call.op != .list && call.session != epoch {return .rejected("共享已变化，请重新打开 AI 对话。")}
             do {
                 if call.thread.hasPrefix("live/") {
-                    let page = try canvasWindow(call)
+                    let page = try await canvasWindow(call)
+                    guard online,generation==epoch,desktop.inputEnabled else{return .rejected("共享已结束。")}
                     return .state(Snapshot(instance:epoch,computer:ProcessInfo.processInfo.hostName,inputEnabled:true,agentPage:page))
                 }
                 let urls = try attachments.chatURLs(call)
-                var page=try await agentHost.perform(call,folder:agentPaths("folders").first ?? "",auto:agentAuto,gravityHistory:agentGravity,manual:agentPaths("folders"),hidden:agentPaths("excluded"),adapters:agentPaths("adapters"),imports:agentPaths("imports"), files:urls, claudeWindow:{ [weak self] id in
+                var page=try await agentHost.perform(call,folder:agentPaths("folders").first ?? "",auto:agentAuto,gravityHistory:agentGravity,cherryHistory:agentCherry,topics:cherryOwner==agentKey ? cherryTopics:nil,manual:agentPaths("folders"),hidden:agentPaths("excluded"),adapters:agentPaths("adapters"),imports:agentPaths("imports"), files:urls, claudeWindow:{ [weak self] id in
                     guard let self,self.online,self.generation==epoch,let mac=self.desktop as? MacDesktop else{return false}
                     return mac.canvasTargets("Claude Code",id).count == 1
                 }, deliver:{ [weak self] provider,id,text in

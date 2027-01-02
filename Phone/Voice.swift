@@ -257,7 +257,7 @@ private struct SkyReceipt {
         heard = heard || audio
     }
     func expired(at now:ContinuousClock.Instant = .now, pilot:Bool=false,continuous:Bool=false)->Bool {
-        if continuous && pilot && granted {return last.duration(to:now) > .seconds(4)}
+        if continuous && granted {return last.duration(to:now) > (pilot ? .seconds(4) : .seconds(2))}
         // Numbered Pilot frames can be retransmitted for up to 850 ms.
         // Allow the Mac time to drain its queue and acknowledge after that.
         return last.duration(to:now) > (granted ? (pilot ? .milliseconds(1750):.milliseconds(850)):.seconds(2))
@@ -381,7 +381,9 @@ private struct SkyReceipt {
             }
             if !Task.isCancelled,let self,self.modeID==id {
                 let interrupted=self.windowsHost && !self.pendingID.isEmpty
-                self.exitMode()
+                if self.handsFree {self.exitMode();return}
+                if interrupted {self.outcome("failed")}
+                self.ready=false;self.retry=true;self.status=self.prompt
                 if interrupted {self.presentPilot("直连中断，未收到执行结果，请先核对电脑画面。")}
             }
         }
@@ -400,16 +402,70 @@ private struct SkyReceipt {
         pilotReply="";lastPilotReply=""
         presentPilot(reason)
     }
+    // No configuration dialog for a capture failure. 469 used 7 for
+    // both missing drivers and temporary protection failures.
+    private func skyAudioIssue(_ code:UInt8) {
+        exitMode()
+        let text:String
+        switch code {
+        case 50: text="电脑无法启动麦克风保护，请检查是否被系统拦截。"
+        case 51: text="请在 Windows 声音设置中启用 CABLE Output 录音设备。"
+        case 52: text="请取消 CABLE Output 静音并调高录音音量。"
+        case 53: text="无法确认麦克风已隔离，请关闭占用麦克风的程序后重试。"
+        case 54: text="请将 Windows 默认输入和默认通信输入设为 CABLE Output。"
+        case 55: text="电脑启动麦克风保护超时，请稍后再试。"
+        default: text="请检查 Windows 上的 VB-CABLE 和 Sharkode 设置里的 SkyDive 麦克风状态。"
+        }
+        presentPilot(text)
+    }
     func guide(_ reason:String,_ device:UUID?) {
-        let number=device.flatMap{Self.identity($0)}.map{SHA256.hash(data:$0).prefix(4).map{String(format:"%02X",$0)}.joined()}
+        let wasPilot=pilot
         stop("请检查电脑配置")
-        if windowsHost && !pilot {
-            setup=reason+"\n\n在 Windows 的「设置 → 语音控制」中允许 Skydive 实时传音，安装 VB-CABLE 并重启。打开 ChatGPT → Skydive，选择 CABLE Output 作为麦克风。"
+        if wasPilot {
+            if !pilot {presentPilot(reason);return}
+            retry=true
+            setup=reason+"\n\n"+(windowsHost ? "在电脑打开「设置 → 语音控制 → Sharkode Pilot」，确认模型和手机操作权限。" : "在 Mac 打开「设置 → 连接与隐私 → Sharkode Pilot」，确认模型和手机操作权限。")
             return
         }
-        if pilot && windowsHost {retry=true;setup=reason+"\n\n请在 Windows 的「设置 → 语音控制 → Sharkode Pilot」中配置模型并授权。无需安装 VB-CABLE。";return}
-        if pilot {retry=true;setup=reason+"\n\n在电脑打开「设置 → 连接与隐私 → Sharkode Pilot」，确认模型和手机操作权限。";return}
-        setup=reason+"\n\n在 Mac 打开 Sharkode → 设置 → Skydive 实时传音，按提示完成配置。"+(number.map{"\n本机识别码 · "+$0} ?? "")
+        setup=reason+"\n\n在电脑上完成首次配置后，保持本页打开即可继续。"+(windowsHost ? "" : (device.flatMap{Self.identity($0)}.map{"\n手机识别码 · "+SHA256.hash(data:$0).prefix(4).map{String(format:"%02X",$0)}.joined()} ?? ""))
+    }
+
+    func requestSkySetup(_ device:UUID?) {
+        guard !pilot,let device,routeDevice==nil || device==routeDevice else{return}
+        setup=nil
+        stop()
+        enabled=true;routeDevice=device;status="正在打开电脑配置…"
+        let previous=preparation
+        preparation=Task {
+            await previous?.value
+            guard !Task.isCancelled else{return}
+            do {
+                let link=try await SkyRoute.wait(device){status=$0}
+                var uuid=UUID().uuid
+                let id=withUnsafeBytes(of:&uuid){Data($0)}
+                var received=false
+                for step in 0..<120 {
+                    guard !Task.isCancelled,enabled,!pilot,SkyRoute.current(device,link) else {break}
+                    if !received && step>=4 {break}
+                    try link.sendMic(Data([received ? 15:14])+id)
+                    let until=ContinuousClock.now.advanced(by:.seconds(1))
+                    while ContinuousClock.now<until {
+                        let packet=try await Task.detached {try link.readMic(100)}.value
+                        guard !Task.isCancelled,enabled,!pilot,SkyRoute.current(device,link) else {return}
+                        guard packet.count==17,packet.dropFirst()==id else {continue}
+                        if let code=packet.first,(50...55).contains(code){skyAudioIssue(code);return}
+                        if packet.first==16 && UIApplication.shared.applicationState == .active {
+                            preparation=nil
+                            prepare(device,pilot:false)
+                            return
+                        }
+                        if packet.first==17 {received=true;status="请在电脑完成配置"}
+                    }
+                }
+            } catch {}
+            guard !Task.isCancelled,enabled,!pilot else{return}
+            setup="未确认配置完成。请在电脑的 Sharkode 设置中打开 SkyDive，配置后重新检测。"
+        }
     }
     @Published var enabled=false
     @Published var status=""
@@ -427,6 +483,7 @@ private struct SkyReceipt {
     private var modeID:Data?
     private weak var modeLink:PeerLink?
     func exitMode(){
+        recovery?.cancel();recovery=nil;failures=0;connectedAt=nil
         handsFree=false;confirmHandsFree=false
         pendingID=""
         let end:UInt8=pilot ? 24:12
@@ -486,6 +543,7 @@ private struct SkyReceipt {
                     guard !Task.isCancelled,enabled else {return}
                     guard SkyRoute.current(device,p) else {throw LinkError("直连已切换，请按住重试")}
                     guard reply.count==17, Data(reply.dropFirst())==id else {continue}
+                    if !pilot,let code=reply.first, (50...55).contains(code) || (windowsHost && code==7) {skyAudioIssue(code);return}
                     switch reply.first {
                     case 42 where pilot: setup=nil;retry=false;usage("ready",entry);ready=true;startLive(device)
                     case 21 where pilot: setup=nil;retry=false;usage("ready",entry);ready=true;status=prompt;watch()
@@ -502,10 +560,12 @@ private struct SkyReceipt {
                     case 4 where pilot && windowsHost, 27 where pilot && windowsHost: pilotUnavailable("Pilot 正忙，请稍后再按住说话。")
                     case 27: guide("Pilot 正在使用中，或停止快捷键被占用。",device)
                     case 11 where !pilot: usage("ready",entry);ready=true;startLive(device)
-                    case 4: guide("这台 iPhone 尚未获得传音授权。",device)
-                    case 5: guide("无法打开虚拟音频设备。",device)
+                    case 4 where pilot: guide("请在 Pilot 设置中允许这台手机发送语音指令。",device)
+                    case 5 where pilot,6 where pilot,7 where pilot: guide("Pilot 语音通道未就绪，请重新连接电脑。",device)
+                    case 4: guide("请在电脑上允许这台手机传音。",device)
+                    case 5: guide("SkyDive 音频连接失败。",device)
                     case 6: guide("请先在电脑的 ChatGPT 中启用 Skydive。",device)
-                    case 7: guide(windowsHost ? "没有找到唯一可用的 CABLE Input。":"请检查实时音频组件、48 kHz 格式及扬声器。",device)
+                    case 7: guide("这台电脑还没有准备好 SkyDive 语音环境。",device)
                     default: continue
                     }
                     return
@@ -521,6 +581,76 @@ private struct SkyReceipt {
             if !Task.isCancelled {if pilot && windowsHost {pilotUnavailable("没有收到 Pilot 回应，请检查直连后重试。")} else if pilot {guide("没有收到 Pilot 回应，请检查电脑版本和直连。",device)} else {status="SkyDive 未响应，点按退出后重试"}}
         }
     }
+    weak var liveModel: PhoneModel?
+    private var recovery:Task<Void,Never>?
+    private var failures=0
+    private var connectedAt:ContinuousClock.Instant?
+    private func available(_ device:UUID)->Bool {
+        guard let model=liveModel else{return false}
+        return UIApplication.shared.applicationState == .active && model.pairing?.device==device &&
+            model.online && model.target?.isDisplay==true && !model.switchingPreview &&
+            model.snapshot?.inputEnabled==true
+    }
+
+    // Keep the user's mode, never the old recording. A new transport gets a
+    // fresh authorization handshake. Never retransmit speech or submit a turn.
+    func recoverLive(_ reason:String=""){
+        guard handsFree,enabled,!confirmHandsFree,recovery==nil,let device=routeDevice else{return}
+        if let connectedAt,connectedAt.duration(to:.now) >= .seconds(15) {failures=0}
+        connectedAt=nil
+        failures=min(6,failures+1)
+        let delay=min(3200,350 << (failures-1))
+        let previous=session
+        endAudio()
+        status="正在恢复传音"
+        if !reason.isEmpty {presentPilot(reason)}
+        recovery=Task { [weak self] in
+            await previous?.value
+            do {try await Task.sleep(for:.milliseconds(delay))} catch {return}
+            while !Task.isCancelled {
+                guard let self,self.enabled,self.handsFree,self.routeDevice==device else{return}
+                guard self.available(device) else {
+                    do {try await Task.sleep(for:.milliseconds(350))} catch {return}
+                    continue
+                }
+                do {
+                    let link=try await SkyRoute.wait(device,timeout:.seconds(3)){_ in }
+                    try Task.checkCancellation()
+                    guard self.available(device),SkyRoute.current(device,link) else{continue}
+                    if self.pilot {
+                        let same=link === self.modeLink
+                        // The host accepts repeated ARM packets only for the same mode.
+                        // Keep that ID across lost arm replies, never the PCM stream ID.
+                        guard let id=self.modeID,id.count==16 else {self.exitMode();return}
+                        if !same,let key=Self.identity(device){try link.sendMic(Data([13])+key)}
+                        // Poll a surviving mode rather than waking a manually stopped host.
+                        try link.sendMic(Data([same ? 31:20])+id)
+                        let deadline=ContinuousClock.now.advanced(by:.seconds(2))
+                        var accepted=false
+                        while ContinuousClock.now<deadline {
+                            let packet=try await Task.detached {try link.readMic(80)}.value
+                            try Task.checkCancellation()
+                            guard SkyRoute.current(device,link),self.available(device) else{break}
+                            guard packet.count>=17,Data(packet[1..<17])==id else{continue}
+                            let code=packet[0]
+                            if code==4 || code==25 || code==26 || code==30 || (!same && code==21) {
+                                self.exitMode();self.presentPilot("电脑已停止实时 Pilot，请检查模式与授权。");return
+                            }
+                            if same ? (32...37).contains(code) : code==42 {accepted=true;break}
+                        }
+                        guard accepted else {throw LinkError("等待电脑恢复")}
+                        self.modeID=id;self.modeLink=link
+                    }
+                    self.recovery=nil
+                    self.begin(device)
+                    return
+                } catch {
+                    do {try await Task.sleep(for:.seconds(2))} catch {return}
+                }
+            }
+        }
+    }
+
     func stop(_ message:String="",commit:Bool=false){
         if handsFree {
             let problem=message
@@ -530,6 +660,9 @@ private struct SkyReceipt {
         }
         // Replacing the compact pad with the fullscreen pad cancels a hold only.
         if pilot && enabled && session == nil && (message.isEmpty || commit) {return}
+        endAudio(message,commit:commit)
+    }
+    private func endAudio(_ message:String="",commit:Bool=false){
         limitTimer?.cancel();limitTimer=nil;remaining=0
         // Windows verifies the numbered audio before running any operation.
         // The first audio receipt can still be in flight when the finger lifts.
@@ -560,7 +693,10 @@ private struct SkyReceipt {
         if pilot && !message.isEmpty {keepErrorUntil=ContinuousClock.now.advanced(by:.seconds(4))}
         if pilot && !message.isEmpty { presentPilot(message) }
         active=false;status=submit ? "Pilot 正在处理":(pilot ? prompt : message);power=0;frames=0
-        watch()
+        if !handsFree {watch()}
+    }
+    private func interrupted(_ message:String){
+        if handsFree {recoverLive()} else {stop(message)}
     }
     func begin(_ device:UUID?){
         guard session==nil,enabled,!confirmHandsFree, pilot || handsFree else{return}
@@ -599,7 +735,8 @@ private struct SkyReceipt {
                 status="正在连接麦克风"
                 let ok=AVAudioApplication.shared.recordPermission == .granted ? true : await AVAudioApplication.requestRecordPermission()
                 try Task.checkCancellation()
-                guard ok else {throw LinkError("请允许麦克风权限")}
+                guard ok else {stop("请允许麦克风权限");return}
+                if handsFree && !available(device) {recoverLive();return}
                 guard SkyRoute.current(device,p) else {throw LinkError("直连已切换，请重新按住")}
                 let audio=AVAudioSession.sharedInstance()
                 try audio.setCategory(.playAndRecord,mode:.measurement,options:[.mixWithOthers,.defaultToSpeaker])
@@ -614,7 +751,7 @@ private struct SkyReceipt {
                     if case .dropped = sink.yield(bytes), numbered {
                         Task { @MainActor [weak self] in
                             guard let self,self.token==id else{return}
-                            self.stop(self.handsFree ? "手机采音积压，已停止免提":"手机采音积压，已取消本次指令")
+                            self.interrupted("手机采音积压，已取消本次指令")
                         }
                     }
                 }
@@ -646,35 +783,39 @@ private struct SkyReceipt {
                     while !Task.isCancelled {
                         let packet=try? await Task.detached(operation:{try p.readMic(45)}).value
                         guard !Task.isCancelled,self.token==id else{return}
-                        guard let msg=packet else {self.stop(receipt.granted ? receipt.interruption:"直连已断开");return}
+                        guard let msg=packet else {self.interrupted(receipt.granted ? receipt.interruption:"直连已断开");return}
                         if self.handsFree,self.pilot,msg.count>17,Data(msg[1..<17])==id {
                             let text=String(decoding:msg.dropFirst(17),as:UTF8.self)
                             switch msg.first {
                             case 44:self.presentPilot(text);self.status="正在听 · 点按结束"
-                            case 45:self.stop(text);return
+                            case 45:self.recoverLive(text);return
                             case 46:if text=="正在思考 · 可打断" {self.pilotReply="";self.lastPilotReply=""};self.status=text
                             default:break
                             }
                         }
                         if msg.count==17,Data(msg.dropFirst())==id {
+                            if !self.pilot,let code=msg.first, (50...55).contains(code) || (self.windowsHost && code==7) {self.skyAudioIssue(code);return}
                             switch msg.first {
                             case 2: receipt.confirm(audio:false);self.status="传音已连接"
-                            case 9: receipt.confirm(audio:true);if !self.active { self.usage("heard",self.actionID,since:self.pressedAt);self.active=true;self.status=self.handsFree ? (self.pilot ? "连接模型中…":"正在传音 · 点按结束") : "正在听 · 松手执行" }
-                            case 29:self.stop("电脑未收到完整语音，请重说");return
+                            case 9: receipt.confirm(audio:true);if !self.active { self.usage("heard",self.actionID,since:self.pressedAt);self.active=true;self.connectedAt = .now;self.status=self.handsFree ? (self.pilot ? "连接模型中…":"正在传音 · 点按结束") : "正在听 · 松手执行" }
+                            case 29:self.interrupted("电脑未收到完整语音，请重说");return
                             case 30:self.exitMode();return
+                            case 5 where self.handsFree && !self.pilot:self.recoverLive();return
                             case 4 where self.pilot && self.windowsHost:
                                 self.stop("Pilot 正忙或收到了重复请求，请稍后再说。");return
                             case _ where self.pilot && self.windowsHost:
                                 self.stop("未能开始本次 Pilot 录音，请重试。");return
-                            case 5:self.guide("请检查电脑虚拟声卡。",device);return
+                            case _ where self.pilot:self.guide("请确认 Pilot 手机授权并检查直连。",device);return
+                            case 5:self.guide("SkyDive 语音通道无法打开。",device);return
                             case 6:self.guide("请先在电脑的 ChatGPT 中启用 Skydive。",device);return
-                            case 7:self.guide(self.windowsHost ? "没有找到唯一可用的 CABLE Input。":"请检查音频组件是否为 48 kHz。",device);return
+                            case 7:self.guide("SkyDive 音频组件尚未就绪。",device);return
                             default:self.guide("这台 iPhone 尚未获得传音授权。",device);return
                             }
                         }
-                        guard SkyRoute.current(device,p) else {self.stop("语音直连已切换或断开，请重新连接");return}
+                        if self.handsFree && self.engine?.isRunning != true {self.recoverLive();return}
+                        guard SkyRoute.current(device,p) else {self.interrupted("语音直连已切换或断开，请重新连接");return}
                         if receipt.expired(pilot:self.pilot,continuous:self.handsFree) {
-                            self.stop(self.pilot ? "未收到电脑语音回执，请重说":receipt.interruption);return
+                            self.interrupted(self.pilot ? "未收到电脑语音回执，请重说":receipt.interruption);return
                         }
                     }
                 }
@@ -686,7 +827,7 @@ private struct SkyReceipt {
                     pending.append(b)
                     if pilot {
                         // Never discard the first syllables while waiting for the Mac.
-                        guard pending.count<=64000 else {stop("电脑响应超时，请重说");return}
+                        guard pending.count<=64000 else {interrupted("电脑响应超时，请重说");return}
                         if !receipt.granted {continue}
                     } else {
                         if !receipt.granted {pending=Data(pending.suffix(2560));continue}
@@ -698,7 +839,7 @@ private struct SkyReceipt {
                         if pilot {packet.append(Self.index(frames))}
                         packet.append(bytes)
                         guard try await sender.send(packet,on:p,retryBusy:pilot && handsFree) else {
-                            if pilot {stop("语音发送拥堵，请重说");return}
+                            if pilot {interrupted("语音发送拥堵，请重说");return}
                             continue
                         }
                         guard token == id, !Task.isCancelled else {return}
@@ -710,7 +851,7 @@ private struct SkyReceipt {
                         if tick%3==0 {power=bytes.withUnsafeBytes{raw in min(1,Float(raw.bindMemory(to:Int16.self).map{abs(Int($0))}.max() ?? 0)/10000)}}
                     }
                 }
-            } catch {if token==id {stop(receipt.granted ? receipt.interruption : (error as? LinkError)?.message ?? "\(stage)（\((error as NSError).code)）")}}
+            } catch {if token==id {interrupted(receipt.granted ? receipt.interruption : (error as? LinkError)?.message ?? "\(stage)（\((error as NSError).code)）")}}
         }
     }
 }

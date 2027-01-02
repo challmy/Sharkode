@@ -253,9 +253,15 @@ func TestCanvasCodexLocalEndToEnd(t *testing.T) {
 		return out
 	}
 
-	// 1. Both switches default OFF: neither list nor read touches local Codex history.
+	for _, key := range []string{canvasExtra, canvasHistory} {
+		disabled := false
+		if _, err := panelSwitch(key, &disabled); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 1. Both switches explicitly OFF: neither list nor read touches local Codex history.
 	if sharingPreference(canvasExtra) || sharingPreference(canvasHistory) {
-		t.Fatal("local history switches must default to false")
+		t.Fatal("local history switches must respect opt-out")
 	}
 	if p, _ := run(object{"op": "list", "chatOptions": "includeWindows"}); len(localRows(p)) != 0 || c.codexLocal.rooms != nil {
 		t.Fatalf("default consent leaked local Codex rows: %v", localRows(p))
@@ -431,6 +437,85 @@ func TestCanvasCodexLocalEndToEnd(t *testing.T) {
 	}
 	if _, e := panelSwitch(canvasExtra, &yes); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestCanvasCodexLocalSessionSurvivesToolOutput(t *testing.T) {
+	home := t.TempDir()
+	for _, key := range []string{"HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"} {
+		t.Setenv(key, home)
+	}
+	codexHome := filepath.Join(home, "codex-custom")
+	t.Setenv("CODEX_HOME", codexHome)
+	yes := true
+	for _, setting := range []string{"canvas-allowed", canvasExtra, canvasHistory} {
+		if _, err := panelSwitch(setting, &yes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := writeCodexTestFile(t, codexHome, filepath.Join("sessions", "2026", "12", "25", "rollout-2026-12-25T10-00-00-"+codexTestIDActive+".jsonl"), []string{
+		codexTestMeta(codexTestIDActive, nil),
+		codexTestUser("u", "Read the build log"),
+		codexTestAgent("a", "I will check it"),
+	}, time.Time{})
+	writeCodexTestFile(t, codexHome, filepath.Join("archived_sessions", "rollout-2026-12-25T10-00-00-"+codexTestIDArchived+".jsonl"), []string{
+		codexTestMeta(codexTestIDArchived, nil),
+	}, time.Time{})
+
+	h := newHost(&testDesktop{})
+	c := &h.canvas
+	c.ensureEpoch(h.instance)
+	defer func() {
+		if c.timer != nil {
+			c.timer.Stop()
+		}
+	}()
+	run := func(op, threadID string) object {
+		t.Helper()
+		q := object{"op": op, "session": h.instance, "thread": threadID}
+		if op == "list" {
+			c.call = func(string, object) (object, error) { return nil, errors.New("codex offline") }
+			q["chatOptions"] = "includeWindows"
+		}
+		raw, err := json.Marshal(object{"_0": q})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := h.canvasRPC(context.Background(), raw, func(string, string) error { return nil })
+		if rejected := co(response["rejected"]); rejected != nil {
+			t.Fatalf("%s rejected: %s", op, cs(rejected["_0"]))
+		}
+		return co(co(co(response["state"])["_0"])["agentPage"])
+	}
+
+	before := codexObjList(run("list", "")["threads"])
+	if len(before) != 1 || cs(before[0]["title"]) != "Read the build log" || cs(before[0]["preview"]) != "I will check it" {
+		t.Fatalf("expected one session with its chat preview, got %v", before)
+	}
+	id := cs(before[0]["id"])
+	log, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolOutput := codexJSONLine(object{"type": "response_item", "payload": object{
+		"type": "function_call_output", "call_id": "build", "output": strings.Repeat("x", 129<<10),
+	}})
+	_, writeErr := log.WriteString(toolOutput + "\n")
+	if err := errors.Join(writeErr, log.Close()); err != nil {
+		t.Fatal(err)
+	}
+	c.codexLocal.at = time.Time{} // Expire the cached list without sleeping.
+
+	after := codexObjList(run("list", "")["threads"])
+	if len(after) != 1 || cs(after[0]["id"]) != id {
+		t.Fatalf("expected the same session after the tool output, got %v", after)
+	}
+	if cs(after[0]["title"]) == "" || cs(after[0]["preview"]) != "" {
+		t.Fatalf("expected a title without a tool-output preview, got %v", after[0])
+	}
+	lines := codexObjList(run("read", id)["lines"])
+	if len(lines) != 2 || cs(lines[0]["text"]) != "Read the build log" || cs(lines[1]["text"]) != "I will check it" {
+		t.Fatalf("expected the original conversation, got %v", lines)
 	}
 }
 

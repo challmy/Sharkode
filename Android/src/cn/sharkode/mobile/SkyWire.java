@@ -77,10 +77,7 @@ final class SkyWire {
             case 25:return "电脑尚未允许手机唤醒 Pilot。";
             case 26:return "请在电脑上保存模型配置。";
             case 27:return "Pilot 正在使用中，或停止快捷键被占用。";
-            case 4:return "这台手机尚未获得传音授权。";
-            case 5:return "请检查 电脑虚拟声卡。";
-            case 6:return "请先在电脑的 ChatGPT 中启用 Skydive。";
-            default:return "请检查实时音频组件、48 kHz 格式及扬声器。";
+            default:return "请检查 Pilot 授权与直连状态。";
         }
     }
     // Mic reads are nonblocking so a lost receipt or release can cancel even on a silent device.
@@ -115,7 +112,7 @@ final class SkyWire {
                     int kind=reply(Arrays.copyOf(response,17),id);
                     if(kind>=LIVE_REPLY&&kind<=LIVE_STATUS&&listener.current()){
                         String text=new String(response,17,response.length-17,java.nio.charset.StandardCharsets.UTF_8);
-                        if(kind==LIVE_FAILURE)throw new IOException(text);
+                        if(kind==LIVE_FAILURE){listener.message(kind,text);throw new IOException(text);}
                         phase=kind==LIVE_STATUS?text:"正在听 · 点按退出";
                         listener.message(kind,text);
                     }
@@ -124,11 +121,12 @@ final class SkyWire {
                 long now=SystemClock.elapsedRealtime();
                 if(code==GRANTED||code==HEARD){
                     if(!granted)listener.status("传音已连接",false,0);
-                    granted=true;deadline=now+(continuous?4000:850);
+                    granted=true;deadline=now+(continuous?4000:pilot?1750:2000);
                     if(code==HEARD&&!heard){heard=true;listener.status(continuous?phase:pilot?"正在听 · 松手执行":"正在传音",true,0);}
                 }else if(pilot&&(code==LOST||code==ENDED)){
-                    throw new IOException(code==LOST?"声音不完整，请重说":"Pilot 已退出");
-                }else if(code>=4&&code<=7){listener.denied(code);return;}
+                    if(code==ENDED){listener.denied(ENDED);return;}
+                    throw new IOException("声音不完整，请重说");
+                }else if(code>=4&&code<=7||!pilot&&code>=50&&code<=55){listener.denied(code);return;}
                 if(now>deadline)throw new IOException(heard?"传音中断，电脑已收到部分语音，请核对结果":granted?"未收到音频回执，请先核对结果":"电脑未响应传音请求");
                 int n=mic.read(pending,used,640);
                 if(n<0)throw new IOException("读取麦克风失败");

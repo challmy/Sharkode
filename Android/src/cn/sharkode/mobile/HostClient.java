@@ -70,6 +70,25 @@ final class HostClient {
         DirectAddressSettings.Target hint=directTarget;
         return new JSONObject().put("directAddress",hint==null?"":hint.address).put("directPort",hint==null?0:hint.port).put("email",email).put("computer",computer).put("target",target).put("token",token).put("device",device).put("secret",secret==null?"":Base64.encodeToString(secret,2));
     }
+    void joinAccount(String target)throws Exception{
+        String computerId=UUID.fromString(target).toString(),id=UUID.randomUUID().toString();
+        java.security.KeyPairGenerator generator=java.security.KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        java.security.KeyPair keys=generator.generateKeyPair();
+        // X.509 SubjectPublicKeyInfo ends in the DER PKCS#1 public key.
+        byte[] der=keys.getPublic().getEncoded();
+        if(der.length<270||der[der.length-270]!=0x30)throw new IOException("无法准备电脑连接");
+        String pub=Base64.encodeToString(Arrays.copyOfRange(der,der.length-270,der.length),Base64.NO_WRAP);
+        JSONObject reply=post("devices/"+computerId+"/join",new JSONObject().put("id",id).put("data",pub));
+        if(!id.equalsIgnoreCase(reply.getString("id")))throw new IOException("连接请求已变化，请重试");
+        Cipher cipher=Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
+        cipher.init(Cipher.DECRYPT_MODE,keys.getPrivate(),new OAEPParameterSpec("SHA-256","MGF1",java.security.spec.MGF1ParameterSpec.SHA256,PSource.PSpecified.DEFAULT));
+        byte[] result=cipher.doFinal(Base64.decode(reply.getString("data"),Base64.DEFAULT));
+        byte[] prefix=(computerId+"/"+id+"/").getBytes(UTF_8);
+        if(result.length!=prefix.length+32||!Arrays.equals(prefix,Arrays.copyOf(result,prefix.length)))throw new IOException("连接信息不匹配，请重试");
+        secret=Arrays.copyOfRange(result,prefix.length,result.length);
+        device=computerId;
+    }
     void restore(JSONObject state)throws Exception {token=state.getString("token");device=state.optString("device");directTarget=DirectAddressSettings.read(state);secret=device.isEmpty()?null:Base64.decode(state.getString("secret"),0);}
     JSONObject post(String path,JSONObject body)throws Exception{return post(path,body,false);}
     private JSONObject post(String path,JSONObject body,boolean file)throws Exception{return post(path,body,file,null,null,null,false,false);}
@@ -85,7 +104,7 @@ final class HostClient {
             c.setInstanceFollowRedirects(false);
             c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","application/json");
             if(path.endsWith("/ticket")){c.setConnectTimeout(1200);c.setReadTimeout(2000);}
-            if((path.endsWith("/call")||path.startsWith("private-relay/"))&&!routeClient.isEmpty())c.setRequestProperty("X-Sharkode-Client",routeClient);
+            if((path.endsWith("/call")||path.endsWith("/join")||path.startsWith("private-relay/"))&&!routeClient.isEmpty())c.setRequestProperty("X-Sharkode-Client",routeClient);
             if(pictureKind!=null)c.setRequestProperty("X-Sharkode-Picture",pictureKind);
             if(route!=null)c.setRequestProperty("X-Sharkode-Video",route);
             if(file)c.setRequestProperty("X-Sharkode-Traffic","attachment");
@@ -98,6 +117,14 @@ final class HostClient {
                 if(hint!=null&&hint.matches("off|only|(auto|first)([+]official)?"))privateRoute=hint;
             }
             if(status/100==2 && c.getDate()>0)clock=new SignalClock(c.getDate());
+            if(status==403&&("login".equals(path)||"email/finish".equals(path))&&c.getErrorStream()!=null){
+                try(BufferedReader in=new BufferedReader(new InputStreamReader(c.getErrorStream(),UTF_8))){
+                    String line=in.readLine();
+                    if(line!=null&&line.contains("\"account_disabled\""))throw new IOException("账号已停用。如有疑问，请访问 gateway.example.invalid/support/ 联系支持。");
+                }
+                throw new IOException("登录未通过，请检查账号状态。");
+            }
+            if("commerce/access".equals(path)&&status==401)throw new IOException("登录已过期，请退出后重新登录。");
             if(status/100!=2&&("email/finish".equals(path)||"email/code".equals(path))){
                 String reason=null;
                 if(c.getErrorStream()!=null){
@@ -109,7 +136,7 @@ final class HostClient {
                 throw new IOException(EmailFlow.error(status,reason,"email/code".equals(path)));
             }
             if(path.startsWith("android/watch/")&&(status==401||status==403))throw new AccessDenied(status);
-            if(path.startsWith("devices/")&&path.endsWith("/call")){
+            if(path.startsWith("devices/")&&(path.endsWith("/call")||path.endsWith("/join"))){
                 if(status==402&&"relay".equals(route)&&c.getErrorStream()!=null){
                     try(BufferedReader in=new BufferedReader(new InputStreamReader(c.getErrorStream(),UTF_8))){
                         String code=in.readLine();
@@ -117,6 +144,7 @@ final class HostClient {
                     }
                 }
                 if(status==412)throw new UpgradeRequired();
+                if(status==426&&path.endsWith("/join"))throw new IOException("请先更新电脑端 Sharkode，即可直接连接。");
                 if(file&&status==426)throw new IOException("请更新电脑端后再上传文件。");
                 if(status==504)throw new IOException("电脑未响应，请确认电脑端在线且已开启共享");
                 if(status==403||status==401)throw new AccessDenied(status);

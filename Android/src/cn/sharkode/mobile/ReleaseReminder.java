@@ -28,6 +28,7 @@ final class ReleaseReminder {
     boolean required;
     private boolean foreground,manual,blockedCall;
     private int pendingInstall;
+    private JSONObject manualOffer;
     private boolean official(){return "cn.sharkode.mobile".equals(owner.getPackageName());}
     private void message(String text){Toast.makeText(owner,text,Toast.LENGTH_LONG).show();}
     void checkGate(){blockedCall=true;check();}
@@ -55,12 +56,22 @@ final class ReleaseReminder {
     private void check(){
         ui.removeCallbacks(poll);
         int id=++generation;
+        boolean requested=manual&&!blockedCall;
         worker.execute(()->{
-            JSONObject notice=fetch();
+            JSONObject policy=fetch();
+            JSONObject catalog=requested?published():null;
             ui.post(()->{
                 if(id!=generation||owner.isFinishing()||owner.isDestroyed())return;
+                JSONObject notice=policy;
+                boolean gated=policy==null?required:local<policy.optInt("minimumBuild");
+                if(gated||dialog==null||!dialog.isShowing())manualOffer=null;
+                if(!gated&&catalog!=null&&(policy==null||catalog.optInt("build")>policy.optInt("build"))){
+                    manualOffer=catalog;
+                }
+                // Keep the chosen package across polling and the install permission screen.
+                if(manualOffer!=null&&(policy==null||manualOffer.optInt("build")>=policy.optInt("build")))notice=manualOffer;
                 if(notice!=null){
-                    if(manual&&!blockedCall&&notice.optInt("build")<=local)message("当前已是最新版本");
+                    if(requested&&notice.optInt("build")<=local)message(catalog==null?"无法检查官网版本，请稍后重试":"当前已是最新版本");
                     boolean restart=blockedCall&&!required;
                     blockedCall=false;
                     apply(notice);
@@ -81,6 +92,28 @@ final class ReleaseReminder {
             });
         });
     }
+    private JSONObject published(){
+        HttpURLConnection c=null;
+        try{
+            c=(HttpURLConnection)new URL("https://gateway.example.invalid/release.js").openConnection();
+            c.setUseCaches(false);c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(5000);c.setReadTimeout(5000);
+            if(c.getResponseCode()!=200)return null;
+            try(InputStream in=c.getInputStream()){
+                ByteArrayOutputStream out=new ByteArrayOutputStream();
+                byte[] buf=new byte[2048];
+                for(int n;(n=in.read(buf))!=-1;){
+                    if(out.size()+n>65536)return null;
+                    out.write(buf,0,n);
+                }
+                PublishedApk apk=PublishedApk.parse(out.toString("UTF-8"));
+                if(apk==null)return null;
+                return new JSONObject().put("build",apk.build).put("version",apk.version)
+                    .put("downloadURL",apk.url).put("notes","官网已提供新版本。");
+            }
+        }catch(Exception ignored){return null;}
+        finally{if(c!=null)c.disconnect();}
+    }
     // Only a successful response can lift an existing requirement.
     private JSONObject fetch(){
         HttpURLConnection c=null;
@@ -99,7 +132,7 @@ final class ReleaseReminder {
                     out.write(buf,0,n);
                 }
                 JSONObject msg=new JSONObject(out.toString("UTF-8"));
-                if(msg.getInt("build")<1||msg.getInt("build")>99999999||msg.optInt("minimumBuild")>msg.getInt("build")||!msg.getString("downloadURL").matches("https://(download\\.)?gateway\\.example\\.invalid/downloads/([a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-][a-zA-Z0-9._-]*\\.apk"))return null;
+                if(msg.getInt("build")<1||msg.getInt("build")>99999999||msg.optInt("minimumBuild")>msg.getInt("build")||!msg.getString("downloadURL").matches("https://(download\\.)?sharkode\\.cn/downloads/([a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-][a-zA-Z0-9._-]*\\.apk"))return null;
                 return msg;
             }
         }catch(Exception ignored){return null;}
@@ -137,7 +170,7 @@ final class ReleaseReminder {
         panel.addView(bar,new FrameLayout.LayoutParams(-1,-2));
         b.setView(panel);
         dialog=b.show();
-        if(!force)owner.getPreferences(0).edit().putInt("seenRelease",target).apply();
+        if(!force&&n!=manualOffer)owner.getPreferences(0).edit().putInt("seenRelease",target).apply();
         AlertDialog shown=dialog;
         Runnable waiting=()->{
             if(shown==dialog&&shown.isShowing()&&bar.getVisibility()==View.VISIBLE)

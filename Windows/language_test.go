@@ -42,7 +42,7 @@ func TestMappingPreferenceDefaultAndOptOut(t *testing.T) {
 	for _, k := range []string{"HOME", "XDG_CONFIG_HOME", "AppData"} {
 		t.Setenv(k, root)
 	}
-	for _, name := range []string{"temporary-mapping", "initial-mapping"} {
+	for _, name := range []string{"temporary-mapping", "initial-mapping", "canvas-allowed", canvasExtra, canvasHistory, canvasCherry, canvasEditors, canvasACP, canvasACPWrite, canvasClaude, canvasChatWrite} {
 		if !sharingPreference(name) {
 			t.Fatal(name, "missing default")
 		}

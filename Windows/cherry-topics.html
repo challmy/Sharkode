@@ -1,0 +1,99 @@
+<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none';script-src 'unsafe-inline'"><body>pending<script>
+"use strict";
+// Only a disposable copy of the local IndexedDB is mounted. Never load settings,
+// account data, attachments, HTML, reasoning or tool blocks from Cherry Studio.
+const pending=setInterval(()=>{},10);
+function finish(value){
+  clearInterval(pending);
+  let binary="";
+  const data=new TextEncoder().encode(JSON.stringify(value));
+  for(let i=0;i<data.length;i+=8192)binary+=String.fromCharCode(...data.subarray(i,i+8192));
+  document.body.textContent="canvas:"+btoa(binary);
+}
+const openDB=indexedDB.open("CherryStudio");
+openDB.onupgradeneeded=()=>openDB.transaction.abort();
+openDB.onerror=()=>finish(null);
+openDB.onsuccess=()=>{
+ const db=openDB.result;
+ if(!["topics","message_blocks"].every(k=>db.objectStoreNames.contains(k)))return finish(null);
+ const tx=db.transaction(["topics","message_blocks"],"readonly");
+ tx.onabort=()=>finish(null);
+ const recent=[],selected=[],valid=id=>typeof id==="string"&&id.length>0&&id.length<=160;
+ const topics=tx.objectStore("topics").openCursor();
+ let count=0;
+ topics.onsuccess=()=>{
+  const row=topics.result;
+  if(row){
+   if(++count>5000)return tx.abort();
+   const t=row.value;
+   if(valid(t?.id)&&row.primaryKey===t.id&&Array.isArray(t.messages)&&!t.deleted&&!t.isDeleted){
+    // A newer deletion also supersedes all older copies of the same message.
+    const seen=new Set();
+    const messages=t.messages.slice(-200).reverse().filter(m=>{
+     if(!valid(m?.id)||seen.has(m.id)||(m.topicId&&m.topicId!==t.id))return false;
+     seen.add(m.id);
+     return ["user","assistant"].includes(m.role)&&!m.deleted&&!m.isDeleted&&Array.isArray(m.blocks)&&m.blocks.some(valid);
+    }).reverse();
+    if(messages.length){
+     const last=messages.at(-1),time=last.updatedAt||last.createdAt;
+     const stamp=typeof time==="number" ? time :
+       typeof time==="string" && /^\d{10,13}$/.test(time) ? Number(time) : Date.parse(time);
+     recent.push({id:t.id,partial:t.messages.length>200||messages.some(m=>m.blocks.length>32),
+       updated:Number.isFinite(stamp)&&stamp>0&&stamp<1e14?(stamp>1e11?stamp:stamp*1000):0,
+       messages:messages.map(m=>({id:m.id,role:m.role,blocks:[...new Set(m.blocks.filter(valid))].slice(0,32),parts:[]}))});
+     recent.sort((a,b)=>b.updated-a.updated || (a.id<b.id?1:a.id>b.id?-1:0));
+     if(recent.length>128)recent.pop();
+    }
+   }
+   return row.continue();
+  }
+  let budget=2000000,requests=0;
+  const blocks=tx.objectStore("message_blocks");
+  // Continue within this read-only transaction only while there are free slots.
+  let index=0;
+  function fill(){
+   if(index>=recent.length||selected.length>=32||requests>=12000||!budget)return;
+   const batch=recent.slice(index,index+32-selected.length);
+   index+=batch.length;
+   let outstanding=0;
+   function advance(){
+    for(const t of batch)if(t.messages.some(m=>m.parts.length))selected.push(t);
+    fill();
+   }
+   // Visit the newest turn in every room before older turns. Skip an entire
+   // message if it cannot fit, so an omitted block never joins unrelated text.
+   for(let depth=1;depth<=200;depth++)for(const topic of batch){
+    const m=topic.messages.at(-depth);
+    if(!m)continue;
+    if(requests+m.blocks.length>12000){topic.partial=true;continue}
+    requests+=m.blocks.length;
+    for(const id of m.blocks){
+     const read=blocks.get(id);
+     outstanding++;
+     read.onsuccess=()=>{
+      try{
+       if(m.omitted)return;
+       const b=read.result;
+       if(b?.type!=="main_text"||b.messageId!==m.id||(b.topicId&&b.topicId!==topic.id)||b.id!==id||typeof b.content!=="string"||b.deleted||b.isDeleted)return;
+       const cost=b.content.length+(m.parts.length?1:0);
+       if(cost>budget||b.content.length>200000){
+        budget+=m.used||0;
+        m.parts=[];m.omitted=true;topic.partial=true;
+        return;
+       }
+       if(!b.content.trim())return;
+       budget-=cost;m.used=(m.used||0)+cost;
+       m.parts.push(b.content);
+      }finally{
+       if(--outstanding===0)advance();
+      }
+     };
+    }
+   }
+   if(!outstanding)advance();
+  }
+  fill();
+ };
+ tx.oncomplete=()=>finish(selected.map(t=>({id:t.id,updated:Math.floor(t.updated/1000),partial:t.partial,lines:t.messages.filter(m=>m.parts.length).map(m=>({id:m.id,role:m.role,text:m.parts.join("\n")}))})).filter(t=>t.lines.length));
+};
+</script>

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -72,4 +73,35 @@ func canvasTool() string {
 		}
 	}
 	return "codex.exe"
+}
+
+type harnessClose struct {
+	path    string
+	windows []uintptr
+}
+
+var harnessEnum = syscall.NewCallback(func(hwnd, p uintptr) uintptr {
+	state := (*harnessClose)(unsafe.Pointer(p))
+	if describeWindow(hwnd, allWindows).visible && strings.EqualFold(windowPath(hwnd), state.path) {
+		state.windows = append(state.windows, hwnd)
+	}
+	return 1
+})
+
+func closeHarnessWindows(exe string) bool {
+	state := harnessClose{path: exe}
+	user.NewProc("EnumWindows").Call(harnessEnum, uintptr(unsafe.Pointer(&state)))
+	for _, hwnd := range state.windows {
+		if strings.EqualFold(windowPath(hwnd), exe) {
+			user.NewProc("PostMessageW").Call(hwnd, 0x10, 0, 0)
+		}
+	}
+	for i := 0; i < 40 && len(state.windows) > 0; i++ {
+		time.Sleep(150 * time.Millisecond)
+		if !strings.EqualFold(windowPath(state.windows[0]), exe) {
+			time.Sleep(500 * time.Millisecond)
+			break
+		}
+	}
+	return len(state.windows) > 0
 }

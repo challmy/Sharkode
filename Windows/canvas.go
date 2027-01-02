@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
-	"path/filepath"
+
 	"regexp"
 	"slices"
 	"strings"
@@ -22,13 +22,22 @@ import (
 var canvasThreadID = regexp.MustCompile("(?i)^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$")
 
 type canvasClient struct {
+	chatInFlight string
 	acpJobs      map[string]*acpTurn
+	pendingACP   *acpListing
+	acpProviders map[string]acpProgram
+	acpNoList    map[string]bool
+	acpCreated   map[string]acpRoom
+	unsent       map[string]*pendingSession
+	acpFolders   map[string]string
 	acpRooms     map[string]acpRoom
 	acpHistory   map[string]*acpCache
 	listDeadline time.Time
+	startupCtx   context.Context
 	claudeRooms  map[string]claudeRoom
 	claudeJobs   map[string]*claudeJob
 	codexLocal   codexLocalState
+	editors      map[string]editorRecord
 	sources      map[string]canvasSource
 	deliver      func(context.Context, string, string) string
 	folders      map[string]string
@@ -42,6 +51,7 @@ type canvasClient struct {
 	epoch        string
 	call         func(string, object) (object, error)
 	close        func()
+	adopt        func(*canvasClient)
 	timer        *time.Timer
 	serial       int
 	catalog      map[string]object
@@ -51,6 +61,7 @@ type canvasClient struct {
 	order        []string
 }
 type canvasRequest struct {
+	ProgressiveList                                                             bool
 	EventCursor, SearchText                                                     string
 	Offsets                                                                     map[string]canvasPosition
 	Revision, Workspace, Provider, Prompt                                       string
@@ -82,6 +93,7 @@ func (c *canvasClient) disconnect() {
 	c.drafts = nil
 	c.respond = nil
 	c.close = nil
+	c.adopt = nil
 }
 func (c *canvasClient) connect() error {
 	if c.call != nil {
@@ -97,6 +109,9 @@ func (c *canvasClient) connect() error {
 	return c.open(exec.Command(tool, "app-server"))
 }
 func (c *canvasClient) open(cmd *exec.Cmd) error {
+	if c.startupCtx != nil && c.startupCtx.Err() != nil {
+		return c.startupCtx.Err()
+	}
 	hideCanvas(cmd)
 	in, e := cmd.StdinPipe()
 	if e != nil {
@@ -117,11 +132,19 @@ func (c *canvasClient) open(cmd *exec.Cmd) error {
 	scan := bufio.NewScanner(out)
 	scan.Buffer(nil, 32<<20)
 	seq := 0
+	// The isolated cold-start scanner hands off a fully initialized connection
+	// between commands. All subsequent events go to the live draft registry.
+	owner := c
+	c.adopt = func(next *canvasClient) { owner = next }
 	c.call = func(method string, params object) (object, error) {
 		seq++
 		timeout := 8 * time.Second
-		if !c.listDeadline.IsZero() && time.Until(c.listDeadline) < timeout {
-			timeout = time.Until(c.listDeadline)
+		if !owner.listDeadline.IsZero() && time.Until(owner.listDeadline) < timeout {
+			timeout = time.Until(owner.listDeadline)
+		}
+		if owner.startupCtx != nil {
+			release := context.AfterFunc(owner.startupCtx, stop)
+			defer release()
 		}
 		deadline := time.AfterFunc(timeout, stop)
 		defer deadline.Stop()
@@ -134,7 +157,7 @@ func (c *canvasClient) open(cmd *exec.Cmd) error {
 				continue
 			}
 			if v["method"] != nil {
-				c.event(v)
+				owner.event(v)
 				continue
 			}
 			if v["id"] != float64(seq) {
@@ -255,10 +278,20 @@ func (c *canvasClient) ensureEpoch(epoch string) {
 		}
 		c.acpJobs = nil
 		c.acpRooms = nil
+		c.stopListing()
+		c.acpProviders = nil
+		c.acpNoList = nil
+		c.acpCreated = nil
+		for _, s := range c.unsent {
+			s.cancel()
+		}
+		c.unsent = nil
+		c.acpFolders = nil
 		c.acpHistory = nil
 		c.claudeRooms = nil
 		c.codexLocal = codexLocalState{}
 		c.sources = nil
+		c.editors = nil
 		c.watchCursor = ""
 		c.watchRetry = time.Time{}
 		c.watches = map[string]string{}
@@ -342,6 +375,7 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 	h.Lock()
 	epoch := h.instance
 	paused := h.paused
+	topics := h.topics
 	h.Unlock()
 	if !sharingPreference("canvas-allowed") {
 		return reject("请在电脑的连接与隐私中允许 Canvas。")
@@ -353,6 +387,9 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 	page := object{"project": "", "threads": []object{}, "lines": []object{}, "more": false}
 	sharedACP := strings.HasPrefix(q.Thread, "acp/")
 	sharedClaude := false
+	cherry := strings.HasPrefix(q.Thread, "cherry/")
+	topic := strings.HasPrefix(q.Thread, "topic/")
+	editor := strings.HasPrefix(q.Thread, "editor/")
 	history := false
 	extra := false
 	reply := func() object {
@@ -362,6 +399,12 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 		if sharedClaude && !sharingPreference(canvasClaude) {
 			return reject("Claude Code 共享已关闭。")
 		}
+		if cherry && !sharingPreference(canvasCherry) {
+			return reject("Cherry Studio 历史共享已关闭。")
+		}
+		if editor && !sharingPreference(canvasEditors) {
+			return reject("编辑器共享已关闭。")
+		}
 		if history && !sharingPreference(canvasHistory) {
 			return reject("Antigravity 历史共享已关闭。")
 		}
@@ -370,6 +413,9 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 		}
 		h.Lock()
 		defer h.Unlock()
+		if topic && h.topics != topics {
+			return reject("话题已变化，请刷新。")
+		}
 		if h.paused || h.instance != epoch || !sharingPreference("canvas-allowed") {
 			return reject("共享已结束。")
 		}
@@ -383,14 +429,71 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 	if q.Op == "send" {
 		id := strings.ToLower(q.ID)
 		defer func() {
-			if c.receipts[q.Thread+"/"+id] == "" {
+			if c.epoch == epoch && c.receipts[q.Thread+"/"+id] == "" {
 				delete(c.submissions, id)
 			}
 		}()
 	}
+	if topic {
+		if topics == nil || q.Op != "read" || q.ChatOptions != "" || len(q.FileIDs)+len(q.MacIDs) > 0 {
+			return reject("话题未共享或仅供查看。")
+		}
+		rows := topics.threads[q.Thread]
+		if len(rows) == 0 {
+			return reject("请重新打开话题。")
+		}
+		if q.Before != "" {
+			found := false
+			for _, line := range rows {
+				if line.ID == q.Before {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return reject("话题已更新，请刷新后再加载历史。")
+			}
+		}
+		for _, row := range topics.rows {
+			if cs(row["id"]) == q.Thread {
+				page["thread"] = row
+				break
+			}
+		}
+		page["note"] = "普通助手快照 · 在电脑上重新导入可刷新。"
+		if topics.partial[q.Thread] {
+			page["note"] = "普通助手快照 · 仅显示部分消息，完整记录请在电脑查看。"
+		}
+		if q.Timeline {
+			if msg := localTimeline(rows, q, page); msg != "" {
+				return reject(msg)
+			}
+		} else {
+			fillLocalPage(rows, q, page)
+		}
+		return reply()
+	}
+	if editor || cherry {
+		if msg := c.readEditor(q, page); msg != "" {
+			return reject(msg)
+		}
+		return reply()
+	}
 	history = strings.HasPrefix(q.Thread, "history/")
 	if history || strings.HasPrefix(q.Thread, "live/") || strings.HasPrefix(q.Thread, "summary/") {
 		extra = true
+		if strings.HasPrefix(q.Thread, "live/") && (q.Op == "send" || q.Op == "receipt") {
+			if msg := h.chatWindowRPC(ctx, q, page, measure); msg != "" {
+				return reject(msg)
+			}
+			return reply()
+		}
+		if history && (q.Op == "send" || q.Op == "receipt") {
+			if msg := h.gravitySend(ctx, q, page, measure); msg != "" {
+				return reject(msg)
+			}
+			return reply()
+		}
 		if msg := c.readExtra(ctx, h.desktop, q, page); msg != "" {
 			return reject(msg)
 		}
@@ -412,6 +515,16 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 		page["receipt"] = r
 		return reply()
 	}
+	if q.Op == "create" && q.Provider != "" && q.Provider != "Codex" {
+		if q.Thread != "" || q.ChatOptions != "" || q.ModelID != "" || q.Effort != "" || len(q.FileIDs)+len(q.MacIDs) > 0 {
+			return reject("请选择已有项目新建文字会话。")
+		}
+		sharedACP = true
+		if msg := h.createACP(ctx, q, page); msg != "" {
+			return reject(msg)
+		}
+		return reply()
+	}
 	if sharedACP {
 		if !sharingPreference(canvasACP) {
 			c.acpHistory = nil
@@ -419,6 +532,10 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 		}
 		if msg := h.acpRPC(ctx, q, key, page, measure); msg != "" {
 			return reject(msg)
+		}
+		if page["_gravityLocal"] == true {
+			delete(page, "_gravityLocal")
+			history, extra = true, true
 		}
 		return reply()
 	}
@@ -450,67 +567,186 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 	if q.ChatOptions == "browse" || len(q.FileIDs)+len(q.MacIDs) > 0 || (q.ModelID != "" || q.Effort != "") && c.drafts[q.Thread] == nil {
 		return reject("当前会话仅支持跟随电脑发送文字。")
 	}
+	if q.Op == "list" && strings.HasPrefix(q.Cursor, "acp-page/") {
+		b := c.pendingACP
+		if b == nil || b.reading || b.token != q.Cursor || b.done != nil && !sharingPreference(canvasACP) {
+			return reject("请刷新会话列表。")
+		}
+		b.reading = true
+		var part *acpListing
+		var local *localCatalog
+		var timeout bool
+		updates, done := b.updates, b.done
+		if b.acpFinished {
+			updates = nil
+			done = nil
+		}
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case part = <-updates:
+		case <-done:
+		case local = <-b.local:
+		case <-b.localDeadline:
+			timeout = true
+		}
+		c.mu.Lock()
+		b.reading = false
+		if ctx.Err() != nil || c.pendingACP != b || c.epoch != epoch || b.done != nil && !sharingPreference(canvasACP) {
+			return reject("共享已变化，请刷新。")
+		}
+		sharedACP = b.done != nil
+		rows := []object{}
+		select {
+		case <-done:
+			part = b
+			b.acpFinished = true
+		default:
+		}
+		if part != nil {
+			rows = append(rows, c.takeListing(b, part, page)...)
+		}
+		for b.remaining > 0 {
+			if local == nil {
+				select {
+				case local = <-b.local:
+				default:
+				}
+			}
+			if local == nil {
+				if timeout {
+					hints, _ := page["detected"].([]string)
+					page["detected"] = append(hints, "部分本地来源读取超时，请刷新重试")
+					b.remaining = 0
+				}
+				break
+			}
+			b.remaining--
+			available := c.applyLocalCatalog(b, local, page)
+			if len(available) > 0 {
+				switch local.permission {
+				case canvasExtra:
+					extra = true
+					history = history || local.history
+				case canvasHistory:
+					extra = true
+					history = true
+				case canvasClaude:
+					sharedClaude = true
+				case canvasEditors:
+					editor = true
+				case canvasCherry:
+					cherry = true
+				}
+				rows = append(rows, available...)
+			}
+			local = nil
+		}
+		if b.remaining == 0 {
+			b.local = nil
+			b.localDeadline = nil
+		}
+		page["threads"] = rows
+		c.canvasChoices(page, b.codex, sharedACP && b.published != nil)
+		if b.acpFinished && b.remaining == 0 {
+			c.stopListing()
+			if b.next != "" {
+				page["cursor"] = b.next
+				page["more"] = true
+			}
+		} else {
+			b.token = "acp-page/" + uuid()
+			page["cursor"] = b.token
+			page["more"] = true
+		}
+		return reply()
+	}
 	if q.Cursor != "" && !c.cursors[q.Cursor] {
 		return reject("请刷新会话列表。")
 	}
-	var acpDone chan struct{}
-	var acpPage object
-	var acpRows []object
-	var acpScan canvasClient
+	var batch *acpListing
 	finishACP := func(rows []object) []object {
-		if acpDone == nil {
+		if batch == nil {
 			return rows
 		}
-		<-acpDone
-		acpDone = nil
-		for id, j := range c.acpJobs {
-			if _, ok := acpScan.acpRooms[id]; !ok && j.active() {
-				acpScan.acpRooms[id] = j.room
-				acpRows = append(acpRows, j.room.view(sharingPreference(canvasACPWrite)))
+		if q.ProgressiveList {
+			if batch.remaining > 0 {
+				c.pendingACP = batch
+				return rows
 			}
-		}
-		for _, row := range acpRows {
-			if j := c.acpJobs[cs(row["id"])]; j != nil {
-				j.mu.Lock()
-				j.statusLocked(row, object{})
-				j.mu.Unlock()
+			select {
+			case <-batch.done:
+			default:
+				c.pendingACP = batch
+				return rows
 			}
+		} else {
+			<-batch.done
 		}
-		c.acpRooms = acpScan.acpRooms
-		for id := range c.acpHistory {
-			old, ok := c.acpRooms[id]
-			if !ok || !old.resume || old.load {
-				delete(c.acpHistory, id)
-			}
-		}
-		hints, _ := page["detected"].([]string)
-		page["detected"] = append(hints, acpPage["detected"].([]string)...)
-		return append(rows, acpRows...)
+		return append(rows, c.applyListing(batch, page)...)
+	}
+	if q.Op == "list" && q.Cursor == "" {
+		c.stopListing()
 	}
 	var summaries []object
 	if q.Op == "list" && q.Cursor == "" && q.ChatOptions == "includeWindows" {
-		summaries = c.discoverExtra(h.desktop, page)
-		extra = len(c.sources) > 0
-		for _, s := range c.sources {
-			if s.history.path != "" {
-				history = true
-				break
-			}
-		}
-		// Bound cold proxy, CLI fallback and list together, below the mobile RPC timeout.
-		if sharingPreference(canvasClaude) {
-			sharedClaude = true
-			summaries = append(c.discoverClaude(), summaries...)
-		}
 		if sharingPreference(canvasACP) {
 			sharedACP = true
-			c.listDeadline = time.Now().Add(8 * time.Second)
-			defer func() { c.listDeadline = time.Time{} }()
-			// Keep ACP startup off the Codex critical path. Publish only under c.mu.
-			acpDone = make(chan struct{})
-			acpPage = object{}
-			go func(done chan struct{}) { defer close(done); acpRows = acpScan.discoverACP(ctx, acpPage) }(acpDone)
-		} else if (extra || sharedClaude) && c.call == nil {
+			batch = c.beginListing(ctx, q.ProgressiveList)
+		}
+		if topics != nil {
+			topic = true
+		}
+		if q.ProgressiveList {
+			reader := c.discoverWindows(h.desktop, page)
+			extra = reader != nil
+			c.editors = nil
+			batch = c.startLocalCatalogs(ctx, batch, reader)
+		} else {
+			summaries = c.discoverExtra(h.desktop, page)
+			extra = len(c.sources) > 0
+			c.editors = nil
+			if sharingPreference(canvasEditors) {
+				summaries = append(summaries, c.discoverEditors(ctx, page)...)
+				editor = len(c.editors) > 0
+			}
+			if sharingPreference(canvasCherry) {
+				if root := editorRoot(); root != nil {
+					records := c.databaseSessions(root, true)
+					root.Close()
+					cherry = len(records) > 0
+					summaries = append(summaries, records...)
+					if !cherry {
+						hints, _ := page["detected"].([]string)
+						page["detected"] = append(hints, "Cherry Studio · 未发现兼容的本地 Agent 会话")
+					}
+				}
+			}
+			for _, s := range c.sources {
+				if s.history.path != "" {
+					history = true
+					break
+				}
+			}
+
+			if sharingPreference(canvasClaude) {
+				sharedClaude = true
+				summaries = append(c.discoverClaude(), summaries...)
+			}
+		}
+		if topic {
+			summaries = append(summaries, topics.rows...)
+		}
+		if q.ProgressiveList && batch != nil && c.call == nil {
+			c.pendingACP = batch
+			page["threads"] = append([]object{}, summaries...)
+			page["cursor"] = batch.token
+			page["more"] = true
+			c.canvasChoices(page, false, false)
+			return reply()
+		}
+		// Bound cold proxy, CLI fallback and list together, below the mobile RPC timeout.
+		if sharedACP || (batch != nil || extra || editor || cherry || topic || sharedClaude) && c.call == nil {
 			c.listDeadline = time.Now().Add(8 * time.Second)
 			defer func() { c.listDeadline = time.Time{} }()
 		}
@@ -520,10 +756,16 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 			return reject("请在电脑启动新版 Codex 共享服务，并确认已安装 Codex CLI。")
 		}
 		summaries = finishACP(summaries)
-		summaries = append(summaries, c.discoverCodexLocal(nil)...)
+		if !q.ProgressiveList {
+			summaries = append(summaries, c.discoverCodexLocal(nil)...)
+		}
 		hints, _ := page["detected"].([]string)
 		page["detected"] = append(hints, "Codex · 暂不可用，请检查桌面服务和 CLI")
-		page["providers"] = []string{}
+		c.canvasChoices(page, false, sharedACP && c.pendingACP == nil)
+		if c.pendingACP != nil {
+			page["cursor"] = c.pendingACP.token
+			page["more"] = true
+		}
 		page["threads"] = summaries
 		if summaries == nil {
 			page["threads"] = []object{}
@@ -566,37 +808,21 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 			return noCodex()
 		}
 		rooms := append([]object{}, finishACP(summaries)...)
-		for _, v := range ca(result["data"]) {
-			row := co(v)
-			id := cs(row["id"])
-			if id == "" || !canvasUserThread(row) {
-				continue
-			}
-			room := canvasRoom(row)
-			c.registerWorkspace(row, room)
-			if c.drafts[id] != nil {
-				room["owned"] = true
-			}
-			c.catalog[id] = room
-			rooms = append(rooms, room)
-		}
-		if q.Cursor == "" && q.ChatOptions == "includeWindows" {
-			online := make(map[string]bool, len(c.catalog))
-			for id := range c.catalog {
-				online[strings.ToLower(id)] = true
-			}
-			rooms = append(rooms, c.discoverCodexLocal(online)...)
+		rooms = append(rooms, c.registerCodexRows(result)...)
+		if q.Cursor == "" && q.ChatOptions == "includeWindows" && !q.ProgressiveList {
+			rooms = append(rooms, c.discoverCodexLocal(c.onlineCodexIDs())...)
 		}
 		page["threads"] = rooms
-		page["providers"] = []string{"Codex"}
-		projects := []object{}
-		for k, folder := range c.folders {
-			projects = append(projects, object{"id": k, "name": filepath.Base(folder)})
-		}
-		page["workspaces"] = projects
+		c.canvasChoices(page, true, sharedACP && c.pendingACP == nil)
 		if cursor := cs(result["nextCursor"]); cursor != "" {
 			c.cursors[cursor] = true
 			page["cursor"] = cursor
+			page["more"] = true
+		}
+		if q.Cursor == "" && c.pendingACP != nil {
+			c.pendingACP.codex = true
+			c.pendingACP.next = cs(page["cursor"])
+			page["cursor"] = c.pendingACP.token
 			page["more"] = true
 		}
 	case "read":
@@ -646,6 +872,16 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 		if len(q.ID) != 36 || strings.TrimSpace(q.Text) == "" || len(q.Text) > 64000 {
 			return reject("请检查消息内容或长度。")
 		}
+		// A late steer must never become a new turn or a desktop queue entry.
+		// Duplicate submissions have already returned their original receipt.
+		var currentTurn string
+		if d != nil {
+			currentTurn = d.turn
+		}
+		if q.Prompt != currentTurn {
+			c.rememberCanvasReceipt(key, "rejected")
+			return reject("任务已结束或切换，草稿已保留，请刷新后再发送。")
+		}
 		h.Lock()
 		valid := !h.paused && h.instance == epoch
 		h.Unlock()
@@ -671,9 +907,6 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 			input := object{"threadId": q.Thread, "clientUserMessageId": q.ID, "input": []object{{"type": "text", "text": q.Text, "text_elements": []string{}}}}
 			method := "turn/start"
 			if d.turn != "" {
-				if q.Prompt != d.turn {
-					return reject("任务已更新，请刷新后再补充。")
-				}
 				method = "turn/steer"
 				input["expectedTurnId"] = d.turn
 			} else if q.ModelID != "" {
@@ -883,6 +1116,15 @@ func canvasWatchPhase(thread object, d *canvasDraft) string {
 }
 
 func (c *canvasClient) reserveCanvas(key string, measure func(string, string) error) (func(), string) {
+	finish, problem := reserveCanvasAction(measure)
+	if problem != "" {
+		c.rememberCanvasReceipt(key, "rejected")
+		return nil, problem
+	}
+	return func() { finish(c.receipts[key] == "accepted") }, ""
+}
+
+func reserveCanvasAction(measure func(string, string) error) (func(bool), string) {
 	action := uuid()
 	if e := measure(action, "reserve"); e != nil {
 		if e == accountStatusError(402) {
@@ -893,9 +1135,9 @@ func (c *canvasClient) reserveCanvas(key string, measure func(string, string) er
 		}
 		return nil, "暂时无法核实发送次数，消息未发送。"
 	}
-	return func() {
+	return func(accepted bool) {
 		phase := "release"
-		if c.receipts[key] == "accepted" {
+		if accepted {
 			phase = "commit"
 		}
 		if measure(action, phase) != nil {

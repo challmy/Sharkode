@@ -6,25 +6,29 @@ import (
 	"encoding/json"
 	"os"
 	"sharkode/peer"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
 type fakeCable struct {
-	closed   atomic.Bool
-	received atomic.Int32
-	failed   bool
+	closed       atomic.Bool
+	received     atomic.Int32
+	failed, busy bool
 }
 
 func (f *fakeCable) close()      { f.closed.Store(true) }
 func (f *fakeCable) alive() bool { return !f.closed.Load() }
-func (f *fakeCable) write(b []byte) bool {
+func (f *fakeCable) write(b []byte) skyWriteResult {
+	if f.busy {
+		return skyBusy
+	}
 	if len(b) != 640 || f.failed || !f.alive() {
-		return false
+		return skyFailed
 	}
 	f.received.Add(1)
-	return true
+	return skyQueued
 }
 func skyMsg(kind, id byte) []byte {
 	b := append([]byte{kind}, bytes.Repeat([]byte{id}, 16)...)
@@ -85,7 +89,9 @@ func TestSkyLifecycle(t *testing.T) {
 		t.Fatal("revoked lease")
 	}
 	check(1, 3, 2)
-	now = now.Add(651 * time.Millisecond)
+	now = now.Add(950 * time.Millisecond)
+	check(8, 3, 9)
+	now = now.Add(1501 * time.Millisecond)
 	check(8, 3, 0)
 	if !sink.closed.Load() {
 		t.Fatal("timeout")
@@ -115,6 +121,7 @@ func TestSkyDirectDisplay(t *testing.T) {
 	}
 	h := newHost(&switchTestDesktop{video: video})
 	sink := new(fakeCable)
+	h.sky.protect = nil
 	h.sky.open = func(bool) (skyOutput, byte) { return sink, 0 }
 	v, err := peer.NewLink("", "")
 	if err != nil {
@@ -164,10 +171,25 @@ func TestSkyDirectDisplay(t *testing.T) {
 		}
 	}
 	selectTarget(mainDisplay)
+	send(14, 17)
+	send(15, 17)
+	select {
+	case <-skySetupRequests:
+	default:
+		t.Fatal("missing explicitly requested setup")
+	}
+	if h.sky.enabled() {
+		t.Fatal("wizard granted audio access")
+	}
 	send(20, 25)
 	h.sky.pilot.enable(pilotTestConfig(), "test")
 	send(20, 21)
 	send(31, 32)
+	select {
+	case <-skySetupRequests:
+		t.Fatal("Pilot opened device setup")
+	default:
+	}
 	send(1, 4)
 	if err := v.SendMic(skyMsg(24, 1)); err != nil {
 		t.Fatal(err)
@@ -225,6 +247,65 @@ func TestSkyPanelPreflight(t *testing.T) {
 	for _, title := range []string{"Help with Skydive", "ChatGPT", "How to use Skydive - ChatGPT"} {
 		if skyPanelTitle(title) {
 			t.Error(title)
+		}
+	}
+}
+
+func TestSkyJitterAndSilence(t *testing.T) {
+	g := new(skyGate)
+	g.set(true)
+	sink := new(fakeCable)
+	r := skyReceiver{gate: g, watching: func() bool { return true }, open: func(bool) (skyOutput, byte) { return sink, 0 }}
+	defer r.stop()
+	now := time.Now()
+	r.packet(skyMsg(1, 2), now)
+	frame := skyMsg(8, 2)
+	if got := r.packet(frame, now); !bytes.Equal(got, skyMsg(9, 2)) || !strings.Contains(g.audioStatus(now), "暂未检测到声音") {
+		t.Fatal("silence not distinguished")
+	}
+	frame[18] = 128
+	now = now.Add(20 * time.Millisecond)
+	r.packet(frame, now)
+	if !strings.Contains(g.audioStatus(now), "手机有声音") {
+		t.Fatal("negative PCM peak missed")
+	}
+	for range 20 {
+		sink.busy = true
+		for range 12 {
+			now = now.Add(15 * time.Millisecond)
+			if got := r.packet(frame, now); got != nil || sink.closed.Load() {
+				t.Fatal("transient full ring interrupted or acknowledged", got)
+			}
+		}
+		sink.busy = false
+		for range 8 {
+			now = now.Add(20 * time.Millisecond)
+			r.packet(frame, now)
+		}
+	}
+	if sink.received.Load() != 162 || !strings.Contains(g.audioStatus(now), "积压") {
+		t.Fatal("no recovery", sink.received.Load())
+	}
+	sink.busy = true
+	now = now.Add(800 * time.Millisecond)
+	if got := r.packet(frame, now); !bytes.Equal(got, skyMsg(5, 2)) || !sink.closed.Load() {
+		t.Fatal("wedged output retained")
+	}
+	if !strings.Contains(g.audioStatus(now), "音频设备") || g.audioStatus(now.Add(4*time.Second)) != "" {
+		t.Fatal("fault status")
+	}
+}
+
+func TestSkyCaptureHints(t *testing.T) {
+	for _, c := range []struct {
+		cable skyCapture
+		other bool
+		want  string
+	}{
+		{skyUnknown, false, "无法确认麦克风"}, {skyIdle, false, "暂未检测到"}, {skyUnidentified, false, "无法确认是 ChatGPT"}, {skyUnidentified, true, "其他麦克风"}, {skyIdle, true, "其他麦克风"}, {skyChatCapture, false, "正在使用 CABLE Output"}, {skyChatCapture, true, "多个输入设备"},
+	} {
+		if msg := skyMicHint(c.cable, c.other); !strings.Contains(msg, c.want) {
+			t.Fatal(msg)
 		}
 	}
 }

@@ -531,6 +531,7 @@ struct ChatCall: Codable {
   var timeline: Bool?
   var searchText: String?
   var chatOptions: String?
+  var progressiveList: Bool?
   var modelID: String?
   var effort: String?
   var fileIDs: [UUID]?
@@ -563,6 +564,7 @@ struct ChatThread: Codable, Identifiable {
   var canSearch:Bool?
   var desktopTextOnly:Bool?
   var liveID:String?
+  var replacesLocalID:String?
   var agentName:String {provider ?? "Codex"}
   var label:String { [agentName,project,access].compactMap{$0}.joined(separator:" · ") }
 }
@@ -583,12 +585,12 @@ struct ChatLine: Codable, Identifiable {
   var text: String
   var offset: Int?
 }
-struct ChatField: Codable, Identifiable {
+struct ChatField: Codable, Identifiable, Equatable {
   let id, title, question: String
   let labels, notes: [String]
   let multiple: Bool
 }
-struct ChatQuestion: Codable, Identifiable {
+struct ChatQuestion: Codable, Identifiable, Equatable {
   let id, title, detail: String
   var options: [String] = []
   var input = false
